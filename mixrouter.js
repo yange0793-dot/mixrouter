@@ -2265,10 +2265,37 @@ function normalizeKeys(input, prev = []) {
   return { keys: out };
 }
 
+// 控制台 API 的跨站写保护。这个服务只监听 127.0.0.1、不带任何凭证,但"只有本机能连"
+// **不等于"只有本机程序能改"**:任意网页都能向 http://127.0.0.1:8788 发跨站请求
+// (DNS rebinding 还能绕过同源策略直读响应),而 PUT/POST 的 JSON 写操作是"简单请求",
+// 浏览器不预检就直接发出去了 —— 实测一个跨站 PUT 能把用户的渠道静默停用、改名。
+// 判据用 Sec-Fetch-Site:浏览器发的跨站请求必带这个头且值为 cross-site;同源控制台
+// (含 Swift 壳里的 WKWebView)是 same-origin;curl/mixctl 这类非浏览器客户端不发此头。
+// 只拦"跨站来源",不做鉴权:没有 Origin 的请求照常通过(本机 CLI 要用)。
+// 同源判定必须拿请求自己的 Host 头比,不能用配置里的 UI_PORT——端口可能是 0(测试)
+// 或 MIXUI_PORT 指定的别的值,拿配置常量比会把控制台自己的请求误判成跨站。
+function crossSiteWrite(req) {
+  const site = String(req.headers['sec-fetch-site'] || '').toLowerCase();
+  if (site === 'cross-site') return true;
+  // 老浏览器不发 Sec-Fetch-Site:用 Origin 兜。Origin 的 host:port 与请求的 Host 一致
+  // 就是同源,否则跨源。非浏览器客户端没有 Origin,不受影响
+  const origin = String(req.headers['origin'] || '').trim();
+  if (!origin) return false;
+  try {
+    const o = new URL(origin);
+    const host = String(req.headers.host || '').trim().toLowerCase();
+    return !host || o.host.toLowerCase() !== host;
+  } catch { return true; } // Origin 存在却解析不了:当跨站处理
+}
+
 function apiHandler(req, res) {
   const send = (code, obj) => { const b = JSON.stringify(obj); res.writeHead(code, { 'Content-Type': 'application/json' }); res.end(b); };
   const url = new URL(req.url, `http://${HOST}:${UI_PORT}`);
   const p = url.pathname;
+  // 写操作先过跨站闸门(读接口不动:跨站读会被浏览器同源策略挡住,且它本就不返回明文密钥)
+  if (req.method !== 'GET' && req.method !== 'HEAD' && crossSiteWrite(req)) {
+    return send(403, { error: '拒绝跨站写入:控制台只接受同源或本机客户端的请求' });
+  }
   const readBody = () => new Promise((ok, bad) => {
     const cs = []; let n = 0;
     req.on('data', c => { n += c.length; if (n > BODY_LIMIT) { req.destroy(); return bad(new Error('too large')); } cs.push(c); });
@@ -2446,6 +2473,20 @@ function apiHandler(req, res) {
           }
         }
         if (slotChanged) saveSlots();
+        // 引用该渠道的路由也要一并解开。以前只清槽位和 current,规则里留着已删渠道的 id:
+        // 控制台照旧显示"已绑定",请求打上去却得到 503「没有匹配的路由,或路由未绑定渠道」——
+        // 报错说没绑定、界面说有绑定,用户只能自己一个个去翻规则找僵尸引用。
+        // 单选目标直接清空;池里的引用逐个摘掉(池空则该规则等同未绑定)。
+        let routeChanged = false;
+        for (const rule of [...(routes.rules || []), routes.default]) {
+          if (!rule) continue;
+          if (rule.provider === prov.id) { rule.provider = ''; routeChanged = true; }
+          if (Array.isArray(rule.pool)) {
+            const kept = rule.pool.filter(m => (typeof m === 'string' ? m : m && m.provider) !== prov.id);
+            if (kept.length !== rule.pool.length) { rule.pool = kept; routeChanged = true; }
+          }
+        }
+        if (routeChanged) saveRoutes();
         saveStore();
         return send(200, { ok: true });
       }

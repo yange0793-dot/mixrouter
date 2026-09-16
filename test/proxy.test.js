@@ -26,6 +26,20 @@ const BETA = 'context-1m-2025-08-07';
 let mod, proxySrv, uiSrv, mockPort, proxyPort, uiPort;
 const routesBackup = [];
 
+// 临时把路由换成"指向某个临时渠道"的形状时,删掉那个渠道会让 DELETE 处理器把**当时的
+// 路由**写回 routes.json(它要清掉指向已删渠道的僵尸引用,这个行为本身是对的)。
+// 但测试换进去的是临时规则,直接 DELETE 就会拿临时规则覆盖磁盘上的真实规则,污染后续用例。
+// 所以这类"换路由 → 删渠道 → 还原"的用例,还原时必须把磁盘也写回原样。
+// 注意不能在 DELETE **之前**还原内存:那样引用该渠道的规则就查不到了,清理逻辑等于没被测到。
+async function swapRoutes(rules, def = { provider: '', model: '' }) {
+  const saved = mod._state.routes;
+  mod._state.routes = { rules, default: def };
+  return async () => {
+    mod._state.routes = saved;
+    await rawRequest(uiPort, 'PUT', '/api/routes', { body: { rules: saved.rules, default: saved.default } });
+  };
+}
+
 function rawRequest(port, method, reqPath, { headers = {}, body } = {}) {
   return new Promise((resolve, reject) => {
     const data = body === undefined ? null : (typeof body === 'string' ? body : JSON.stringify(body));
@@ -270,8 +284,7 @@ test('多 Key 渠道:清单只出掩码,切换生效 Key 后上游收到的就�
       models: ['claude-opus-5'], keys: [{ label: '账号1', key: 'sk-acct-one-0001' }, { label: '账号2', key: 'sk-acct-two-0002' }] },
   });
   const id = JSON.parse(created.text).id;
-  routesBackup.push(mod._state.routes);
-  mod._state.routes = { rules: [{ id: 'rmk', match: 'mkprobe', provider: id, model: '', enabled: true }], default: { provider: '', model: '' } };
+  const restoreRoutes = await swapRoutes([{ id: 'rmk', match: 'mkprobe', provider: id, model: '', enabled: true }]);
 
   const state = JSON.parse((await rawRequest(uiPort, 'GET', '/api/state')).text);
   const p = state.providers.claude.find(x => x.id === id);
@@ -305,7 +318,7 @@ test('多 Key 渠道:清单只出掩码,切换生效 Key 后上游收到的就�
   assert.deepStrictEqual(cleared.keys.map(k => [k.id, k.key_masked]), [['klegacy', 'sk-acc…0002']]);
   assert.strictEqual(cleared.active_key, 'klegacy');
   await rawRequest(uiPort, 'DELETE', `/api/providers/${id}`);
-  mod._state.routes = routesBackup.pop();
+  await restoreRoutes();
 });
 
 test('老式单 Key 渠道:控制台加第二把 Key 不会挤掉老 Key', async () => {
@@ -314,8 +327,7 @@ test('老式单 Key 渠道:控制台加第二把 Key 不会挤掉老 Key', async
     body: { app: 'claude', name: '老式单Key渠道', base_url: `http://127.0.0.1:${mockPort}`, api_key: 'sk-legacy-one-0001', models: ['claude-opus-5'] },
   });
   const id = JSON.parse(created.text).id;
-  routesBackup.push(mod._state.routes);
-  mod._state.routes = { rules: [{ id: 'rlg', match: 'lgprobe', provider: id, model: '', enabled: true }], default: { provider: '', model: '' } };
+  const restoreRoutes = await swapRoutes([{ id: 'rlg', match: 'lgprobe', provider: id, model: '', enabled: true }]);
 
   // 控制台看到的是合成的一条「账号1」——老渠道也有清单可点,不是空白
   const before = JSON.parse((await rawRequest(uiPort, 'GET', '/api/state')).text).providers.claude.find(x => x.id === id);
@@ -341,7 +353,7 @@ test('老式单 Key 渠道:控制台加第二把 Key 不会挤掉老 Key', async
   assert.strictEqual(mock.requests.at(-1).headers['x-api-key'], 'sk-second-two-0002');
 
   await rawRequest(uiPort, 'DELETE', `/api/providers/${id}`);
-  mod._state.routes = routesBackup.pop();
+  await restoreRoutes();
 });
 
 test('日志过滤与统计聚合', async () => {

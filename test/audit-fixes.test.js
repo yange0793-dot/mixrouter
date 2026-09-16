@@ -407,6 +407,64 @@ test('P2-4 字符串 input 与等价数组一样能命中 when.body 内容分流
   assert.strictEqual(bodyRouteText({ input: '' }), '');
 });
 
+// ---------------------------------------------------------------- 二轮自查新发现
+// 这三条是修完审计报告后自己继续排查时发现的,不在原报告里
+test('删除渠道必须解开引用它的路由,不留僵尸引用', async () => {
+  const created = JSON.parse((await rawRequest(uiPort, 'POST', '/api/providers', {
+    body: { app: 'claude', name: '待删', base_url: 'https://del.example.com', api_key: 'sk-del', models: ['del-model'] },
+  })).text);
+  const id = created.id;
+  const savedRules = JSON.parse(fs.readFileSync(path.join(TMP, 'routes.json'), 'utf8'));
+  // 一批规则:单选引用、池引用、default 引用、以及一个无关规则
+  await rawRequest(uiPort, 'PUT', '/api/routes', { body: { rules: [
+    { id: 'rd1', match: 'del-a', provider: id, model: '', enabled: true },
+    { id: 'rd2', match: 'del-b', pool: [{ provider: id }, { provider: 'pdir' }], strategy: 'round_robin', enabled: true },
+    { id: 'rd3', match: 'keep', provider: 'pdir', model: '', enabled: true },
+  ], default: { provider: id, model: '' } } });
+  await rawRequest(uiPort, 'DELETE', `/api/providers/${id}`);
+
+  const st = JSON.parse((await rawRequest(uiPort, 'GET', '/api/state')).text);
+  assert.strictEqual(st.routes.rules.find(r => r.id === 'rd1').provider, '', '单选引用要清空');
+  assert.deepStrictEqual(st.routes.rules.find(r => r.id === 'rd2').pool.map(m => m.provider), ['pdir'], '池里的引用要摘掉,别的成员留着');
+  assert.strictEqual(st.routes.default.provider, '', 'default 的引用也要清');
+  assert.strictEqual(st.routes.rules.find(r => r.id === 'rd3').provider, 'pdir', '无关规则不许动');
+  // 落盘也要一致:控制台刷新后不能又看到僵尸引用
+  const onDisk = JSON.parse(fs.readFileSync(path.join(TMP, 'routes.json'), 'utf8'));
+  assert.ok(!JSON.stringify(onDisk).includes(id), '磁盘上不该再留已删渠道的 id');
+
+  await rawRequest(uiPort, 'PUT', '/api/routes', { body: savedRules });
+});
+
+test('控制台写接口拒绝跨站来源(CSRF/DNS-rebinding)', async () => {
+  const post = (headers) => rawRequest(uiPort, 'POST', '/api/providers', {
+    headers, body: { app: 'claude', name: '跨站', base_url: 'https://csrf.example.com', api_key: 'sk-csrf' },
+  });
+  // 浏览器发的跨站请求带 Sec-Fetch-Site: cross-site
+  const cross = await post({ 'Sec-Fetch-Site': 'cross-site', Origin: 'https://evil.example.com' });
+  assert.strictEqual(cross.status, 403, '跨站写必须被拒');
+  // 只有 Origin、且与 Host 不一致:同样拒
+  const originOnly = await post({ Origin: 'https://evil.example.com' });
+  assert.strictEqual(originOnly.status, 403, 'Origin 与 Host 不一致必须拒');
+  // 同源控制台必须放行
+  const same = await post({ Origin: `http://127.0.0.1:${uiPort}`, 'Sec-Fetch-Site': 'same-origin' });
+  assert.strictEqual(same.status, 200, '同源控制台不能被误拦');
+  if (same.status === 200) await rawRequest(uiPort, 'DELETE', `/api/providers/${JSON.parse(same.text).id}`);
+  // 本机 CLI / mixctl 不发 Origin,照常放行(这不是鉴权,只是拦浏览器跨站)
+  const cli = await post({});
+  assert.strictEqual(cli.status, 200, '无 Origin 的本机客户端必须放行');
+  if (cli.status === 200) await rawRequest(uiPort, 'DELETE', `/api/providers/${JSON.parse(cli.text).id}`);
+  // 读接口不受影响
+  assert.strictEqual((await rawRequest(uiPort, 'GET', '/api/state')).status, 200);
+});
+
+test('渠道列表与状态接口都不出明文 Key', async () => {
+  for (const p of ['/api/state', '/api/health', '/api/routes', '/api/slots']) {
+    const r = await rawRequest(uiPort, 'GET', p);
+    assert.ok(!r.text.includes('sk-c'), `${p} 不得含明文 Key`);
+    assert.ok(!/"api_key"\s*:\s*"[^"]+"/.test(r.text), `${p} 不得带 api_key 字段明文`);
+  }
+});
+
 after(() => {
   for (const s of sockets) { try { s.destroy(); } catch {} }
   try { server.close(); } catch {}
