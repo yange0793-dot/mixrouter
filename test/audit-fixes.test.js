@@ -72,6 +72,18 @@ const server = http.createServer((req, res) => {
       res.writeHead(500, { 'content-type': 'text/event-stream' });
       return res.end(JSON.stringify({ error: { type: 'server_error', message: '配额池已耗尽 (trace_id=zzz)' } }));
     }
+    if (mode === 'midStreamAbort') {
+      // 上游已经交出响应头(200 + SSE),流到一半直接掐断:没有终态事件。
+      // 客户端最终会拿到 502。这条钉的是**日志必须跟着客户端走**:以前 upstreamDead
+      // 先 finishEntry() 再 sendErr(),entry.status 还停在上游的 200,于是
+      // requests.jsonl 记成功、客户端拿 502 —— 故障在日志里凭空消失。
+      res.writeHead(200, { 'content-type': 'text/event-stream' });
+      const sse = o => res.write(`event: ${o.type}\ndata: ${JSON.stringify(o)}\n\n`);
+      sse({ type: 'response.created', response: { id: 'r1', model: body.model } });
+      sse({ type: 'response.output_text.delta', output_index: 0, delta: '半截' });
+      setTimeout(() => { try { res.destroy(); } catch {} }, 30);
+      return;
+    }
     if (req.url.includes('/responses')) {
       if (jsonAlways || !body.stream) {
         res.writeHead(200, { 'content-type': 'application/json' });
@@ -682,6 +694,243 @@ test('渠道列表与状态接口都不出明文 Key', async () => {
     assert.ok(!r.text.includes('sk-c'), `${p} 不得含明文 Key`);
     assert.ok(!/"api_key"\s*:\s*"[^"]+"/.test(r.text), `${p} 不得带 api_key 字段明文`);
   }
+});
+
+// ---------------------------------------------------------------- 第二轮审计(另一会话报来的)
+// 上游把载荷只放在 *.done / item 生命周期事件里(一个 *.delta 都不发)时,以前整段丢弃:
+// 客户端拿到 200 + 空正文 / input:{} 的空工具调用,而日志里记着成功。
+// 这几条都是**静默**丢,所以每条都双向钉:既要"补回来",也要"不许重复发"。
+function streamOf(events) {
+  const frames = [];
+  const res = { headersSent: false, writableEnded: false, destroyed: false,
+    writeHead() { this.headersSent = true; }, write(c) { frames.push(String(c)); return true; }, end() { this.writableEnded = true; } };
+  const st = new wire.AnthropicStream(res, 'm', {});
+  for (const ev of events) st.feed(`data: ${JSON.stringify(ev)}\n\n`);
+  return frames.join('');
+}
+
+test('R2-1 文本只出现在 output_text.done:要补发给客户端', () => {
+  const out = streamOf([
+    { type: 'response.created', response: { id: 'r', status: 'in_progress', model: 'm' } },
+    { type: 'response.output_item.added', output_index: 0, item: { type: 'message', id: 'm1', content: [] } },
+    { type: 'response.output_text.done', output_index: 0, item_id: 'm1', text: '完整答案' },
+    { type: 'response.completed', response: { id: 'r', status: 'completed', model: 'm', output: [], usage: {} } },
+  ]);
+  assert.ok(out.includes('完整答案'), 'output_text.done 的文本必须到客户端');
+  assert.strictEqual((out.match(/"type":"text_delta"/g) || []).length, 1, '只能补一次');
+});
+
+test('R2-2 增量与 done 都发时不重复(这是补发最危险的副作用)', () => {
+  const out = streamOf([
+    { type: 'response.created', response: { id: 'r', status: 'in_progress', model: 'm' } },
+    { type: 'response.output_item.added', output_index: 0, item: { type: 'message', id: 'm1', content: [] } },
+    { type: 'response.output_text.delta', output_index: 0, item_id: 'm1', delta: '完整' },
+    { type: 'response.output_text.delta', output_index: 0, item_id: 'm1', delta: '答案' },
+    { type: 'response.output_text.done', output_index: 0, item_id: 'm1', text: '完整答案' },
+    { type: 'response.completed', response: { id: 'r', status: 'completed', model: 'm', output: [], usage: {} } },
+  ]);
+  const text = (out.match(/"text":"([^"]*)"/g) || []).join('');
+  assert.ok(!/完整答案.*完整答案/.test(text), '同一段文本不得发两遍');
+  assert.strictEqual((out.match(/"type":"text_delta"/g) || []).length, 2, '增量两帧,补发 0 帧');
+});
+
+test('R2-3 工具参数只在 function_call_arguments.done / item 里:要补齐', () => {
+  for (const events of [
+    [ // 官方 done 事件带完整 arguments
+      { type: 'response.output_item.added', output_index: 0, item: { type: 'function_call', id: 'f1', call_id: 'c1', name: 'Read' } },
+      { type: 'response.function_call_arguments.done', output_index: 0, item_id: 'f1', arguments: '{"file_path":"/tmp/a"}' },
+      { type: 'response.output_item.done', output_index: 0, item: { type: 'function_call', id: 'f1', call_id: 'c1', name: 'Read' } },
+      { type: 'response.completed', response: { status: 'completed', usage: {} } },
+    ],
+    [ // 只在 item 里
+      { type: 'response.output_item.added', output_index: 0, item: { type: 'function_call', id: 'f1', call_id: 'c1', name: 'Read' } },
+      { type: 'response.output_item.done', output_index: 0, item: { type: 'function_call', id: 'f1', call_id: 'c1', name: 'Read', arguments: '{"file_path":"/tmp/a"}' } },
+      { type: 'response.completed', response: { status: 'completed', usage: {} } },
+    ],
+  ]) {
+    const out = streamOf(events);
+    assert.ok(out.includes('file_path'), '工具参数必须到客户端,不能是 input:{}');
+  }
+});
+
+test('R2-4 思考只在 reasoning_summary_text.done / reasoning item 里:要补齐', () => {
+  for (const events of [
+    [
+      { type: 'response.output_item.added', output_index: 0, item: { type: 'reasoning', id: 'r1', summary: [] } },
+      { type: 'response.reasoning_summary_text.done', output_index: 0, item_id: 'r1', text: '先想一下' },
+      { type: 'response.completed', response: { status: 'completed', usage: {} } },
+    ],
+    [
+      { type: 'response.output_item.added', output_index: 0, item: { type: 'reasoning', id: 'r1' } },
+      { type: 'response.output_item.done', output_index: 0, item: { type: 'reasoning', id: 'r1', summary: [{ type: 'summary_text', text: '先想一下' }] } },
+      { type: 'response.completed', response: { status: 'completed', usage: {} } },
+    ],
+  ]) {
+    const out = streamOf(events);
+    assert.ok(out.includes('先想一下'), '思考内容必须到客户端');
+  }
+});
+
+test('R2-5 对象形状的 tool arguments 不能被 String() 成 [object Object]', () => {
+  // 上游直接把对象塞进 arguments。以前 String({}) → "[object Object]" → JSON.parse 必失败
+  // → 一次参数完好的调用被判成"参数残缺"丢掉。
+  const j = { id: 'r', status: 'completed', model: 'm', usage: {},
+    output: [{ type: 'function_call', call_id: 'c', name: 'Bash', arguments: { cmd: 'ls' } }] };
+  assert.strictEqual(wire.responsesErrorOf(j), null, '形状完好的调用不该被判成残缺');
+  assert.deepStrictEqual(wire.responsesToAnthropic(j, 'm').content[0].input, { cmd: 'ls' });
+});
+
+test('R2-6 emitAnthropicSse 不得二次变换 usage(缓存命中会凭空消失)', () => {
+  // 上游忽略 stream 直回 JSON,body.stream=true 时走这条路。喂进去的 usage 已经是
+  // Anthropic 口径(responsesToAnthropic 的产物),再过一遍 Responses 口径的 usageOf
+  // 就会把 cache_read_input_tokens 整个丢掉。
+  const frames = [];
+  const res = { headersSent: false, writableEnded: false, destroyed: false,
+    writeHead() { this.headersSent = true; }, write(c) { frames.push(String(c)); return true; }, end() {} };
+  wire.emitAnthropicSse(res, { id: 'x', type: 'message', role: 'assistant', model: 'm',
+    content: [{ type: 'text', text: 'hi' }], stop_reason: 'end_turn',
+    usage: { input_tokens: 600, output_tokens: 30, cache_read_input_tokens: 400 } }, {}, null);
+  const out = frames.join('');
+  assert.ok(out.includes('"cache_read_input_tokens":400'), '缓存命中数必须保留在 message_delta 里');
+  assert.ok(out.includes('"input_tokens":600'), 'input_tokens 不得被二次扣减');
+});
+
+test('R2-7 上游流中途夭折:日志状态必须是客户端真正拿到的 502,不是上游的 200', async () => {
+  // requests.jsonl 是渠道健康与用量审计的唯一依据。这条走**anthropic 直通非流**那条分支
+  // (客户端非流、上游是 SSE,收进内存攒包):夭折时客户端拿 502,而那里以前
+  // finishEntry() 在前、sendErr() 在后 —— entry.status 还停在上游的 200,
+  // 于是日志记成功、客户端拿 502,一整类客户端可见的故障在日志里凭空消失。
+  // (实测过:转换线非流分支本来就是对的,只有这条直通线倒置。)
+  mode = 'midStreamAbort';
+  try {
+    const r = await rawRequest(proxyPort, 'POST', '/v1/messages', {
+      body: { model: 'claude-direct', max_tokens: 32, messages: [{ role: 'user', content: 'hi' }] },
+    });
+    assert.strictEqual(r.status, 502, `客户端要拿到 502(实际 ${r.status})`);
+    const e = lastRequestLog();
+    assert.strictEqual(e.status, 502, `客户端拿到 ${r.status},日志就必须是 ${r.status}(实际 ${e.status})`);
+    assert.ok(e.err, 'err 不能是空串,得留下夭折原因');
+  } finally { mode = 'json'; }
+});
+
+test('R2-8 chat 线:finish_reason 缺失时半截工具参数不得放行', () => {
+  // responses 线一直是无条件查的,chat 线以前只在 finish_reason 存在且非 length 时才查,
+  // 于是上游漏发 finish_reason(常态)时,半截参数被当成一次可执行调用发出去。
+  // 半截参数:故意缺一个右引号 + 右花括号
+  const TRUNC = '{"file_path":"a.tx';
+  const mk = fr => {
+    const choice = { message: { role: 'assistant', tool_calls: [{ id: 'c1', type: 'function', function: { name: 'Write', arguments: TRUNC } }] } };
+    if (fr !== undefined) choice.finish_reason = fr;
+    return { id: 'c', model: 'm', choices: [choice] };
+  };
+  for (const fr of [undefined, null, 'stop', 'tool_calls']) {
+    assert.ok(mod.wireChat.chatErrorOf(mk(fr)), `finish_reason=${String(fr)} 时半截参数必须被拦下`);
+  }
+  // 真正的截断(length)由 stop_reason=max_tokens 如实表达,不算错误
+  assert.strictEqual(mod.wireChat.chatErrorOf(mk('length')), null);
+});
+
+test('R2-9 渠道 API Key 里的换行:写入就拒,存量脏数据要说清楚而不是挂死', async () => {
+  // Node 的 transport.request 对含控制字符的头值**同步**抛;那一抛在 tryCandidate 里、
+  // 任何 try 之外 —— 请求凭空消失:不写日志、客户端干等、上游一次都没调到。
+  const bad = await rawRequest(uiPort, 'POST', '/api/providers',
+    { headers: { 'Content-Type': 'application/json' },
+      body: { name: '脏', base_url: 'https://x.example.com', api_key: 'sk-a\nX-Injected: yes', models: ['m'] } });
+  assert.strictEqual(bad.status, 400, '含换行的 Key 必须在写入时就拒绝');
+  assert.ok(/控制字符|换行/.test(bad.text));
+
+  // 全空格的 Key 是 PUT 里"不改动"的哨兵,不能把一把能用的 Key 冲成空格
+  const blank = await rawRequest(uiPort, 'PUT', '/api/providers/pconv',
+    { headers: { 'Content-Type': 'application/json' }, body: { api_key: '   ' } });
+  assert.strictEqual(blank.status, 200);
+  assert.strictEqual(mod._state.store.claude.find(p => p.id === 'pconv').api_key, 'sk-c', '空格不得覆盖已有 Key');
+});
+
+test('R2-10 存量脏 Key(写入闸门之前存进去的):换后备渠道,并如实记日志', async () => {
+  const p = mod._state.store.claude.find(x => x.id === 'pconv');
+  const keep = p.api_key;
+  // 让转换渠道的后备是直通渠道,才谈得上故障转移
+  const saved = JSON.parse(fs.readFileSync(path.join(TMP, 'routes.json'), 'utf8'));
+  try {
+    await rawRequest(uiPort, 'PUT', '/api/routes', { body: { rules: [
+      { id: 'rconv', match: 'claude-conv', pool: [{ provider: 'pconv', model: 'claude-conv' }, { provider: 'pdir', model: 'claude-direct' }], strategy: 'priority', model: 'claude-conv' },
+    ], default: { provider: 'pdir', model: 'claude-direct' } } });
+    p.api_key = 'sk-c\nX-Injected: yes';
+    mod._state.resetHealth();
+    // 清冷却与会话粘性:前面几条测试把 pdir 打进过冷却(它就成了首选,失败转移也就无从发生),
+    // 会话粘性也会把 pconv 钉住。两个都得清,这条量的才是"脏 Key 渠道失败后换后备"。
+    for (const k of Object.keys(mod._state.cooldowns)) delete mod._state.cooldowns[k];
+    mod._state.sessions.clear();
+    const r = await rawRequest(proxyPort, 'POST', '/v1/messages', {
+      headers: { 'x-claude-code-session-id': 'r2-10-fresh' },
+      body: { model: 'claude-conv', max_tokens: 32, messages: [{ role: 'user', content: 'hi' }] },
+    });
+    // 这条渠道自己发不出去,但有后备时应当换过去而不是把请求吞掉
+    assert.strictEqual(r.status, 200, `应当换到后备渠道,实际 ${r.status}`);
+    assert.strictEqual(lastRequestLog().failover, true, '要如实记为故障转移');
+  } finally {
+    p.api_key = keep;
+    fs.writeFileSync(path.join(TMP, 'routes.json'), JSON.stringify(saved));
+  }
+});
+
+test('R2-11 settings.json 有 BOM:必须解析成功且保留 permissions/hooks/statusLine', async () => {
+  // 这一条是"hooks 凭空消失"的根因:JSON.parse 不认 BOM,以前 catch {} 退回 {} 再写回,
+  // 整个文件就只剩我们塞进去的那几个 env 键,接口还回 200。
+  const keep = fs.existsSync(process.env.MIXR_CLAUDE_SETTINGS) ? fs.readFileSync(process.env.MIXR_CLAUDE_SETTINGS, 'utf8') : null;
+  const rich = '﻿' + JSON.stringify({ permissions: { allow: ['Bash(ls:*)'] }, hooks: { PreToolUse: [{ matcher: 'x' }] },
+    statusLine: { type: 'command', command: 'y' }, env: { KEEP: 'yes', ANTHROPIC_BASE_URL: 'https://old' } }, null, 2);
+  try {
+    fs.writeFileSync(process.env.MIXR_CLAUDE_SETTINGS, rich);
+    const r = await rawRequest(uiPort, 'POST', '/api/switch/pdir');
+    assert.strictEqual(r.status, 200, '带 BOM 的合法 JSON 不该写失败');
+    const after = JSON.parse(fs.readFileSync(process.env.MIXR_CLAUDE_SETTINGS, 'utf8'));
+    assert.ok(after.permissions, 'permissions 必须保留');
+    assert.ok(after.hooks, 'hooks 必须保留');
+    assert.ok(after.statusLine, 'statusLine 必须保留');
+    assert.strictEqual(after.env.KEEP, 'yes', '用户自己的 env 变量必须保留');
+    assert.strictEqual(after.env.ANTHROPIC_BASE_URL, `http://127.0.0.1:${upPort}`, '只改该改的那一项(pdir 的 base_url)');
+  } finally {
+    if (keep === null) { try { fs.unlinkSync(process.env.MIXR_CLAUDE_SETTINGS); } catch {} }
+    else fs.writeFileSync(process.env.MIXR_CLAUDE_SETTINGS, keep);
+  }
+});
+
+test('R2-12 settings.json 解析不了:宁可拒绝写入,也不许把它覆盖掉', async () => {
+  for (const [name, text] of [['行内注释', '{\n// c\n"env":{"KEEP":"1"}}'], ['尾逗号', '{"env":{"KEEP":"1"},}']]) {
+    const keep = fs.existsSync(process.env.MIXR_CLAUDE_SETTINGS) ? fs.readFileSync(process.env.MIXR_CLAUDE_SETTINGS, 'utf8') : null;
+    try {
+      fs.writeFileSync(process.env.MIXR_CLAUDE_SETTINGS, text);
+      const r = await rawRequest(uiPort, 'POST', '/api/switch/pdir');
+      assert.strictEqual(r.status, 400, `${name}:解析不了就必须拒绝,不能当空文件覆盖`);
+      assert.strictEqual(fs.readFileSync(process.env.MIXR_CLAUDE_SETTINGS, 'utf8'), text, `${name}:原文件必须原封不动`);
+    } finally {
+      if (keep !== null) fs.writeFileSync(process.env.MIXR_CLAUDE_SETTINGS, keep);
+    }
+  }
+});
+
+test('R2-13 控制台写接口的类型闸门:畸形输入 400,不许存成 [object Object]', async () => {
+  const cases = [
+    ['PUT', '/api/providers/pconv', { models: {} }, 'models 是对象'],
+    ['PUT', '/api/providers/pconv', { models: [null, {}, 5] }, 'models 里有非字符串'],
+    ['PUT', '/api/providers/pconv', { slots: 'nope' }, 'slots 是字符串(以前会把全部槽位清空)'],
+    ['PUT', '/api/providers/pconv', { note: {} }, 'note 是对象'],
+    ['PUT', '/api/providers/pconv', { active_key: {} }, 'active_key 是对象(以前会静默切回第一把)'],
+    ['POST', '/api/providers', { name: {}, base_url: 'https://x.example.com' }, 'name 是对象'],
+    ['PUT', '/api/routes', { rules: [{ id: 'rw', match: 'm', when: { body: {} }, provider: 'pconv', model: 'claude-conv' }] }, 'when.body 是对象'],
+  ];
+  for (const [method, p, body, label] of cases) {
+    const r = await rawRequest(uiPort, method, p, { headers: { 'Content-Type': 'application/json' }, body });
+    assert.strictEqual(r.status, 400, `${label} 必须 400(实际 ${r.status}:${r.text.slice(0, 80)})`);
+  }
+  // 正常的字符串形态仍然照收
+  const ok = await rawRequest(uiPort, 'PUT', '/api/providers/pconv',
+    { headers: { 'Content-Type': 'application/json' }, body: { models: ['claude-conv', 'm2'], note: '正常' } });
+  assert.strictEqual(ok.status, 200);
+  const p = mod._state.store.claude.find(x => x.id === 'pconv');
+  assert.deepStrictEqual(p.models, ['claude-conv', 'm2']);
+  assert.strictEqual(p.note, '正常');
 });
 
 after(() => {

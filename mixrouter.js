@@ -232,8 +232,21 @@ const slotAlias = (app, name) => 'mixr-' + name;
 // 渠道级模型映射(cc-switch 同款):直连「切换」时写入对应 env,值可带 [1M] 能力声明
 const CLAUDE_SLOT_KEYS = ['opus', 'sonnet', 'fable', 'haiku', 'subagent'];
 const normalizeChannelSlots = slots => {
+  // 传了非对象(字符串/数字/数组)就明确报错。以前这里是 `typeof slots === 'object' ? slots : {}`,
+  // 于是 {slots:"nope"} 会把该渠道**所有槽位一次清空**并回 200:用户以为自己改的是某一样,
+  // 实际把整组映射抹平了,而且没有任何提示。
+  if (slots !== undefined && slots !== null && (typeof slots !== 'object' || Array.isArray(slots)))
+    throw zcodeConfig.invalid('slots 必须是对象(键为槽位名,值为模型名)');
   const src = (slots && typeof slots === 'object') ? slots : {};
-  return Object.fromEntries(CLAUDE_SLOT_KEYS.map(k => [k, String(src[k] || '').trim()]));
+  const out = {};
+  for (const k of CLAUDE_SLOT_KEYS) {
+    const v = src[k];
+    if (v === undefined || v === null || v === '') { out[k] = ''; continue; }
+    if (typeof v !== 'string' && !(typeof v === 'number' && Number.isFinite(v)))
+      throw zcodeConfig.invalid(`slots.${k} 必须是字符串`);
+    out[k] = String(v).trim();
+  }
+  return out;
 };
 const CODEX_SLOT_NAME_RE = /^[a-z0-9][a-z0-9-]{0,23}$/;
 
@@ -368,7 +381,13 @@ function normalizeRule(r) {
     .filter(Boolean);
   const when = {};
   for (const f of ['session', 'ua', 'token', 'body']) {
-    if (src.when && src.when[f]) when[f] = String(src.when[f]).trim();
+    const v = src.when && src.when[f];
+    if (v === undefined || v === null || v === '') continue;
+    // when.* 是匹配用的字符串。以前无条件 String():`{body:{}}` 会变成 "[object Object]"
+    // 存进路由,此后这条规则再也匹配不上任何东西,而控制台里它看着好好的。
+    if (typeof v !== 'string' && !(typeof v === 'number' && Number.isFinite(v)))
+      throw zcodeConfig.invalid(`路由规则的 when.${f} 必须是字符串`);
+    when[f] = String(v).trim();
   }
   const p = Number(src.priority);
   return {
@@ -1445,6 +1464,21 @@ function proxyHandler(req, res) {
       // 客户端重试,而上游照常跑完照常扣费,requests.jsonl 里 123 发全挂在首字节超时就是这么
       // 来的。responses/chat 直通维持客户端原形状。
       const upstreamStream = ((wire === 'anthropic' && ep.kind === 'messages') || conv || (wire === 'chat' && ep.kind === 'responses')) ? true : !!body.stream;
+      // 存量脏凭据:控制台的写入闸门是后加的,已经躺在 providers.json 里的换行 Key 还可能被
+      // 转发到。**不要**悄悄把它洗干净再发出去——那样上游只会回一个没头没脑的 401,用户看到
+      // 的是"Key 失效了",而真正的原因是数据里有控制字符。明确报出来,并说清去哪修。
+      // (不能就这么发出去:transport.request 会同步抛,吞掉整条请求。见下面那个 try)
+      if (hasCtlChar(provider.api_key)) {
+        releaseBreaker('rejected', '', 0);
+        if (i + 1 < ordered.length) { entry.failover = true; return tryCandidate(i + 1); }
+        entry.ms = Date.now() - started;
+        entry.status = 502;
+        entry.err = `渠道 ${provider.name} 的 API Key 含换行或控制字符,无法发送`;
+        entry.err_class = 'bad_credential';
+        finalize();
+        return sendErr(502, 'api_error',
+          `上游 ${provider.name} 的 API Key 含换行或控制字符,请求无法发出。请到控制台 http://127.0.0.1:${UI_PORT} 重新粘贴该渠道的 API Key`, 'bad_credential');
+      }
       const headers = wire === 'anthropic' ? buildUpstreamHeaders(provider, req) : buildOpenAiHeaders(provider, req, upstreamStream);
       // [1M] 后缀与 beta 头只对 Anthropic 上游有意义;Responses 上游收的是裸名
       const model = wire === 'anthropic' ? applyModel(member.model || modelIn, headers) : wireResponses.stripModelSuffix(member.model || modelIn);
@@ -1523,7 +1557,13 @@ function proxyHandler(req, res) {
       }, Math.max(1, deadlineAt - Date.now()));
       if (headerDeadline.unref) headerDeadline.unref();
       activeTimers = { bodyTimer: null, deadlineTimer: headerDeadline };
-      const creq = transport.request({
+      // transport.request 会**同步**抛:请求头里混进控制字符(渠道 Key 是从控制台抄进来的,
+      // 粘贴时带个换行太容易了)、hostname 非法等等。它抛在这里就等于这一次请求凭空消失——
+      // 不走 nextOrFail、不写日志、不还熔断名额,客户端干等到自己的超时,而日志里一个字都没有。
+      // 落进 catch 后走正常的失败链路:换下一个候选,或按网络错误如实收尾。
+      let creq;
+      try {
+        creq = transport.request({
         protocol: upstream.protocol, hostname: upstream.hostname,
         port: upstream.port || (upstream.protocol === 'https:' ? 443 : 80),
         path: joinUpstreamPath(upstream.pathname, upstreamPathOf(wire, ep)),
@@ -1636,9 +1676,21 @@ function proxyHandler(req, res) {
           responseDone = true;
           entry.err = entry.err || String(why);
           entry.err_class = entry.err_class || errClass;
-          finishEntry();
           const status = (opts && opts.status) || 502;
           const what = (opts && opts.message) || '响应中断';
+          // 客户端真正拿到的状态码必须在写日志**之前**落进 entry。
+          // 以前这里 finishEntry() 先跑,sendErr() 后跑:entry.status 还停在上面那句
+          // entry.status = cres.statusCode(常常是 200),于是 requests.jsonl 里记着
+          // "status":200 而客户端手里是 502。requests.jsonl 是渠道健康/用量审计的唯一
+          // 依据,这等于让上游看起来比实际健康,把一整类客户端可见的故障埋掉。
+          entry.status = status;
+          // 熔断许可兜底归还。正常路径上它已经在响应头到达时归还过(200 记 success、
+          // 4xx 记 rejected),而 acquire 返回的 releaser 是幂等的,所以这里平时是空操作;
+          // 留着是为了万一将来有哪条路径把响应头那段跳过去了,半开探测名额也不会泄漏
+          // ——名额不还,这个渠道会永远卡在不可用,只能靠控制台手动 reset。
+          // 客户端主动断开时 res.on('close') 已按 'cancelled' 归还,同样不会重复计数。
+          if (releaseCurrent) releaseCurrent('failure', String(why), 0);
+          finishEntry();
           if (!res.headersSent) sendErr(status, 'api_error', `上游 ${provider.name} ${what}: ${why}`, errClass);
           else if (!res.writableEnded) { try { res.end(); } catch {} }
         };
@@ -1747,7 +1799,14 @@ function proxyHandler(req, res) {
                 try { msg = wireResponses.collectAnthropicMessage(sink.text()); }
                 catch (e) { parseError = e; }
               }
-              if (sink && (parseError || (r && r.aborted))) {
+              // 非流客户端:攒下的流只有在完整终态可重建时才回 200;断流、错误事件或损坏的
+              // 工具参数统一回 502,不能把残缺 SSE 伪装成成功 JSON。
+              // 客户端最终拿到的状态码必须**先**算进 entry 再写日志:以前 finishEntry() 在前、
+              // res.writeHead(502) 在后,requests.jsonl 里记着 200 而客户端手里是 502。
+              // requests.jsonl 是渠道健康与用量审计的唯一依据,这种倒置会让一整类客户端可见的
+              // 故障在日志里直接消失。(chat 转换分支与本分支同构,改动要同步。)
+              const willFail = !!(sink && !res.headersSent && !clientClosed && !msg);
+              if (willFail || (sink && (parseError || (r && r.aborted)))) {
                 entry.status = 502;
                 entry.err = entry.err || (parseError && parseError.message) || (r && r.detail) || '上游流中断';
                 entry.err_class = entry.err_class || 'stream_aborted';
@@ -1756,10 +1815,8 @@ function proxyHandler(req, res) {
                 in: u.input_tokens || 0, out: u.output_tokens || 0,
                 cache_read: u.cache_read_input_tokens || 0,
               });
-              // 非流客户端:攒下的流只有在完整终态可重建时才回 200;断流、错误事件或损坏的
-              // 工具参数统一回 502,不能把残缺 SSE 伪装成成功 JSON。
               if (sink && !res.headersSent && !clientClosed) {
-                if (msg) {
+                if (!willFail) {
                   res.writeHead(200, { ...outHeaders, 'Content-Type': 'application/json' });
                   try { return res.end(JSON.stringify(msg)); } catch { return; }
                 }
@@ -1852,7 +1909,14 @@ function proxyHandler(req, res) {
                 try { msg = wireResponses.collectAnthropicMessage(sink.text()); }
                 catch (e) { parseError = e; }
               }
-              if (sink && (parseError || (r && r.aborted))) {
+              // 非流客户端:攒下的流只有在完整终态可重建时才回 200;断流、错误事件或损坏的
+              // 工具参数统一回 502,不能把残缺 SSE 伪装成成功 JSON。
+              // 客户端最终拿到的状态码必须**先**算进 entry 再写日志:以前 finishEntry() 在前、
+              // res.writeHead(502) 在后,requests.jsonl 里记着 200 而客户端手里是 502。
+              // requests.jsonl 是渠道健康与用量审计的唯一依据,这种倒置会让一整类客户端可见的
+              // 故障在日志里直接消失。(chat 转换分支与本分支同构,改动要同步。)
+              const willFail = !!(sink && !res.headersSent && !clientClosed && !msg);
+              if (willFail || (sink && (parseError || (r && r.aborted)))) {
                 entry.status = 502;
                 entry.err = entry.err || (parseError && parseError.message) || (r && r.detail) || '上游流中断';
                 entry.err_class = entry.err_class || 'stream_aborted';
@@ -1861,10 +1925,8 @@ function proxyHandler(req, res) {
                 in: u.input_tokens || 0, out: u.output_tokens || 0,
                 cache_read: u.cache_read_input_tokens || 0,
               });
-              // 非流客户端:攒下的流只有在完整终态可重建时才回 200;断流、错误事件或损坏的
-              // 工具参数统一回 502,不能把残缺 SSE 伪装成成功 JSON。
               if (sink && !res.headersSent && !clientClosed) {
-                if (msg) {
+                if (!willFail) {
                   res.writeHead(200, { ...outHeaders, 'Content-Type': 'application/json' });
                   try { return res.end(JSON.stringify(msg)); } catch { return; }
                 }
@@ -1947,10 +2009,14 @@ function proxyHandler(req, res) {
             try { msg = wireResponses.collectAnthropicMessage(sink.text()); }
             catch (e) { parseError = e; }
             const u = (msg && msg.usage) || {};
-            if (parseError) {
+            // 客户端拿不到 200 时状态码要先落进 entry:sendErr 会改 entry.status,但它跑在
+            // finishEntry() 之后,那一条日志已经写完了 —— requests.jsonl 里留着 200,客户端
+            // 手里是 502。同 conv 分支,顺序反过来。
+            const willFail = !res.headersSent && !msg;
+            if (parseError || willFail) {
               entry.status = 502;
-              entry.err = parseError.message;
-              entry.err_class = 'stream_aborted';
+              entry.err = entry.err || (parseError && parseError.message) || '响应中断';
+              entry.err_class = entry.err_class || 'stream_aborted';
             }
             finishEntry({ in: u.input_tokens || 0, out: u.output_tokens || 0, cache_read: u.cache_read_input_tokens || 0 });
             if (res.headersSent) return;
@@ -1981,6 +2047,13 @@ function proxyHandler(req, res) {
           });
         }
       });
+      // 见上面 try:transport.request 同步抛时不能把这一次请求吞掉。定时器已经建好,要先拆。
+      } catch (e) {
+        clearAttemptTimers();
+        releaseBreaker('failure', (e && e.code) || (e && e.message) || 'request error', 0);
+        if (clientClosed) return;
+        return nextOrFail(0, (e && (e.code || e.message)) || '上游请求构造失败', 'network_error');
+      }
       activeReq = creq;
       creq.on('timeout', () => {
         if (done) return;
@@ -2008,10 +2081,11 @@ function clientToken(req) {
 
 // 转发到上游时的请求头:渠道自定义 UA 优先,其次客户端 UA,最后兜底 claude-cli UA
 function buildUpstreamHeaders(provider, req) {
+  const key = authHeaderValue(provider.api_key);
   const headers = {
     'Content-Type': 'application/json',
-    'x-api-key': provider.api_key,
-    'Authorization': 'Bearer ' + provider.api_key,
+    'x-api-key': key,
+    'Authorization': 'Bearer ' + key,
     'User-Agent': safeHeader(provider.ua) || safeHeader(req.headers['user-agent']) || DEFAULT_UA,
     'anthropic-version': req.headers['anthropic-version'] || '2023-06-01',
   };
@@ -2024,7 +2098,7 @@ function buildOpenAiHeaders(provider, req, stream) {
   const headers = {
     'Content-Type': 'application/json',
     'Accept': stream ? 'text/event-stream' : 'application/json',
-    'Authorization': 'Bearer ' + provider.api_key,
+    'Authorization': 'Bearer ' + authHeaderValue(provider.api_key),
     'User-Agent': safeHeader(provider.ua) || safeHeader(req.headers['user-agent']) || DEFAULT_UA_CODEX,
   };
   if (req.headers.originator) headers['originator'] = safeHeader(req.headers.originator);
@@ -2035,6 +2109,29 @@ function buildOpenAiHeaders(provider, req, stream) {
 }
 
 // ---------------------------------------------------------------- 客户端配置切换(cc-switch 式)
+// 读客户端配置文件(settings.json 这类)。**读不出来不等于文件是空的**——这一条踩过:
+// 原来这里统一是 `try { cfg = JSON.parse(readFileSync(...)) } catch {}`,解析一失败就退回 {}:
+//   · 文件带 UTF-8 BOM(Windows 记事本、某些编辑器另存就会加)、带 // 注释、带尾逗号
+//     → JSON.parse 抛 → cfg={} → 写回时整个文件只剩我们塞的那几个 env 键。
+//     permissions、hooks、statusLine、用户自己的 env 变量全部静默消失,而接口回的是 200,
+//     控制台还显示"配置正常"。备份文件是唯一能捡回来的东西。
+//   · BOM 本身顺手剥掉:JSON.parse 不认它,但文件内容其实是合法 JSON。
+// 现在:能解析就解析;解析不了就**拒绝写入**,把决定权交回用户(调用方负责这一句)。
+function readClientConfig(file) {
+  let text;
+  try { text = fs.readFileSync(file, 'utf8'); }
+  catch (e) { return { missing: true, cfg: {} }; }        // 文件不存在:从零建,正常
+  const stripped = text.charCodeAt(0) === 0xFEFF ? text.slice(1) : text;
+  if (!stripped.trim()) return { cfg: {} };               // 空文件/纯空白:同上
+  try { return { cfg: JSON.parse(stripped) }; }
+  catch (e) {
+    throw Object.assign(new Error(
+      `${file} 解析失败(${e.message}),为避免把它整个覆盖掉,本次写入已中止。` +
+      `请先修好该文件的 JSON(BOM、// 注释、尾逗号都会导致解析失败),或先备份再删掉它`),
+      { statusCode: 400 });
+  }
+}
+
 function backupFile(file) {
   if (!fs.existsSync(file)) return;
   const ts = new Date(); const z = n => String(n).padStart(2, '0');
@@ -2050,8 +2147,7 @@ function switchClaude(p) {
   // 直连写进去等于把客户端写坏(而且界面上还显示切换成功)。拒绝,让它走路由模式。
   if (wireOf(p, 'claude') !== 'anthropic')
     throw Object.assign(new Error(`该渠道标了 wire_api: ${wireOf(p, 'claude')}(模型只挂在 Codex/OpenAI 型通道上),直连后 Claude Code 的 /v1/messages 必然失败;请改用控制台的「路由模式」经本机代理转发`), { statusCode: 400 });
-  let cfg = {};
-  try { cfg = JSON.parse(fs.readFileSync(CLAUDE_SETTINGS, 'utf8')); } catch {}
+  let cfg = readClientConfig(CLAUDE_SETTINGS).cfg;
   backupFile(CLAUDE_SETTINGS);
   cfg.env = cfg.env || {};
   cfg.env.ANTHROPIC_BASE_URL = p.base_url;
@@ -2140,8 +2236,7 @@ function switchCodex(p) {
 // options.slots = true 时按当前槽位表同步 Claude 的槽位 env:
 //   已配置的槽写别名(mixr-…),没配置的槽只清理以前写入过的别名残留,用户手设的真实模型名不动
 function switchClaudeRouter(options = {}) {
-  let cfg = {};
-  try { cfg = JSON.parse(fs.readFileSync(CLAUDE_SETTINGS, 'utf8')); } catch {}
+  let cfg = readClientConfig(CLAUDE_SETTINGS).cfg;
   backupFile(CLAUDE_SETTINGS);
   cfg.env = cfg.env || {};
   cfg.env.ANTHROPIC_BASE_URL = ROUTER_URL;
@@ -2229,8 +2324,10 @@ function liveZcodeState() {
 const trimSlash = s => String(s || '').replace(/\/+$/, '');
 function liveState() {
   const live = {};
+  // 只读:解析不了就当没有(读不出配置只影响"漂移"提示,不该让整个控制台报错)。
+  // 写入路径走 readClientConfig,那里是"解析不了就拒绝写",两边的取舍不同是有意的。
   let cfg = {};
-  try { cfg = JSON.parse(fs.readFileSync(CLAUDE_SETTINGS, 'utf8')); } catch {}
+  try { cfg = readClientConfig(CLAUDE_SETTINGS).cfg; } catch {}
   const env = cfg.env || {};
   const claudeBase = env.ANTHROPIC_BASE_URL || '';
   const curClaude = current.claude && current.claude !== ROUTER_ID ? findProvider(current.claude) : null;
@@ -2346,6 +2443,43 @@ function publicProvider(p) {
     active_key: ring.some(k => k.id === p.active_key) ? p.active_key : ((ring[0] || {}).id || '') };
 }
 
+// 凭据能不能安全地放进 HTTP 头。换行/回车不只是"看着别扭":Node 的 transport.request 会
+// **同步**抛 ERR_INVALID_CHAR,而那一抛发生在 tryCandidate 里、任何 try 之外——这一次请求
+// 就此消失:不写日志、不还熔断名额、客户端干等到自己的超时。CRLF 还会顺带把后面的内容
+// 变成额外的上游请求头(凭据注入)。控制台写入时拦一道,转发时再兜一道。
+function authHeaderValue(v) {
+  const s = String(v == null ? '' : v);
+  // eslint-disable-next-line no-control-regex
+  return /[\x00-\x1F\x7F]/.test(s) ? s.replace(/[\x00-\x1F\x7F]/g, '') : s;
+}
+const hasCtlChar = v => /[\x00-\x1F\x7F]/.test(String(v == null ? '' : v));
+
+// 控制台写接口的类型闸门。以前大量字段直接 String(b.x):对象会变成 "[object Object]"
+// 存进配置(models 就真被存成 ["[object Object]"])、数组会被当成字符串、数字/对象塞进
+// active_key 会静默把生效 Key 重置成第一把。这些都不是"用户想要的结果",而是**看起来保存
+// 成功了**的坏配置——比直接 400 难查得多(渠道名对、模型名却成了 [object Object])。
+// 只接受"本来就是字符串/数字"的值;其余一律 400 说清哪个字段。
+function strField(b, key, label) {
+  if (b[key] === undefined) return undefined;
+  const v = b[key];
+  if (typeof v === 'string') return v;
+  if (typeof v === 'number' && Number.isFinite(v)) return String(v);
+  throw zcodeConfig.invalid(`${label} 必须是字符串`);
+}
+// 字符串列表:数组里每个元素都得是字符串/数字。以前只判 Array.isArray,于是
+// [null,{},5] 原样存进 models,后续按模型名匹配全部失配却没有任何提示。
+function strListField(b, key, label) {
+  if (b[key] === undefined) return undefined;
+  const v = b[key];
+  if (typeof v === 'string') return v.split(',').map(s => s.trim()).filter(Boolean);
+  if (!Array.isArray(v)) throw zcodeConfig.invalid(`${label} 必须是字符串或字符串数组`);
+  return v.map((x, i) => {
+    if (typeof x === 'string') return x.trim();
+    if (typeof x === 'number' && Number.isFinite(x)) return String(x);
+    throw zcodeConfig.invalid(`${label} 第 ${i + 1} 项不是字符串`);
+  }).filter(Boolean);
+}
+
 // 同一渠道可存多把 Key(同 provider 多账号),切换 = 换生效 Key;api_key 始终等于生效那把,
 // 这样转发、测试、切换客户端这些老路径一行都不用改
 function normalizeKeys(input, prev = []) {
@@ -2356,6 +2490,7 @@ function normalizeKeys(input, prev = []) {
     const old = prev.find(x => x.id === id);
     const key = String(raw.key || '').trim() || (old ? old.key : '');
     if (!key) return { error: '每个 Key 都要有值（已有的留空表示不改）' };
+    if (hasCtlChar(key)) return { error: 'API Key 不能包含换行或控制字符' };
     if (out.some(k => k.key === key)) continue;            // 同一个 Key 只留一条
     out.push({ id, label: String(raw.label || (old && old.label) || '').trim() || `账号${out.length + 1}`, key });
   }
@@ -2476,21 +2611,26 @@ function apiHandler(req, res) {
       if (b.enabled !== undefined && typeof b.enabled !== 'boolean') return send(400, { error: 'enabled 必须是布尔值' });
       if (b.wire_api !== undefined && !(app === 'claude' ? ['anthropic', 'responses', 'chat'] : ['responses', 'chat']).includes(b.wire_api))
         return send(400, { error: app === 'claude' ? 'claude 渠道的 wire_api 必须是 anthropic、responses 或 chat' : 'wire_api 必须是 responses 或 chat' });
-      if (!b.name || !b.base_url) return send(400, { error: 'name 与 base_url 必填' });
+      // name 也走类型闸门:以前 String({}) → "[object Object]" 直接存成渠道名
+      if (b.name !== undefined) strField(b, 'name', '渠道名');
+      if (!String(b.name || '').trim() || !b.base_url) return send(400, { error: 'name 与 base_url 必填' });
       if (!validBaseUrl(b.base_url)) return send(400, { error: 'base_url 必须是合法的 http(s) URL,如 https://api.example.com' });
       if (app === 'codex' && !b.model) return send(400, { error: 'Codex 渠道必须填模型名' });
       const id = (app === 'codex' ? 'c' : 'p') + Date.now().toString(36) + Math.random().toString(36).slice(2, 6);
-      const prov = { id, name: String(b.name), base_url: String(b.base_url).replace(/\/+$/, ''),
-        api_key: String(b.api_key || ''), enabled: b.enabled !== false,
-        note: String(b.note || ''), created_at: new Date().toISOString() };
+      // 凭据里的换行会让 transport.request 同步抛(见 authHeaderValue):写的时候就不收,
+      // 并且不留"只有空白"的 key——PUT 里那是"不改动"的哨兵,存下来就成了一个永远 401 的渠道
+      if (hasCtlChar(b.api_key)) return send(400, { error: 'API Key 不能包含换行或控制字符' });
+      const prov = { id, name: String(b.name).trim(), base_url: String(b.base_url).replace(/\/+$/, ''),
+        api_key: authHeaderValue(b.api_key), enabled: b.enabled !== false,
+        note: strField(b, 'note', '备注') ?? '', created_at: new Date().toISOString() };
       if (app === 'claude') {
-        prov.models = Array.isArray(b.models) ? b.models : String(b.models || '').split(',').map(s => s.trim()).filter(Boolean);
+        prov.models = strListField(b, 'models', '模型列表') || [];
         prov.slots = normalizeChannelSlots(b.slots);
-        prov.ua = String(b.ua || '');
+        prov.ua = strField(b, 'ua', 'User-Agent') ?? '';
         // responses/chat:该渠道的模型只挂在 Codex(Responses)/OpenAI(Chat)型通道上,由本进程翻译
         if (b.wire_api === 'responses' || b.wire_api === 'chat') prov.wire_api = b.wire_api;
       } else {
-        prov.model = String(b.model || '');
+        prov.model = strField(b, 'model', '模型名') ?? '';
         prov.wire_api = b.wire_api === 'chat' ? 'chat' : 'responses';
         // 纯文本网关(GLM 一类):把 responses 里的图片换成一句说明,而不是让上游 400
         prov.drop_images = !!b.drop_images;
@@ -2521,21 +2661,30 @@ function apiHandler(req, res) {
         // 下一次保存别的渠道时被一起落盘——"保存失败"却真的改了配置(还可能顺手停用渠道)。
         const next = { ...prov };
         if (providerApp(prov.id) === 'claude' && Array.isArray(next.keys)) next.keys = next.keys.map(k => ({ ...k }));
-        if (b.name !== undefined) next.name = String(b.name);
+        if (b.name !== undefined) next.name = String(strField(b, 'name', '渠道名')).trim();
         if (b.base_url !== undefined) {
           if (!validBaseUrl(b.base_url)) return send(400, { error: 'base_url 必须是合法的 http(s) URL,如 https://api.example.com' });
           next.base_url = String(b.base_url).replace(/\/+$/, '');
         }
-        if (b.api_key) next.api_key = String(b.api_key);          // 留空 = 不改动
+        // 留空 = 不改动。判据必须先 trim 再判:以前写的是 if (b.api_key),于是 "   " 是真值,
+        // 会把一把能用的 Key 换成一串空格,渠道此后永远 401,而控制台看着像"设过了"
+        if (b.api_key !== undefined) {
+          const k = String(b.api_key);
+          if (k.trim()) {
+            if (hasCtlChar(k)) return send(400, { error: 'API Key 不能包含换行或控制字符' });
+            next.api_key = authHeaderValue(k);
+          }
+        }
         if (b.enabled !== undefined) next.enabled = !!b.enabled;
-        if (b.note !== undefined) next.note = String(b.note);
+        if (b.note !== undefined) next.note = strField(b, 'note', '备注');
         if (providerApp(prov.id) === 'claude') {
-          if (b.models !== undefined) next.models = Array.isArray(b.models) ? b.models : String(b.models).split(',').map(s => s.trim()).filter(Boolean);
+          const models = strListField(b, 'models', '模型列表');
+          if (models !== undefined) next.models = models;
           if (b.slots !== undefined) next.slots = normalizeChannelSlots(b.slots);
-          if (b.ua !== undefined) next.ua = String(b.ua);
+          if (b.ua !== undefined) next.ua = strField(b, 'ua', 'User-Agent');
           if (b.wire_api !== undefined) { if (b.wire_api === 'responses' || b.wire_api === 'chat') next.wire_api = b.wire_api; else delete next.wire_api; }
         } else {
-          if (b.model !== undefined) next.model = String(b.model);
+          if (b.model !== undefined) next.model = strField(b, 'model', '模型名');
           if (b.wire_api !== undefined) next.wire_api = b.wire_api === 'chat' ? 'chat' : 'responses';
           if (b.drop_images !== undefined) next.drop_images = !!b.drop_images;
         }
@@ -2547,7 +2696,14 @@ function apiHandler(req, res) {
           if (kr.error) return send(400, { error: kr.error });
           if (kr.keys.length) next.keys = kr.keys; else delete next.keys;
         }
-        if (b.active_key !== undefined) next.active_key = String(b.active_key || '');
+        // active_key 必须是字符串,而且**必须真的在清单里**:以前 String({}) → "[object Object]",
+        // 下面 find 找不到就退回 keys[0] —— 用户以为切换了账号,实际生效的被悄悄换成了第一把
+        if (b.active_key !== undefined) {
+          const ak = strField(b, 'active_key', '生效 Key');
+          if (ak && Array.isArray(prov.keys) && !prov.keys.some(k => k.id === ak))
+            return send(400, { error: `生效 Key "${ak}" 不在该渠道的 Key 清单里` });
+          next.active_key = ak;
+        }
         if (Array.isArray(next.keys) && next.keys.length) {
           const act = next.keys.find(k => k.id === next.active_key) || next.keys[0];
           if (b.api_key) act.key = String(b.api_key).trim();   // 编辑弹窗里改的那把就是当前生效那把
