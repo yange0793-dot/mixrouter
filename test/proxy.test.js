@@ -173,15 +173,21 @@ test('count_tokens:转发到上游专用路径,usage 数值类型正确', async 
 });
 
 test('无命中且 default 无渠道时返回 503 + no_route_error', async () => {
+  // 规则指向一个根本不存在的渠道:报错必须点名是哪条规则的哪个目标没了,
+  // 而不是含混的"没有匹配的路由,或路由未绑定渠道"(控制台里那条规则显示着"已绑定")
   routesBackup.push(mod._state.routes);
-  mod._state.routes = { rules: [{ id: 'rx', match: 'opus', provider: 'ghost', model: '', enabled: true }],
-    default: { provider: '', model: '' } };
-  const r = await rawRequest(proxyPort, 'POST', '/v1/messages', {
-    body: { model: 'claude-opus-5', max_tokens: 8, messages: [{ role: 'user', content: 'hi' }] },
-  });
-  assert.strictEqual(r.status, 503);
-  assert.strictEqual(JSON.parse(r.text).error.type, 'no_route_error');
-  mod._state.routes = routesBackup.pop();
+  try {
+    mod._state.routes = { rules: [{ id: 'rx', match: 'opus', provider: 'ghost', model: '', enabled: true }],
+      default: { provider: '', model: '' } };
+    const r = await rawRequest(proxyPort, 'POST', '/v1/messages', {
+      body: { model: 'claude-opus-5', max_tokens: 8, messages: [{ role: 'user', content: 'hi' }] },
+    });
+    assert.strictEqual(r.status, 503);
+    const j = JSON.parse(r.text);
+    assert.strictEqual(j.error.type, 'no_route_error');
+    assert.match(j.error.message, /rx/, '要指名是哪条规则');
+    assert.match(j.error.message, /ghost/, '要指名是哪个渠道');
+  } finally { mod._state.routes = routesBackup.pop(); }
 });
 
 test('渠道停用时返回 503 + provider_disabled_error', async () => {
@@ -220,6 +226,27 @@ test('base_url 非法时保存被拒(POST 与 PUT 都拦)', async () => {
   const id = JSON.parse(ok.text).id;
   const badPut = await rawRequest(uiPort, 'PUT', `/api/providers/${id}`, { body: { base_url: 'javascript:alert(1)' } });
   assert.strictEqual(badPut.status, 400);
+  await rawRequest(uiPort, 'DELETE', `/api/providers/${id}`);
+});
+
+test('base_url 带内嵌凭据时被拒(凭据会被静默丢弃,只剩一个没头没脑的 401)', async () => {
+  // 转发只用 hostname,URL 里的 user:pass 一个字节都不会带上游;
+  // 存进去的话用户以为凭据写好了,实际请求裸奔,只拿到 401 却看不出原因。
+  // 凭据该填 API Key 字段(ZCode 侧 baseURL 早已按同一标准拒绝)
+  for (const u of ['https://user:pass@a.example.com', 'https://user@a.example.com', 'https://:pass@a.example.com']) {
+    const r = await rawRequest(uiPort, 'POST', '/api/providers', {
+      body: { app: 'claude', name: '带凭据', base_url: u, api_key: 'sk-x' },
+    });
+    assert.strictEqual(r.status, 400, `${u} 必须被拒`);
+    assert.ok(JSON.parse(r.text).error.includes('base_url'));
+  }
+  // PUT 同样拦
+  const ok = await rawRequest(uiPort, 'POST', '/api/providers', {
+    body: { app: 'claude', name: '再一个好渠道', base_url: 'https://api.example.com', api_key: '' },
+  });
+  const id = JSON.parse(ok.text).id;
+  const put = await rawRequest(uiPort, 'PUT', `/api/providers/${id}`, { body: { base_url: 'https://u:p@b.example.com' } });
+  assert.strictEqual(put.status, 400, 'PUT 也必须拦');
   await rawRequest(uiPort, 'DELETE', `/api/providers/${id}`);
 });
 

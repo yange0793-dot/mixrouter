@@ -170,6 +170,24 @@ if (!routes || !Array.isArray(routes.rules)) routes = defaultRoutes();
 else routes = { rules: routes.rules.map(normalizeRule), default: normalizeRule(routes.default || {}) };
 const saveRoutes = () => saveJson(ROUTES_FILE, routes);
 
+// 启动时把"规则绑了个不存在的渠道"直接喊出来。这种规则平时安安静静,
+// 直到请求打上来才 503,而报错还说"没有匹配的路由,或路由未绑定渠道"——
+// 控制台里那条规则明明显示着"已绑定"。用户只能自己一条条翻规则找僵尸引用。
+// 删渠道时虽然会顺手解开引用,但 routes.json 可能是手改的、或从旧备份恢复的。
+function reportGhostRoutes() {
+  const bad = [];
+  // 兜底路由经 normalizeRule 也会拿到一个 id,不能靠"有没有 id"区分它和普通规则
+  const scan = (r, label) => {
+    for (const g of ghostRefs(r)) bad.push(`${label} 的${g.where}指向已不存在的渠道 ${g.id}`);
+  };
+  for (const r of routes.rules || []) scan(r, `规则 ${r && r.id ? r.id : '?'}(match "${(r && r.match) || '*'}")`);
+  scan(routes.default, '兜底路由');
+  if (bad.length) {
+    console.warn(`[mixrouter] 路由里有 ${bad.length} 处僵尸引用(渠道已删除,规则还指着它)——命中这些规则的请求会直接 503:\n  - ${bad.join('\n  - ')}\n  请在控制台 http://127.0.0.1:${UI_PORT} 的「路由」页重新选择目标渠道。`);
+  }
+  return bad;
+}
+
 // ---------------------------------------------------------------- 子代理槽位(v3.2)
 // 槽位 = 一个命名别名绑定「渠道 + 模型」,让客户端的子代理/后台任务各走各的上游:
 //   Claude 组固定四个槽(main/opus/sonnet/haiku),别名 mixr-<槽名> 写进客户端 env;
@@ -556,6 +574,21 @@ function poolMembers(rule, app = 'claude') {
   }
   return out;
 }
+// 规则里指向"根本不存在的渠道"的引用。停用不算——停用是用户主动的状态,池会跳过、
+// 单选会给出 provider_disabled_error;而"渠道 id 压根查不到"只可能是渠道被删了之后
+// 规则没跟着解开,用户看不出任何异常,直到请求打上来才发现。
+// 返回 [{where, id}],where 说清是单选目标还是池里第几个成员。
+function ghostRefs(rule) {
+  if (!rule) return [];
+  const out = [];
+  const pool = Array.isArray(rule.pool) ? rule.pool : [];
+  pool.forEach((m, i) => {
+    const id = typeof m === 'string' ? m : (m && m.provider);
+    if (id && !findProvider(id)) out.push({ where: `池成员 ${i + 1}`, id });
+  });
+  if (rule.provider && !findProvider(rule.provider)) out.push({ where: '单一目标', id: rule.provider });
+  return out;
+}
 // 规则是否属于这一组。显式声明了 app 的规则只在自己那组生效;
 // 没声明时:Claude 通路保持原语义(命中的规则即使没绑定渠道也照旧报错,
 // 好让控制台里"渠道被删了"这种情况有明确提示);Codex 通路则把"整条规则只绑了另一组渠道"
@@ -775,7 +808,7 @@ function resolveRoute(modelIn, ctx = {}, app = 'claude') {
     const hits = String(r.match || '').split(',').map(s => s.trim().toLowerCase()).filter(Boolean);
     if (hits.length && !hits.some(h => m.includes(h))) continue;
     const members = poolMembers(r, app);
-    return { rule: r, members, content: true,
+    return { rule: r, members, content: true, ghosts: ghostRefs(r),
       provider: members.length ? members[0].provider : null,
       model: (members.length ? members[0].model : r.model) || modelIn, strategy: strategyOf(r) };
   }
@@ -783,7 +816,7 @@ function resolveRoute(modelIn, ctx = {}, app = 'claude') {
   const slot = resolveSlot(app, modelIn);
   if (slot) {
     const members = poolMembers(slot.rule, app);
-    return { rule: slot.rule, members, slot: slot.name,
+    return { rule: slot.rule, members, slot: slot.name, ghosts: ghostRefs(slot.rule),
       provider: members.length ? members[0].provider : null,
       model: (members.length ? members[0].model : slot.model) || modelIn, strategy: 'round_robin' };
   }
@@ -794,12 +827,12 @@ function resolveRoute(modelIn, ctx = {}, app = 'claude') {
     if (!ruleBelongsToApp(r, app)) continue;
     if (!matchWhen(r, ctx)) continue;
     const members = poolMembers(r, app);
-    return { rule: r, members, provider: members.length ? members[0].provider : null,
+    return { rule: r, members, ghosts: ghostRefs(r), provider: members.length ? members[0].provider : null,
       model: (members.length ? members[0].model : r.model) || modelIn, strategy: strategyOf(r) };
   }
   const d = routes.default || {};
   const members = poolMembers(d, app);
-  return { rule: null, members, provider: members.length ? members[0].provider : null,
+  return { rule: null, members, ghosts: ghostRefs(d), provider: members.length ? members[0].provider : null,
     model: (members.length ? members[0].model : d.model) || modelIn, strategy: strategyOf(d) };
 }
 
@@ -835,8 +868,15 @@ const safeHeader = s => String(s ?? '').replace(/[^\x20-\x7E]/g, '').trim();
 
 // base_url 必须是合法 http(s) URL;坏值存进库会埋雷到首次转发才炸
 function validBaseUrl(u) {
-  try { const x = new URL(String(u)); return x.protocol === 'http:' || x.protocol === 'https:'; }
-  catch { return false; }
+  try {
+    const x = new URL(String(u));
+    if (x.protocol !== 'http:' && x.protocol !== 'https:') return false;
+    // URL 里带 user:pass 时必须拒绝:转发只用 hostname,凭据会被**静默丢弃**,
+    // 用户以为凭据写进去了、实际请求一个字节都没带,只拿到 401 却看不出原因。
+    // 凭据该填在渠道的 API Key 字段里(那才是会进 Authorization/x-api-key 的地方)
+    if (x.username || x.password) return false;
+    return true;
+  } catch { return false; }
 }
 
 // 从 SSE/JSON 响应文本里尽力抠 usage(输入来自 message_start,输出来自 message_delta)
@@ -1185,6 +1225,11 @@ function proxyHandler(req, res) {
     }
     if (!members.length) return protoError(res, ep.app, 503, 'no_route_error', resolved.slot
       ? `槽位 "${resolved.slot}" 的别名 "${modelIn}" 已无可用渠道:绑定的渠道可能已被删除,请在控制台重新选择槽位目标`
+      // 命中了规则、但规则里的目标渠道查不到:直说哪条规则指向了哪个已删渠道。
+      // 报成"没有匹配的路由"会让用户以为规则没生效,跑去翻一遍找不到问题。
+      : resolved.ghosts && resolved.ghosts.length
+      // 兜底路由没有 rule(它本身就是 rule=null),别去读它的 id
+      ? `模型 "${modelIn}" 命中的${resolved.rule ? `路由规则 ${resolved.rule.id}` : '兜底路由'}绑定的渠道已不存在（${resolved.ghosts.map(g => `${g.where}=${g.id}`).join('、')}）。请在控制台 http://127.0.0.1:${UI_PORT} 的「路由」页重新选择目标渠道`
       : ep.app === 'codex'
       ? `模型 "${modelIn}" 没有匹配的 Codex 渠道。请在控制台 http://127.0.0.1:${UI_PORT} 的「路由」页为它配目标(要选 Codex 组渠道)`
       : `模型 "${modelIn}" 没有匹配的路由,或路由未绑定 Claude 渠道。请在控制台 http://127.0.0.1:${UI_PORT} 配置路由`);
@@ -2582,7 +2627,28 @@ function apiHandler(req, res) {
       if (!Array.isArray(b.rules)) return send(400, { error: 'rules 必须是数组' });
       if ([...b.rules, b.default || {}].some(r => r && r.app !== undefined && !['', 'claude', 'codex'].includes(r.app)))
         return send(400, { error: '路由 app 必须是 claude、codex 或留空，ZCode 复用协议组' });
-      routes = { rules: b.rules.map(normalizeRule), default: normalizeRule(b.default || {}) };
+      // 目标渠道必须真实存在。以前只查 app 字段,渠道 id 写成什么都照收:
+      // 存进去之后请求命中这条规则就直接 503,报错还说"没有匹配的路由,或路由未绑定渠道"——
+      // 控制台里明明显示已绑定,用户只能一条条翻规则找那个僵尸引用。
+      const next = { rules: b.rules.map(normalizeRule), default: normalizeRule(b.default || {}) };
+      // 按对象身份区分兜底路由,不靠 id——用户完全可能给规则起一个和兜底重名的 id
+      for (const [r, label] of [
+        ...next.rules.map(r => [r, `规则 ${r.id}`]),
+        [next.default, '兜底路由'],
+      ]) {
+        const g = ghostRefs(r);
+        if (g.length)
+          return send(400, { error: `${label} 的${g.map(x => x.where).join('、')}指向不存在的渠道 ${g.map(x => x.id).join('、')}；请重新选择目标渠道，或先删掉该规则` });
+        // 声明了 app 却绑了另一组的渠道:poolMembers 只在本组里找,找不到就当没目标,
+        // 规则会静默失效成"未绑定渠道"。没声明 app 的规则允许只服务另一组(另一组会跳过它),
+        // 所以只拦"规则自己声明的那一组里,一个能用的目标都没有"这一种。
+        if (r.app && r.provider) {
+          const owner = providerApp(r.provider);
+          if (owner && owner !== r.app)
+            return send(400, { error: `${label} 声明属于 ${r.app === 'claude' ? 'Claude' : 'Codex'} 组，目标渠道却属于 ${owner === 'claude' ? 'Claude' : 'Codex'} 组；两者必须一致` });
+        }
+      }
+      routes = next;
       saveRoutes();
       pools = {}; // 规则变了,轮转游标作废
       return send(200, { ok: true });
@@ -2640,6 +2706,7 @@ if (require.main === module) {
   process.title = 'mixrouter';
   Promise.all([listen(PROXY_PORT, proxyHandler, 'proxy'), listen(UI_PORT, apiHandler, 'ui')]).then(async () => {
     console.log(`[mixrouter v${VERSION}] 代理 :${PROXY_PORT}(Claude /v1/messages · Codex /v1/responses)  控制台 http://${HOST}:${UI_PORT}  渠道 claude ${store.claude.length} / codex ${store.codex.length}`);
+    reportGhostRoutes();
     for (const port of altPorts(PROXY_PORT, UI_PORT)) {
       try {
         await listen(port, proxyHandler, `proxy-alt`);
@@ -2672,6 +2739,7 @@ module.exports = {
   liveState, testProvider, codexTopLevel, writeCodexConfig,
   // v3 会话分发
   sessionIdentity, sessionLabel, parseSessionId, matchWhen, normalizeRule, poolMembers, ruleBelongsToApp, bodyRouteText,
+  ghostRefs, reportGhostRoutes,
   sessionList, buildUpstreamHeaders, clientToken, strategyOf, applyLabel,
   // v3.1 OpenAI 端点(Codex 组)
   ENDPOINTS, classifyProxyRequest, wireOf, upstreamPathOf, modelList, buildOpenAiHeaders,
