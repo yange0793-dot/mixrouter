@@ -169,6 +169,21 @@ let current = { claude: null, codex: null, zcode: null };
 { const raw = loadJson(PROVIDERS_FILE, null); if (raw && raw.current) current = { ...current, ...raw.current }; }
 
 const saveStore = () => saveJson(PROVIDERS_FILE, { version: 2, current, claude: store.claude, codex: store.codex });
+// 落盘失败就把内存回滚到改动之前。以前是"先改内存、再写磁盘":磁盘写不动(只读目录、
+// 磁盘满、权限不对)时接口回 500,可渠道**已经**进了 store —— /api/state 看得见它、
+// /api/switch 能切到它,唯独 providers.json 里没有。重启后它凭空消失,而中途这一段
+// 行为完全不可解释。对比:configureClaudeSplit 一直是失败即回滚的。
+// 快照用结构化克隆:store 里全是纯 JSON 值(渠道对象/字符串/数组),没有函数和循环引用。
+function withStoreRollback(mutate) {
+  const before = structuredClone({ claude: store.claude, codex: store.codex, current });
+  try {
+    mutate();
+    saveStore();
+  } catch (e) {
+    store.claude = before.claude; store.codex = before.codex; current = { ...current, ...before.current };
+    throw e;
+  }
+}
 const storeOf = app => (app === 'codex' ? store.codex : store.claude);
 const findProvider = id => store.claude.find(p => p.id === id) || store.codex.find(p => p.id === id) || null;
 const providerApp = id => store.claude.some(p => p.id === id) ? 'claude' : (store.codex.some(p => p.id === id) ? 'codex' : null);
@@ -2642,8 +2657,9 @@ function apiHandler(req, res) {
         prov.active_key = prov.keys[0].id;
         prov.api_key = prov.keys[0].key;
       }
-      store[app].push(prov);
-      saveStore();
+      try {
+        withStoreRollback(() => store[app].push(prov));
+      } catch (e) { return send(500, { error: '写入渠道库失败: ' + e.message }); }
       return send(200, { ok: true, id });
     }
     let m = p.match(/^\/api\/providers\/([^/]+)$/);
@@ -2690,10 +2706,16 @@ function apiHandler(req, res) {
         }
         // 多 Key(同渠道多账号):keys 是清单,active_key 是当前生效那把,api_key 跟着它走
         if (b.keys !== undefined) {
+          // keys 必须是数组。以前非数组 → normalizeKeys 的 `Array.isArray(input)?input:[]` 返回空表
+          // → kr.keys.length===0 → `delete next.keys`,把该渠道**所有账号一次擦光**并回 200:
+          // 界面显示"保存成功",实际只剩当前生效那把,其余账号静默消失,没法恢复。
+          if (!Array.isArray(b.keys)) return send(400, { error: 'keys 必须是数组(每项形如 {key,label})' });
           // 清单里留空的行按 prev 解析回原值;老式单 Key 渠道的现存 api_key 也算 prev 的一条,
           // 这样「再加一把」不会把老 Key 挤掉(丢 Key 的根因就在这)
           const kr = normalizeKeys(b.keys, ringOf(prov));
           if (kr.error) return send(400, { error: kr.error });
+          // 显式传了非空清单却解析出 0 条:那是解析问题,不是"用户想清空",不能当删除办
+          if (b.keys.length && !kr.keys.length) return send(400, { error: 'keys 里没有一条有效的 Key' });
           if (kr.keys.length) next.keys = kr.keys; else delete next.keys;
         }
         // active_key 必须是字符串,而且**必须真的在清单里**:以前 String({}) → "[object Object]",
@@ -2711,13 +2733,17 @@ function apiHandler(req, res) {
           next.api_key = act.key;
         } else delete next.active_key;
         // 校验全过才落到真对象上:字段逐个赋值而不是整体替换,别把并发期间别处刚写上的字段挤掉
-        for (const k of Object.keys(prov)) if (!(k in next)) delete prov[k];
-        Object.assign(prov, next);
-        saveStore();
+        try {
+          withStoreRollback(() => {
+            for (const k of Object.keys(prov)) if (!(k in next)) delete prov[k];
+            Object.assign(prov, next);
+          });
+        } catch (e) { return send(500, { error: '写入渠道库失败: ' + e.message }); }
         return send(200, { ok: true });
       }
       if (req.method === 'DELETE') {
         const app = providerApp(prov.id);
+        const removed = prov;
         store[app] = store[app].filter(x => x.id !== prov.id);
         if (current[app] === prov.id) current[app] = null;
         if (current.zcode === prov.id) current.zcode = null;
@@ -2743,7 +2769,12 @@ function apiHandler(req, res) {
           }
         }
         if (routeChanged) saveRoutes();
-        saveStore();
+        try { saveStore(); }
+        catch (e) {
+          // 没删干净:把渠道放回去,免得"接口报错、渠道却已经从内存里没了"
+          store[app].push(removed);
+          return send(500, { error: '写入渠道库失败: ' + e.message });
+        }
         return send(200, { ok: true });
       }
     }
@@ -2771,8 +2802,9 @@ function apiHandler(req, res) {
         if (app === 'zcode') switchZcode(prov);
         else if (app === 'claude') switchClaude(prov); else switchCodex(prov);
       } catch (e) { return send(e.statusCode || 500, { error: app === 'zcode' && !e.statusCode ? '写入 ZCode 配置失败，请检查配置格式、权限及自有 provider 冲突' : '写入配置失败: ' + e.message }); }
-      current[app] = prov.id;
-      saveStore();
+      try {
+        withStoreRollback(() => { current[app] = prov.id; });
+      } catch (e) { return send(500, { error: '写入渠道库失败: ' + e.message }); }
       return send(200, { ok: true, app, live: liveState()[app] });
     }
 
@@ -2787,9 +2819,15 @@ function apiHandler(req, res) {
       if (b.slots !== undefined && typeof b.slots !== 'boolean') return send(400, { error: 'slots 必须是布尔值' });
       if (app === 'codex' && !store.codex.length) return send(400, { error: '还没有 Codex 组渠道,先添加渠道再切路由模式' });
       if (app === 'claude' && !store.claude.length) return send(400, { error: '还没有 Claude 组渠道,先添加渠道再切路由模式' });
+      // Codex 的 model 是 TOML 顶层 model,mixrouter 只换 model_provider。渠道模型名为空时
+      // 写出来就是 `model = ""`,Codex 拿这个空模型名去请求必然失败,而接口回的是 200
+      // (渠道创建时的 model 必填校验管不到 PUT 改空,也管不到这里)。
+      if (app === 'codex' && store.codex.every(p => !String(p.model || '').trim()))
+        return send(400, { error: 'Codex 组渠道都没有填模型名,先补上模型名再切路由模式(否则会写出空 model)' });
       try { switchRouter(app, b); } catch (e) { return send(e.statusCode || 500, { error: app === 'zcode' && !e.statusCode ? '写入 ZCode 配置失败，请检查配置格式、权限及自有 provider 冲突' : '写入配置失败: ' + e.message }); }
-      current[app] = ROUTER_ID;
-      saveStore();
+      try {
+        withStoreRollback(() => { current[app] = ROUTER_ID; });
+      } catch (e) { return send(500, { error: '写入渠道库失败: ' + e.message }); }
       return send(200, { ok: true, app, live: liveState()[app], ...(app === 'claude' && b.slots ? { slots: slotsPublic().claude } : {}) });
     }
 

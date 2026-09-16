@@ -933,6 +933,55 @@ test('R2-13 控制台写接口的类型闸门:畸形输入 400,不许存成 [obj
   assert.strictEqual(p.note, '正常');
 });
 
+test('R2-14 PUT {keys: 非数组} 不得把多账号静默擦光', async () => {
+  // 以前非数组 → normalizeKeys 的 `Array.isArray(input)?input:[]` 返回空表 → `delete next.keys`,
+  // 一次 PUT 就把该渠道所有账号抹掉,接口还回 200。用户看到"保存成功",账号没了。
+  const created = await rawRequest(uiPort, 'POST', '/api/providers',
+    { headers: { 'Content-Type': 'application/json' },
+      body: { name: '多账号', base_url: 'https://mk.example.com', api_key: 'k-one',
+        models: ['m'], keys: [{ label: '一号', key: 'k-one' }, { label: '二号', key: 'k-two' }] } });
+  const id = JSON.parse(created.text).id;
+  try {
+    const before = mod._state.store.claude.find(p => p.id === id).keys;
+    assert.strictEqual(before.length, 2);
+    for (const bad of ['nope', 123, { a: 1 }]) {
+      const r = await rawRequest(uiPort, 'PUT', `/api/providers/${id}`,
+        { headers: { 'Content-Type': 'application/json' }, body: { keys: bad } });
+      assert.strictEqual(r.status, 400, `keys=${JSON.stringify(bad)} 必须 400`);
+      assert.strictEqual(mod._state.store.claude.find(p => p.id === id).keys.length, 2, '账号一个都不许少');
+    }
+  } finally {
+    mod._state.store.claude = mod._state.store.claude.filter(p => p.id !== id);
+  }
+});
+
+test('R2-15 磁盘写不进去时,内存必须回滚(不许"接口报错、渠道却已经生效")', async () => {
+  const before = mod._state.store.claude.length;
+  fs.chmodSync(TMP, 0o500); // 数据目录只读:saveJson 的写临时文件会 EACCES
+  try {
+    const r = await rawRequest(uiPort, 'POST', '/api/providers',
+      { headers: { 'Content-Type': 'application/json' },
+        body: { name: '写不进去的', base_url: 'https://nope.example.com', api_key: 'kn', models: ['m'] } });
+    assert.strictEqual(r.status, 500, '写不动就得如实报错');
+    assert.strictEqual(mod._state.store.claude.length, before, '内存里不能留下这条(否则重启后凭空消失)');
+    assert.ok(!mod._state.store.claude.some(p => p.name === '写不进去的'));
+  } finally { fs.chmodSync(TMP, 0o700); }
+});
+
+test('R2-16 Codex 渠道模型名为空:不许写出空 model 的 config.toml', async () => {
+  const saved = { claude: mod._state.store.claude, codex: mod._state.store.codex };
+  try {
+    mod._state.store.claude = [];
+    mod._state.store.codex = [{ id: 'cx', name: 'C', base_url: 'https://c.example.com', api_key: 'kc', enabled: true, model: '' }];
+    const r = await rawRequest(uiPort, 'POST', '/api/router/codex', { headers: { 'Content-Type': 'application/json' }, body: {} });
+    assert.strictEqual(r.status, 400, '空模型名必须拦下(以前写出的 config.toml 里是 model = "")');
+    assert.ok(!fs.existsSync(process.env.MIXR_CODEX_CONFIG) || !/^\s*model\s*=\s*""\s*$/m.test(fs.readFileSync(process.env.MIXR_CODEX_CONFIG, 'utf8')),
+      '不许留下空 model');
+  } finally {
+    mod._state.store.claude = saved.claude; mod._state.store.codex = saved.codex;
+  }
+});
+
 after(() => {
   for (const s of sockets) { try { s.destroy(); } catch {} }
   try { server.close(); } catch {}
