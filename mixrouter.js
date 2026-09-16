@@ -522,9 +522,9 @@ function healthStatus() {
     stream_first_header_timeout_ms: STREAM_FIRST_HEADER_TIMEOUT_MS,
     stream_idle_timeout_ms: STREAM_IDLE_TIMEOUT_MS, sse_keepalive_ms: SSE_KEEPALIVE_MS,
     nonstream_total_timeout_ms: NONSTREAM_TOTAL_TIMEOUT_MS, max_attempts: MAX_ATTEMPTS, conversion_retries: CONV_RETRIES,
-    // 一次请求真正允许的上游调用总数:候选渠道数 × 每渠道(1 次首发 + 重试)。两个旋钮各管一段,
-    // 谁都不再兼职当另一个用(以前同渠道重试不计数,attempts 日志低报真实调用量)
-    max_upstream_calls: Math.max(1, MAX_ATTEMPTS) * (1 + Math.max(0, CONV_RETRIES)),
+    // 一次请求真正允许的上游调用总数:候选渠道数 + 换 key 重试数 + 带图改写重打 1 次。
+    // 上界由实测得出(见 maxUpstreamCalls 的注释),不是两个旋钮相乘
+    max_upstream_calls: Math.max(1, MAX_ATTEMPTS) + Math.max(0, CONV_RETRIES) + 1,
     cooldown_ms: COOLDOWN_MS, failure_threshold: FAILURE_THRESHOLD, recovery_threshold: RECOVERY_THRESHOLD, half_open_max_probes: 1 },
   providers: ['claude', 'codex'].flatMap(app => storeOf(app).map(p => ({ provider: p.id, app,
     enabled: p.enabled !== false, ...health.view(p.id), cooldown_until: inCooldown(p.id) ? cooldowns[p.id] : 0,
@@ -1235,10 +1235,15 @@ function proxyHandler(req, res) {
     // 重试(以及带图改写重打)不计数,于是 MIXR_MAX_ATTEMPTS=1 + MIXR_CONV_RETRIES=3
     // 实际发了 4 次请求、日志却写 attempts=1——审计时按日志算不出真实调用量
     let netAttempts = 0;
-    // 一次请求最多允许几次上游调用:候选渠道上限 × 每渠道的重试上限。这就是原本隐含的
-    // 上界,以前只是没人显式拦它。两个数各有各的含义:MAX_ATTEMPTS 管"试几个渠道",
-    // CONV_RETRIES 管"同一渠道内换几代 key 重打",谁都不再兼职当另一个用
-    const maxUpstreamCalls = Math.max(1, MAX_ATTEMPTS) * (1 + Math.max(0, CONV_RETRIES));
+    // 一次请求最多允许几次上游调用。上界是实测出来的,不是两个旋钮相乘:
+    //   候选渠道最多试 MAX_ATTEMPTS 个;换 key 重试的 convRetries 是**整条请求共用一个**
+    //   计数器(不是每渠道一个),所以总共再加 CONV_RETRIES 次;带图被拒的改写重打是一次性的
+    //   (relayInstead 改写后立刻清零,不会套娃),再加 1。
+    //   实测(3 个候选、全 500):MA=3/CR=3 → 6 次 = MA+CR;MA=1/CR=3 → 4 次;带图再 +1。
+    // 用乘法当上界是错的:MA=3/CR=3 会算出 12,既是虚高(真实最多 6),又会在 CR=0 时
+    // 把带图那次合法的改写重打拦掉(实测 MA=3/CR=0/带图被这个闸门误杀)。
+    const maxUpstreamCalls = Math.max(1, MAX_ATTEMPTS) + Math.max(0, CONV_RETRIES) + 1;
+    const capWhy = `已达本次请求的上游调用上限(${maxUpstreamCalls} 次:候选渠道最多 ${Math.max(1, MAX_ATTEMPTS)} + 换 key 重试 ${Math.max(0, CONV_RETRIES)} + 带图改写重打 1)`;
     const entry = { ts: new Date().toISOString(), app: ep.app, provider: '', model_in: modelIn, model_out: '',
       session: sessionKeyOf(ident.key), session_kind: ident.kind, rule: (resolved.rule && resolved.rule.id) || 'default',
       pool: members.length, strategy: resolved.strategy, sticky: wasSticky, attempts: 0, failover: false,
@@ -1314,14 +1319,13 @@ function proxyHandler(req, res) {
       // 总调用上限:候选渠道用尽后还有同渠道重试,两条路径都归这一个闸门管
       if (netAttempts >= maxUpstreamCalls) {
         const last = ordered[Math.min(i, ordered.length - 1)] || {};
-        const why = `已达本次请求的上游调用上限(${maxUpstreamCalls} 次 = 候选渠道 ${Math.max(1, MAX_ATTEMPTS)} × 每渠道 ${1 + Math.max(0, CONV_RETRIES)} 次重试)`;
-        console.log(`[attempt-cap] ${why}(provider ${(last.provider && last.provider.name) || '?'}, session ${sessionKeyOf(ident.key)})`);
+        console.log(`[attempt-cap] ${capWhy}(provider ${(last.provider && last.provider.name) || '?'}, session ${sessionKeyOf(ident.key)})`);
         entry.ms = Date.now() - started;
-        entry.err = entry.err || why;
+        entry.err = entry.err || capWhy;
         entry.err_class = entry.err_class || 'too_many_attempts';
         entry.status = entry.status || 502;
         finalize();
-        return sendErr(entry.status, 'api_error', `上游请求失败: ${why}`, 'too_many_attempts');
+        return sendErr(entry.status, 'api_error', `上游请求失败: ${capWhy}`, 'too_many_attempts');
       }
       netAttempts++;
       const member = ordered[i];

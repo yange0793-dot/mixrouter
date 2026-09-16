@@ -281,11 +281,48 @@ test('P2-3 同渠道重试要计入 attempts:日志反映真实上游调用数',
   }
 });
 
-test('P2-3 一次请求的上游调用总数不得超过候选数 × 每渠道重试上限', async () => {
+test('P2-3 一次请求的上游调用上限按实测上界给出,且不误杀带图改写重打', async () => {
   const h = JSON.parse((await rawRequest(uiPort, 'GET', '/api/health')).text);
   assert.strictEqual(h.settings.max_attempts, 2);
   assert.strictEqual(h.settings.conversion_retries, 3);
-  assert.strictEqual(h.settings.max_upstream_calls, 2 * (1 + 3), '上界要显式暴露出来,不是隐含的');
+  // 上界 = 候选渠道数 + 换 key 重试数(整条请求共用)+ 带图改写重打 1 次。
+  // 不能用乘法:MA=3/CR=0 时乘法给 3,会把带图那次合法重打拦掉(实测误杀过)
+  assert.strictEqual(h.settings.max_upstream_calls, 2 + 3 + 1, '上界要显式暴露,且按实测口径算');
+});
+
+test('P2-3 上界不得拦掉带图被拒后的改写重打(relayInstead 是一次性合法重试)', async () => {
+  // 全 500 的桩:带图请求第一次被拒 → 改写重打 → 仍失败。
+  // MA=2/CR=3 的上界是 6,远够用;这条钉的是"闸门不会在正常路径上先开火"
+  const bad = http.createServer((req, res) => {
+    req.on('data', () => {});
+    req.on('end', () => { res.writeHead(500, { 'content-type': 'application/json' }); res.end('{"error":{"message":"boom"}}'); });
+  });
+  await new Promise(ok => bad.listen(0, '127.0.0.1', ok));
+  let hits = 0;
+  bad.on('request', () => { hits++; });
+  bad.unref();
+  const state = mod._state;
+  const savedStore = state.store, savedRoutes = state.routes;
+  const port = bad.address().port;
+  state.store = { claude: [
+    { id: 'pimg', name: '拒图', base_url: `http://127.0.0.1:${port}`, api_key: 'k', enabled: true, models: ['img-model'] },
+  ], codex: [] };
+  state.routes = { rules: [{ id: 'rimg', match: 'img-model', provider: 'pimg', model: 'img-model', enabled: true }], default: { provider: 'pimg', model: 'img-model' } };
+  try {
+    await rawRequest(proxyPort, 'POST', '/v1/messages', {
+      body: { model: 'img-model', max_tokens: 16, messages: [{ role: 'user', content: [
+        { type: 'text', text: '看图' },
+        { type: 'image', source: { type: 'base64', media_type: 'image/png', data: 'AAA' } },
+      ] }] },
+    });
+    const log = lastRequestLog();
+    assert.strictEqual(log.err_class === 'too_many_attempts', false,
+      `带图改写重打不该被调用上限拦掉:${log.err}`);
+    assert.ok(hits >= 2, `改写后应当重打过一次,实际上游调用 ${hits} 次`);
+  } finally {
+    state.store = savedStore; state.routes = savedRoutes;
+    bad.close();
+  }
 });
 
 // ---------------------------------------------------------------- P1-2 PUT 校验失败不得污染配置
