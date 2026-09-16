@@ -946,7 +946,11 @@ function ruleTargetBox(r, key, label) {
   const app = appOfRule(r), field = key === 'def' ? 'routesDraft.default' : `routesDraft.rules[${key}]`;
   const ids = new Set((r.pool || []).map(m => typeof m === 'string' ? m : m.provider));
   const wOf = id => { const m = (r.pool || []).find(x => typeof x === 'object' && x && x.provider === id); return m?.weight || ''; };
-  const members = providers(app).map((p, i) => `<div class="poolitem ${ids.has(p.id) ? 'on' : ''}"><label><input id="pool-${key}-${i}" type="checkbox" ${ids.has(p.id) ? 'checked' : ''} onchange="togglePool('${key}',${handlerArg(p.id)},this.checked)"><span>${esc(p.name)}</span>${p.enabled ? '' : '<span class="badge off">停用</span>'}</label><label>权重<input class="w" type="number" min="1" value="${esc(wOf(p.id))}" aria-label="${esc(p.name)} 的权重" oninput="setWeight('${key}',${handlerArg(p.id)},this.value)"></label></div>`).join('');
+  // 池里指向"已删除渠道"的成员在下拉/勾选框里根本没有对应项,不摆出来用户就看不到,
+  // 保存时又会被服务端按僵尸引用拒绝(报的是他界面上找不到的 id)
+  const ghosts = [...ids].filter(id => !providers(app).some(p => p.id === id))
+    .map(id => `<div class="poolitem on"><label><input type="checkbox" checked disabled><span>⚠ 渠道已删除（${esc(id)}）</span><span class="badge off">失效</span></label><label><button class="iconbtn" onclick="dropPoolMember('${key}',${handlerArg(id)})" aria-label="移除失效成员 ${esc(id)}">移除</button></label></div>`).join('');
+  const members = ghosts + providers(app).map((p, i) => `<div class="poolitem ${ids.has(p.id) ? 'on' : ''}"><label><input id="pool-${key}-${i}" type="checkbox" ${ids.has(p.id) ? 'checked' : ''} onchange="togglePool('${key}',${handlerArg(p.id)},this.checked)"><span>${esc(p.name)}</span>${p.enabled ? '' : '<span class="badge off">停用</span>'}</label><label>权重<input class="w" type="number" min="1" value="${esc(wOf(p.id))}" aria-label="${esc(p.name)} 的权重" oninput="setWeight('${key}',${handlerArg(p.id)},this.value)"></label></div>`).join('');
   return `<div class="rc-line"><span class="rc-tag">${label}</span>
     ${key === 'def' ? `<label class="field">协议组<select id="default-app" onchange="setDefaultApp(this.value)"><option value="claude" ${app === 'claude' ? 'selected' : ''}>Claude / Anthropic</option><option value="codex" ${app === 'codex' ? 'selected' : ''}>Codex / OpenAI</option></select></label>` : ''}
     <label class="field">目标类型<select id="target-${key}-mode" onchange="setPoolMode('${key}',this.value)"><option value="single" ${isPool ? '' : 'selected'}>单一渠道</option><option value="pool" ${isPool ? 'selected' : ''}>渠道池（多对话分流）</option></select></label>
@@ -955,7 +959,15 @@ function ruleTargetBox(r, key, label) {
     ${isPool ? `<div class="poolbox">${members || `<span class="pool-hint">还没有 ${GROUPS[app]} 渠道，请先在渠道页添加。</span>`}</div>` : ''}</div>`;
 }
 function ruleOpts(sel, app = 'claude') {
-  return '<option value="">未绑定</option>' + providers(app).map(p => `<option value="${esc(p.id)}" ${p.id === sel ? 'selected' : ''}>${esc(p.name)}${p.enabled ? '' : '（停用）'}</option>`).join('');
+  const list = providers(app);
+  // 选中的渠道已经不存在(渠道被删了、或 routes.json 是手改/旧备份恢复的):
+  // 以前这个 id 不在下拉列表里,浏览器就默认显示第一项"未绑定",可草稿里仍是那个幽灵 id——
+  // 界面说"没绑定"、保存时又原样回传,用户根本看不出哪条规则出了问题。
+  // 显式补一个选项把它摆出来,用户改选一个真渠道即可。
+  const ghost = sel && !list.some(p => p.id === sel)
+    ? `<option value="${esc(sel)}" selected>⚠ 渠道已删除（${esc(sel)}）</option>` : '';
+  return '<option value="">未绑定</option>' + ghost
+    + list.map(p => `<option value="${esc(p.id)}" ${p.id === sel ? 'selected' : ''}>${esc(p.name)}${p.enabled ? '' : '（停用）'}</option>`).join('');
 }
 function draftOf(key) { return key === 'def' ? routesDraft.default : routesDraft.rules[Number(key)]; }
 function changeRuleGroup(r, app) {
@@ -976,6 +988,13 @@ function setPoolMode(key, mode) {
 function togglePool(key, id, on) {
   const r = draftOf(key), list = (r.pool || []).map(m => typeof m === 'string' ? { provider: m } : m);
   poolModes.add(r); r.pool = on ? list.concat([{ provider: id }]) : list.filter(m => m.provider !== id);
+  markRoutesDirty(); renderRoutes();
+}
+// 摘掉池里指向已删除渠道的成员(界面上那个"⚠ 渠道已删除"项)
+function dropPoolMember(key, id) {
+  const r = draftOf(key);
+  r.pool = (r.pool || []).map(m => typeof m === 'string' ? { provider: m } : m).filter(m => m.provider !== id);
+  poolModes.add(r);
   markRoutesDirty(); renderRoutes();
 }
 function setWeight(key, id, val) {

@@ -421,3 +421,31 @@ test('渠道弹窗:模型列表按行编辑,下拉是本组登记过的模型名
   h.run("removeModelDraft(1)");
   assert.doesNotMatch(rows(), /brand-new-model/);
 });
+
+test('路由绑了已删除的渠道时,控制台要把那个幽灵摆出来,而不是显示成"未绑定"', async () => {
+  // 渠道被删了,规则里还留着它的 id(routes.json 手改或从旧备份恢复就会这样)。
+  // 以前这个 id 不在下拉列表里,浏览器默认显示第一项"未绑定",可草稿里仍是那个幽灵 id:
+  // 界面说没绑定、保存时又原样传回去,用户看不出是哪条规则出了问题——服务端现在会拒,
+  // 报的正是他界面上根本找不到的那个 id。
+  const ghost = 'pmu48wblh75h6';
+  const d = fixture();
+  d.routes.rules = [
+    { id: 'rghost', match: 'kimi-k3', provider: ghost, model: '', pool: [], strategy: 'round_robin', priority: 0, app: '', when: {}, enabled: true },
+    { id: 'rpool', match: 'pooled', provider: '', pool: [{ provider: ghost }, { provider: 'a1' }], strategy: 'round_robin', priority: 0, app: '', when: {}, enabled: true },
+  ];
+  const h = await harness(d);
+  const box = () => h.get('rules-box').innerHTML;
+
+  assert.match(box(), /渠道已删除/, '单选目标里的幽灵要显式摆出来');
+  assert.match(box(), new RegExp(ghost), '要把那个 id 露出来,用户才知道是哪个');
+  assert.match(box(), /⚠/, '要有醒目标记');
+  // 池里的幽灵成员同理,而且必须能摘掉(否则保存永远被拒、用户无路可走)
+  assert.match(box(), /移除/, '池里的幽灵成员要能一键移除');
+  h.run(`dropPoolMember(1, ${JSON.stringify(ghost)})`);
+  assert.equal(h.run('routesDraft.rules[1].pool.length'), 1, '移除后池里只剩真渠道');
+  assert.equal(h.run('routesDraft.rules[1].pool[0].provider'), 'a1');
+  // 只有第 2 条规则(池)被摘干净;第 1 条规则的单选目标仍指着幽灵,它的标记该留着
+  assert.equal((box().match(/渠道已删除（/g) || []).length, 1, '移除后池里不该再有幽灵项');
+  assert.match(box(), /目标渠道<select[^>]*><option value="">未绑定<\/option><option value="pmu48wblh75h6" selected>⚠ 渠道已删除/,
+    '第 1 条规则的单选幽灵仍在(它本来就该在,等用户自己改选)');
+});
