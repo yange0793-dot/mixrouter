@@ -43,6 +43,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, WKNa
     static var current: AppDelegate?          // NSApp.delegate 是 weak,这里留个强引用
     private var window: NSWindow!
     private var webView: WKWebView!
+    private var statusItem: NSStatusItem?      // 菜单栏常驻图标(见 buildStatusItem)
     private var pollTimer: Timer?
     private var healthy = false
     private var booting = false
@@ -58,6 +59,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, WKNa
 
     func applicationDidFinishLaunching(_ note: Notification) {
         buildMenu()
+        buildStatusItem()
         buildWindow()
         showStatusPage(title: "正在检查本地服务…", detail: "GET \(healthURL.absoluteString)")
         refresh()
@@ -65,7 +67,53 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, WKNa
         NSApp.activate(ignoringOtherApps: true)
     }
 
-    func applicationShouldTerminateAfterLastWindowClosed(_ app: NSApplication) -> Bool { true }
+    // 关掉窗口 ≠ 退出:界面收起后进程留在后台(菜单栏图标还在),服务本来就由 launchd /
+    // mixctl 独立托管,不受影响。真要结束走菜单「退出 Mixrouter」或 ⌘Q。
+    func applicationShouldTerminateAfterLastWindowClosed(_ app: NSApplication) -> Bool { false }
+
+    /// 点 Dock 图标(此时没有可见窗口)把主窗口叫回来
+    func applicationShouldHandleReopen(_ app: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
+        if !flag { showWindow() }
+        return true
+    }
+
+    private func showWindow() {
+        if window == nil { buildWindow(); return }
+        window.makeKeyAndOrderFront(nil)
+        NSApp.activate(ignoringOtherApps: true)
+    }
+
+    /// 菜单栏常驻图标:窗口关掉之后仍能一眼看到服务状态、随手叫回界面或退出。
+    private func buildStatusItem() {
+        let item = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
+        if let button = item.button {
+            let img = NSImage(systemSymbolName: "arrow.triangle.branch", accessibilityDescription: "Mixrouter")
+            img?.isTemplate = true                                  // 模板图:跟随菜单栏明暗
+            button.image = img
+            button.toolTip = "Mixrouter · 检查中…"
+        }
+        let menu = NSMenu()
+        menu.addItem(withTitle: "显示主窗口", action: #selector(showMainWindow(_:)), keyEquivalent: "")
+        menu.addItem(.separator())
+        menu.addItem(withTitle: "重载控制台", action: #selector(reloadConsole(_:)), keyEquivalent: "")
+        menu.addItem(withTitle: "重启本地服务…", action: #selector(restartService(_:)), keyEquivalent: "")
+        menu.addItem(withTitle: "打开日志文件夹", action: #selector(openLogs(_:)), keyEquivalent: "")
+        menu.addItem(.separator())
+        menu.addItem(withTitle: "退出 Mixrouter", action: #selector(quitApp(_:)), keyEquivalent: "")
+        for mi in menu.items where mi.action != nil { mi.target = self }
+        item.menu = menu
+        statusItem = item
+    }
+
+    @objc func showMainWindow(_ sender: Any?) { showWindow() }
+    @objc func quitApp(_ sender: Any?) { NSApp.terminate(nil) }
+
+    /// 标题栏副标题与菜单栏 tooltip 一起更新,免得状态两处各说各的
+    private func setStatus(_ text: String) {
+        window.subtitle = text
+        statusItem?.button?.toolTip = "Mixrouter · " + text
+    }
+
     func applicationWillTerminate(_ note: Notification) { pollTimer?.invalidate() }
 
     private func buildWindow() {
@@ -76,6 +124,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, WKNa
         window.subtitle = "检查中…"
         window.minSize = NSSize(width: 640, height: 420)
         window.delegate = self
+        // 关窗后进程还活着,窗口对象必须一起留着:程序化创建的窗口默认随关随释放,
+        // 那样再从菜单栏/Dock 叫回来就是个悬空引用
+        window.isReleasedWhenClosed = false
         window.setFrameAutosaveName(frameAutosaveName)                      // 记住上次位置大小
         if !window.setFrameUsingName(frameAutosaveName) { window.center() }
 
@@ -109,7 +160,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, WKNa
         checkHealth { ok in
             guard ok != self.healthy else { return }
             self.healthy = ok
-            self.window.subtitle = self.statusText()
+            self.setStatus(self.statusText())
         }
     }
 
@@ -117,7 +168,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, WKNa
     private func refresh() {
         checkHealth { ok in
             self.healthy = ok
-            self.window.subtitle = self.statusText()
+            self.setStatus(self.statusText())
             if ok { self.loadConsole() } else { self.bootService() }
         }
     }
@@ -126,7 +177,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, WKNa
         guard !booting else { return }
         booting = true
         bootLog = ""
-        window.subtitle = statusText()
+        setStatus(statusText())
         showStatusPage(title: "本地服务未运行", detail: "正在执行  ./mixctl start …")
         runMixctl(["start"]) { _, out in
             self.bootLog = out
@@ -140,7 +191,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, WKNa
                 if !ok && Date() <= deadline { return self.waitForHealth(deadline: deadline, delay: 0.5) }
                 self.booting = false
                 self.healthy = ok
-                self.window.subtitle = self.statusText()
+                self.setStatus(self.statusText())
                 // 起来了 → 显示控制台;超时 → 把 mixctl 的原话摆出来,别让人猜
                 if ok { self.loadConsole() } else {
                     self.showStatusPage(title: "服务没能起来", detail: self.bootLog.isEmpty
@@ -195,7 +246,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, WKNa
         guard alert.runModal() == .alertFirstButtonReturn else { return }
         booting = true
         bootLog = ""
-        window.subtitle = statusText()
+        setStatus(statusText())
         showStatusPage(title: "正在重启本地服务…", detail: "./mixctl restart")
         runMixctl(["restart"]) { _, out in
             self.bootLog = out
