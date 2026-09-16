@@ -1193,12 +1193,23 @@ function proxyHandler(req, res) {
       .concat(members.filter(m => m.provider.id !== target.member.provider.id))
       .slice(0, Math.max(1, MAX_ATTEMPTS));
 
-    // 识图中继:anthropic 直通上游收到 image 块直接 500,chat 桥不认图,模型没机会跑
-    // grok-vision → 用户贴图=整轮报废。落盘换指路文本;responses 线原生转 input_image,不动。
-    if (IMAGE_RELAY_ON && ep.app === 'claude' && wireOf(ordered[0].provider, ep.app) !== 'responses') {
-      const relayed = imageRelay.rewrite(body);
-      if (relayed) console.log(`[vision-relay] 替换 ${relayed} 张图片 → ${imageRelay.INBOX} (session ${sessionKeyOf(ident.key)})`);
-    }
+    // 识图备选:图片默认原样透传。09-16 实测 chat 桥认图(wire-chat.js 转 image_url,同线上的
+    // deepseek-flash 直接读出了图里的公式),原来无条件改写是把能看图的链路按"看不了"办,还白搭
+    // 一次 grok-vision 往返。现在只在**上游真的拒了这次带图请求**时才把图换成指路文本,在原地
+    // 重打一次——渠道本身是好的,换渠道照样拒,grok-vision 是这条路唯一的出口。
+    // responses 线原生转 input_image,不参与。
+    let pendingRelay = (IMAGE_RELAY_ON && ep.app === 'claude' && wireOf(ordered[0].provider, ep.app) !== 'responses')
+      ? imageRelay.count(body) : 0;
+    // 落盘换指路文本。返回是否已改写(改写一次就清零,失败重试不会套娃)。
+    const relayInstead = status => {
+      if (!pendingRelay) return false;
+      const n = imageRelay.rewrite(body);
+      pendingRelay = 0;
+      if (!n) return false;
+      console.log(`[vision-relay] 上游 HTTP ${status} 拒绝带图请求,${n} 张图改为指路文本重试 → ${imageRelay.INBOX} (session ${sessionKeyOf(ident.key)})`);
+      clearAttemptTimers();
+      return true;
+    };
 
     const started = Date.now();
     const rawLen = chunks.reduce((n, c) => n + c.length, 0);
@@ -1369,6 +1380,15 @@ function proxyHandler(req, res) {
       }, cres => {
         if (done) return;
         activeRes = cres;
+        // 带图请求被上游拒了:先把图换成指路文本在原地重打一次,再谈换渠道/报错。
+        // 这条渠道对别的请求是好的,拒的只是这个载荷,换渠道照样拒——grok-vision 是唯一出口。
+        // 429 除外(限流跟载荷无关,换文本没用);rejected 不计熔断:渠道答了话,不算它故障。
+        if (cres.statusCode >= 400 && cres.statusCode !== 429 && relayInstead(cres.statusCode)) {
+          done = true;
+          cres.resume(); // 排水丢弃,避免占住 socket
+          releaseBreaker('rejected', '', cres.statusCode);
+          return tryCandidate(i);
+        }
         // 上游整体性故障(5xx / 限流)时,趁还没给客户端写任何字节重来:
         // 转换场景先在同一个渠道里换一代 prompt_cache_key(坏上游渠道会被亲和钉住),
         // 次数用完再换池里的下一个渠道
