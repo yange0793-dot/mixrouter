@@ -121,6 +121,42 @@ test('anthropicToResponses:显式 effort 原样传递,不猜 thinking 预算或�
   }
 });
 
+test('anthropicToResponses:客户端回传的 thinking 翻成 reasoning item(deepseek 系上游要求)', () => {
+  // 不转就是整包 400:「The `reasoning_text` in the thinking mode must be passed back to the API.」
+  const stats = {};
+  const r = wire.anthropicToResponses({
+    model: 'deepseek-v4-flash', max_tokens: 512,
+    messages: [
+      { role: 'user', content: [{ type: 'text', text: '北京天气' }] },
+      { role: 'assistant', content: [
+        { type: 'thinking', thinking: '先查北京。', signature: '' },
+        { type: 'text', text: '我来查' },
+        { type: 'tool_use', id: 'tu_1', name: 'get_weather', input: { city: '北京' } },
+      ] },
+      { role: 'user', content: [{ type: 'tool_result', tool_use_id: 'tu_1', content: '晴' }] },
+    ],
+  }, { stats });
+  const kinds = r.input.map(i => i.type);
+  assert.deepStrictEqual(kinds, ['message', 'reasoning', 'message', 'function_call', 'function_call_output']);
+  assert.deepStrictEqual(r.input[1], { type: 'reasoning', content: [{ type: 'reasoning_text', text: '先查北京。' }] });
+  // 位置是硬要求:item 必须落在它那一轮的 function_call 之前(放到最前面照样 400)
+  assert.ok(kinds.indexOf('reasoning') < kinds.indexOf('function_call'));
+  assert.strictEqual(kinds.filter(k => k === 'reasoning').length, 1);
+  assert.deepStrictEqual(stats, { think: 1, reasoning: 1 });
+});
+
+test('anthropicToResponses:空 thinking 不生成 reasoning item(空文本不算回传)', () => {
+  const stats = {};
+  const r = wire.anthropicToResponses({
+    model: 'm', max_tokens: 64, messages: [
+      { role: 'assistant', content: [{ type: 'thinking', thinking: '   ', signature: '' }, { type: 'text', text: '答' }] },
+      { role: 'user', content: [{ type: 'text', text: '继续' }] },
+    ],
+  }, { stats });
+  assert.strictEqual(r.input.filter(i => i.type === 'reasoning').length, 0);
+  assert.deepStrictEqual(stats, { think: 1 }); // 计数照记:诊断时要能看出"客户端回传了但没内容"
+});
+
 test('anthropicToResponses:max_output_tokens 有下限与上限', () => {
   assert.strictEqual(wire.anthropicToResponses({ model: 'm', messages: [] }, {}).max_output_tokens, 32000);
   assert.strictEqual(wire.anthropicToResponses({ model: 'm', max_tokens: 1, messages: [] }, {}).max_output_tokens, 16);

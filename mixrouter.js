@@ -1326,6 +1326,11 @@ function proxyHandler(req, res) {
       const model = wire === 'anthropic' ? applyModel(member.model || modelIn, headers) : wireResponses.stripModelSuffix(member.model || modelIn);
       // prompt_cache_key 的渠道亲和(new-api 系)只对 responses 线有意义,chat 线没有这个概念
       const convKey = conv && wire === 'responses' ? convCacheKey(sessKey, provider.id, convCacheGen(sessKey, provider.id)) : '';
+      // 转换线的诊断计数:客户端到底把 thinking 回传了没有。deepseek 系 responses 上游要求
+      // 历史里每个 function_call 都带着 reasoning_text,缺了就是整包 400——两个数进
+      // requests.jsonl,下次再出这种 400 时一眼能看出是不是客户端没回传(think=0),还是
+      // 回传了但转换/位置不对(think>0 还 400)。
+      const convStats = {};
       // 上游是 Codex 型通道时按 Codex 客户端的样子说话(claude-cli 的 UA 会被这类网关另眼看待);
       // chat 型网关走 buildOpenAiHeaders 的默认 UA,不需要这层伪装
       if (conv && wire === 'responses') headers['User-Agent'] = safeHeader(provider.ua) || DEFAULT_UA_CODEX;
@@ -1334,10 +1339,11 @@ function proxyHandler(req, res) {
         : (wire === 'chat' && ep.kind === 'messages')
         ? JSON.stringify(wireChat.anthropicToChat({ ...body, model }))
         : conv
-        ? JSON.stringify(wireResponses.anthropicToResponses({ ...body, model }, { promptCacheKey: convKey }))
+        ? JSON.stringify(wireResponses.anthropicToResponses({ ...body, model }, { promptCacheKey: convKey, stats: convStats }))
         : wire === 'anthropic' && ep.kind === 'messages'
         ? JSON.stringify({ ...body, model, stream: true }) // 见 upstreamStream 注释:非流客户端由响应侧攒整包回
         : JSON.stringify({ ...body, model });
+      if (conv) { entry.think = convStats.think || 0; entry.reasoning = convStats.reasoning || 0; }
       entry.attempts = i + 1;
       entry.provider = provider.name;
       entry.model_out = model;
