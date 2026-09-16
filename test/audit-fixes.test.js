@@ -625,6 +625,57 @@ test('超长模型名不得把响应头撑爆(客户端会拿到 HPE_HEADER_OVER
   assert.ok(r.status >= 200 && r.status < 600, '超长会话 id 不能撑爆响应头');
 });
 
+test('超深嵌套的请求体不能把请求挂死(JSON.parse 的 RangeError 不是 catch 得住的语法错)', async () => {
+  // 171KB 体积配 5000 层嵌套就能稳定复现:JSON.parse 递归爆栈 → RangeError 抛出 →
+  // 客户端零响应(干等到自己的超时),日志里一行都没有。深度扫描放在 parse 之前拦掉。
+  for (const depth of [300, 5000, 20000]) {
+    let inner = '{"type":"image","source":{"type":"base64","media_type":"image/png","data":"aGk="}}';
+    for (let i = 0; i < depth; i++) inner = `{"type":"tool_result","content":[${inner}]}`;
+    const raw = `{"model":"claude-conv","max_tokens":8,"messages":[{"role":"user","content":[${inner}]}]}`;
+    const r = await rawRequest(proxyPort, 'POST', '/v1/messages', { body: raw });
+    assert.strictEqual(r.status, 400, `嵌套 ${depth} 层必须干净拒绝,实际 ${r.status}`);
+    assert.match(JSON.parse(r.text).error.message, /嵌套/);
+  }
+  // 正常深度的请求照常放行(嵌套十几层是真实请求的常态)
+  const ok = await rawRequest(proxyPort, 'POST', '/v1/messages', {
+    body: { model: 'claude-conv', max_tokens: 8, messages: [{ role: 'user', content: [{ type: 'tool_result', tool_use_id: 't', content: [{ type: 'text', text: 'hi' }] }] }] },
+  });
+  assert.notStrictEqual(ok.status, 400, '正常嵌套不能被误拦');
+});
+
+test('深嵌套的图片块不能让识图中继爆栈(改迭代后也不能死循环)', async () => {
+  const relay = require('../lib/image-relay.js');
+  const img = { type: 'image', source: { type: 'base64', media_type: 'image/png', data: 'aGk=' } };
+  // 上万层嵌套:递归实现会抛 RangeError(请求挂起)
+  let node = { type: 'tool_result', content: [img] };
+  for (let i = 0; i < 20000; i++) node = { type: 'tool_result', content: [node] };
+  const body = { model: 'm', messages: [{ role: 'user', content: [node] }] };
+  assert.strictEqual(relay.count(body), 1, '深嵌套里的那张图要数得到');
+  assert.strictEqual(relay.rewrite(body), 1, '要真的改写掉,不能爆栈');
+  // 自引用数组:迭代版曾经在这里空转 CPU(比抛异常更糟),visited 集合要挡住它
+  const cyc = { type: 'tool_result', content: [] };
+  cyc.content.push(cyc);
+  const start = Date.now();
+  const cycBody = { model: 'm', messages: [cyc] };
+  assert.strictEqual(relay.count(cycBody), 0, '环形结构不能数出图来');
+  relay.rewrite(cycBody);
+  assert.ok(Date.now() - start < 2000, '环形结构不能死循环空转');
+});
+
+test('count 与 rewrite 的判据必须一致(否则白打一次上游)', async () => {
+  const relay = require('../lib/image-relay.js');
+  // 形状不规范的 image 块:rewrite 改不了,count 就不该数它——
+  // 否则 count>0 会触发"改写后重打",实际改了 0 张,白烧一次渠道额度
+  const weird = { type: 'image', source: {} };
+  const body = { model: 'm', messages: [{ role: 'user', content: [weird] }] };
+  assert.strictEqual(relay.count(body), relay.rewrite(body), 'count 必须等于 rewrite 实际能改写的张数');
+  // 正常的两种形状仍是 1
+  for (const src of [{ type: 'base64', media_type: 'image/png', data: 'aGk=' }, { type: 'url', url: 'https://x/y.png' }]) {
+    const b = { model: 'm', messages: [{ role: 'user', content: [{ type: 'image', source: src }] }] };
+    assert.strictEqual(relay.count(b), 1);
+  }
+});
+
 test('渠道列表与状态接口都不出明文 Key', async () => {
   for (const p of ['/api/state', '/api/health', '/api/routes', '/api/slots']) {
     const r = await rawRequest(uiPort, 'GET', p);

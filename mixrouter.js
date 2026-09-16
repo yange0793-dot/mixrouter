@@ -39,6 +39,31 @@ const LOG_FILE = path.join(DATA_DIR, 'logs', 'requests.jsonl');
 const PUBLIC_DIR = path.join(ROOT, 'public');
 // 请求体上限可用环境变量调小(测试用),默认 64MB
 const BODY_LIMIT = Number(process.env.MIXR_BODY_LIMIT_MB || 64) * 1024 * 1024;
+// JSON 嵌套深度上限。V8 的 JSON.parse 是按嵌套深度递归的,叠得太深会抛
+// RangeError: Maximum call stack size exceeded——而这一抛发生在请求处理中途,
+// 客户端拿不到任何响应(干等到自己的超时),日志里一行都留不下。
+// 这不是纸上谈兵:171KB 的请求体配 5000 层嵌套就能稳定复现,任何脚本化客户端都造得出来。
+// 真实的 Claude 请求嵌套不过十几层,256 给得极宽裕。
+const MAX_JSON_DEPTH = 256;
+// 只扫结构、不建对象;遇到深度越界或扫描量超限就返回 false(调用方按"请求体不合法"处理)。
+// 字符串状态机是必须的:JSON 里带引号的括号(代码、正则)不能被当成结构。
+function jsonDepthOk(text) {
+  let depth = 0, inStr = false, esc = false;
+  const n = text.length;
+  for (let i = 0; i < n; i++) {
+    const c = text.charCodeAt(i);
+    if (inStr) {
+      if (esc) esc = false;
+      else if (c === 92) esc = true;          // 反斜杠
+      else if (c === 34) inStr = false;       // 双引号
+      continue;
+    }
+    if (c === 34) inStr = true;
+    else if (c === 123 || c === 91) { if (++depth > MAX_JSON_DEPTH) return false; }  // { [
+    else if (c === 125 || c === 93) depth--;                                          // } ]
+  }
+  return true;
+}
 // 识图中继开关(图片块落盘+换指路文本,MIXR_IMAGE_RELAY=off 关闭;只作用于 claude 入口)
 const IMAGE_RELAY_ON = process.env.MIXR_IMAGE_RELAY !== 'off';
 function envInt(name, fallback, min = 1, max = 2147483647) {
@@ -1205,8 +1230,12 @@ function proxyHandler(req, res) {
   req.on('data', c => { size += c.length; if (size > BODY_LIMIT) return overLimit(); chunks.push(c); });
   req.on('end', () => {
     if (rejected) return;
+    const raw = Buffer.concat(chunks).toString('utf8');
+    // 深度先查:JSON.parse 递归太深会抛 RangeError,那不是 catch 得住的"JSON 不合法",
+    // 而是直接掀掉这一次请求处理(客户端零响应)。见 MAX_JSON_DEPTH 的注释。
+    if (!jsonDepthOk(raw)) return protoError(res, ep.app, 400, 'invalid_request_error', `请求体嵌套层数超过 ${MAX_JSON_DEPTH} 层,拒绝解析`);
     let body;
-    try { body = JSON.parse(Buffer.concat(chunks).toString('utf8')); }
+    try { body = JSON.parse(raw); }
     catch { return protoError(res, ep.app, 400, 'invalid_request_error', '请求体不是合法 JSON'); }
 
     const modelIn = body.model || '';
@@ -2372,8 +2401,11 @@ function apiHandler(req, res) {
   });
 
   const readObject = async () => {
+    const raw = (await readBody()) || '{}';
+    // 同代理入口:深度越界会让 JSON.parse 抛 RangeError(不是 catch 得住的语法错)
+    if (!jsonDepthOk(raw)) throw zcodeConfig.invalid(`请求体嵌套层数超过 ${MAX_JSON_DEPTH} 层`);
     let body;
-    try { body = JSON.parse((await readBody()) || '{}'); }
+    try { body = JSON.parse(raw); }
     catch { throw zcodeConfig.invalid('请求体不是合法 JSON'); }
     if (!zcodeConfig.isObject(body)) throw zcodeConfig.invalid('请求体必须是 JSON 对象');
     return body;
