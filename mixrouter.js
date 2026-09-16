@@ -378,9 +378,12 @@ function bodySystemText(body) {
   return '';
 }
 function firstUserText(body) {
-  const msgs = (body && body.messages) || [];
+  const msgs = Array.isArray(body && body.messages) ? body.messages : [];
   for (const m of msgs) {
-    if (m.role !== 'user') continue;
+    // 数组元素不保证是对象:客户端可能塞 null / 数字进来。以前直接读 m.role,
+    // 一个 messages:[null] 就能把整个进程掀掉(未捕获 TypeError,launchd 再拉起来,
+    // 这条会话的请求全部作废),而这不是"恶意输入",只是客户端拼错了。
+    if (!m || typeof m !== 'object' || m.role !== 'user') continue;
     const c = m.content;
     if (typeof c === 'string') return c;
     if (Array.isArray(c)) {
@@ -439,7 +442,8 @@ function sessionIdentity(req, body, app = 'claude') {
     if (header) return { key: 'cx:' + header, kind: 'header' };
     const meta = codexBodySessionId(body);
     if (meta) return { key: 'cx:' + meta, kind: 'metadata' };
-    const chatSystem = (body.messages || []).filter(m => m.role === 'system' || m.role === 'developer')
+    const chatSystem = (Array.isArray(body.messages) ? body.messages : [])
+      .filter(m => m && typeof m === 'object' && (m.role === 'system' || m.role === 'developer'))
       .map(m => typeof m.content === 'string' ? m.content : '').join('\n');
     const seed = (codexSystemText(body) || chatSystem) + '\u0000' + (codexFirstUserText(body) || firstUserText(body));
     if (!seed.replace(/\u0000/g, '').trim()) return { key: 'cx-anon', kind: 'anon' };
@@ -758,7 +762,7 @@ function bodyRouteText(body) {
   const msgs = Array.isArray(b.messages) ? b.messages
     : (Array.isArray(b.input) ? b.input : (typeof b.input === 'string' && b.input ? [{ role: 'user', content: b.input }] : []));
   const last = msgs.length ? msgs[msgs.length - 1] : null;
-  if (last) {
+  if (last && typeof last === 'object') {
     const c = last.content ?? last.text ?? '';
     parts.push(typeof c === 'string' ? c : JSON.stringify(c));
   }
@@ -864,7 +868,12 @@ const protoError = (res, app, status, type, message) =>
   app === 'codex' ? openaiError(res, status, type, message) : anthropicError(res, status, type, message);
 
 // HTTP 头只允许 latin-1:渠道名等注入头之前消洗掉非 ASCII,避免 ERR_INVALID_CHAR 打崩进程
-const safeHeader = s => String(s ?? '').replace(/[^\x20-\x7E]/g, '').trim();
+// 头部值消洗:去掉非可见 ASCII,并**截断**。
+// 截断不是洁癖:这些值会原样进响应头(x-mixrouter-model / -session / -provider),
+// 而模型名和会话 id 都是客户端说了算的。几十 KB 的模型名会让响应头越过 Node 的
+// 16KB 上限,客户端拿到的是 HPE_HEADER_OVERFLOW 这种协议级报错——连一个 HTTP 状态码
+// 都看不到,比 "模型名太长" 难查得多。256 对 UA / 模型名 / 渠道名都足够宽裕。
+const safeHeader = s => String(s ?? '').replace(/[^\x20-\x7E]/g, '').trim().slice(0, 256);
 
 // base_url 必须是合法 http(s) URL;坏值存进库会埋雷到首次转发才炸
 function validBaseUrl(u) {

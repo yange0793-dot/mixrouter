@@ -586,6 +586,45 @@ test('上游 5xx 的原因必须落进请求日志,不能只留一个光秃秃�
   }
 });
 
+test('畸形消息数组不能掀翻进程(messages 元素是 null/数字)', async () => {
+  // 客户端拼错一个 null 就能让 firstUserText 抛 TypeError。生产里有 uncaughtException
+  // 兜底,进程不会死,但这条请求会**没有任何响应**地挂在那儿,客户端一直等到自己的超时。
+  const bad = [
+    { model: 'claude-conv', max_tokens: 8, messages: [null] },
+    { model: 'claude-conv', max_tokens: 8, messages: [7] },
+    { model: 'claude-conv', max_tokens: 8, messages: ['str'] },
+    { model: 'claude-conv', max_tokens: 8, messages: [null, { role: 'user', content: 'hi' }] },
+    { model: 'claude-conv', max_tokens: 8, messages: [{ role: 'user', content: [null, 7] }] },
+  ];
+  for (const body of bad) {
+    const r = await rawRequest(proxyPort, 'POST', '/v1/messages', { body });
+    assert.ok(r.status >= 200 && r.status < 600, `${JSON.stringify(body.messages)} 必须拿到一个真响应,实际 ${r.status}`);
+    assert.notStrictEqual(r.status, undefined);
+  }
+  // 服务端还活着
+  assert.strictEqual((await rawRequest(uiPort, 'GET', '/api/state')).status, 200);
+});
+
+test('超长模型名不得把响应头撑爆(客户端会拿到 HPE_HEADER_OVERFLOW 而不是状态码)', async () => {
+  // x-mixrouter-model 直接把请求里的模型名回写进响应头,而模型名是客户端说了算的。
+  // 几十 KB 的模型名会让响应头越过 Node 的 16KB 上限,客户端拿到的是协议级报错,
+  // 连一个 HTTP 状态码都看不到——比"模型名太长"难查得多。
+  for (const n of [8000, 30000, 100000]) {
+    const r = await rawRequest(proxyPort, 'POST', '/v1/messages', {
+      body: { model: `${'m'.repeat(n)}`, max_tokens: 8, messages: [{ role: 'user', content: 'hi' }] },
+    });
+    assert.ok(r.status >= 200 && r.status < 600, `模型名长 ${n} 时必须正常回一个 HTTP 响应,实际 ${r.status}`);
+    const modelHeader = r.headers['x-mixrouter-model'];
+    if (modelHeader !== undefined) assert.ok(modelHeader.length <= 256, `响应头里的模型名必须被截断,实际 ${modelHeader.length}`);
+  }
+  // 超长会话 id 走的是同一个 safeHeader
+  const r = await rawRequest(proxyPort, 'POST', '/v1/messages', {
+    headers: { 'x-claude-code-session-id': 's'.repeat(50000) },
+    body: { model: 'claude-conv', max_tokens: 8, messages: [{ role: 'user', content: 'hi' }] },
+  });
+  assert.ok(r.status >= 200 && r.status < 600, '超长会话 id 不能撑爆响应头');
+});
+
 test('渠道列表与状态接口都不出明文 Key', async () => {
   for (const p of ['/api/state', '/api/health', '/api/routes', '/api/slots']) {
     const r = await rawRequest(uiPort, 'GET', p);
