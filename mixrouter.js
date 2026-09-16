@@ -522,6 +522,9 @@ function healthStatus() {
     stream_first_header_timeout_ms: STREAM_FIRST_HEADER_TIMEOUT_MS,
     stream_idle_timeout_ms: STREAM_IDLE_TIMEOUT_MS, sse_keepalive_ms: SSE_KEEPALIVE_MS,
     nonstream_total_timeout_ms: NONSTREAM_TOTAL_TIMEOUT_MS, max_attempts: MAX_ATTEMPTS, conversion_retries: CONV_RETRIES,
+    // 一次请求真正允许的上游调用总数:候选渠道数 × 每渠道(1 次首发 + 重试)。两个旋钮各管一段,
+    // 谁都不再兼职当另一个用(以前同渠道重试不计数,attempts 日志低报真实调用量)
+    max_upstream_calls: Math.max(1, MAX_ATTEMPTS) * (1 + Math.max(0, CONV_RETRIES)),
     cooldown_ms: COOLDOWN_MS, failure_threshold: FAILURE_THRESHOLD, recovery_threshold: RECOVERY_THRESHOLD, half_open_max_probes: 1 },
   providers: ['claude', 'codex'].flatMap(app => storeOf(app).map(p => ({ provider: p.id, app,
     enabled: p.enabled !== false, ...health.view(p.id), cooldown_until: inCooldown(p.id) ? cooldowns[p.id] : 0,
@@ -716,7 +719,11 @@ function bodyRouteText(body) {
       else if (x && x.type === 'text') parts.push(x.text || '');
     }
   }
-  const msgs = Array.isArray(b.messages) ? b.messages : (Array.isArray(b.input) ? b.input : []);
+  // Responses 形状的 input 可以是字符串(等价于单条 user 消息),也可以是数组。
+  // 以前只认数组,字符串形状的合法请求拿到空匹配文本、静默落到默认渠道——
+  // 同一句话写成数组就能命中内容分流。两种形状现在一视同仁。
+  const msgs = Array.isArray(b.messages) ? b.messages
+    : (Array.isArray(b.input) ? b.input : (typeof b.input === 'string' && b.input ? [{ role: 'user', content: b.input }] : []));
   const last = msgs.length ? msgs[msgs.length - 1] : null;
   if (last) {
     const c = last.content ?? last.text ?? '';
@@ -1213,8 +1220,25 @@ function proxyHandler(req, res) {
 
     const started = Date.now();
     const rawLen = chunks.reduce((n, c) => n + c.length, 0);
+    // 端到端总预算:从客户端请求到达起算,**流式也一样管**。以前流式只有"字节间空闲"
+    // 一条约束,慢慢滴的流能一直拖着;而客户端 300s 早就放弃了,我们还在替一条没人接收的
+    // 响应占着上游连接和渠道额度。这里是整个预算的最外层。
+    // 预算随请求体放大:大上下文压缩请求上游实测 224~286s 才跑完,固定 240s 掐断时上游
+    // 照样计费(渠道面板实测每发 $0.94~0.99),等于白烧。按体积≈每 token 放 2ms、封顶
+    // 再加 10 分钟;客户端真断开由 res.on('close') 立刻掐,放宽不会替没人接收的请求烧额度。
+    // 在这里算好绝对时刻:等响应头的那一段也要被它夹住(见 tryCandidate 的首字节硬定时器)
+    const deadlineMs = TOTAL_DEADLINE_MS + Math.min(600000, Math.ceil(rawLen / 4) * 2);
+    const deadlineAt = started + deadlineMs;
     // 转换到 responses 上游时,同一渠道内允许的轮换重试次数(见 CONV_RETRIES)
     let convRetries = 0;
+    // 真正打出去的 HTTP 请求数。以前日志记的是"第几个候选渠道"(i+1),同渠道内的换 key
+    // 重试(以及带图改写重打)不计数,于是 MIXR_MAX_ATTEMPTS=1 + MIXR_CONV_RETRIES=3
+    // 实际发了 4 次请求、日志却写 attempts=1——审计时按日志算不出真实调用量
+    let netAttempts = 0;
+    // 一次请求最多允许几次上游调用:候选渠道上限 × 每渠道的重试上限。这就是原本隐含的
+    // 上界,以前只是没人显式拦它。两个数各有各的含义:MAX_ATTEMPTS 管"试几个渠道",
+    // CONV_RETRIES 管"同一渠道内换几代 key 重打",谁都不再兼职当另一个用
+    const maxUpstreamCalls = Math.max(1, MAX_ATTEMPTS) * (1 + Math.max(0, CONV_RETRIES));
     const entry = { ts: new Date().toISOString(), app: ep.app, provider: '', model_in: modelIn, model_out: '',
       session: sessionKeyOf(ident.key), session_kind: ident.kind, rule: (resolved.rule && resolved.rule.id) || 'default',
       pool: members.length, strategy: resolved.strategy, sticky: wasSticky, attempts: 0, failover: false,
@@ -1287,6 +1311,19 @@ function proxyHandler(req, res) {
     function tryCandidate(i) {
       // 端到端总预算已经用尽(客户端那条响应早已收尾):再打上游只是替没人要的请求烧额度
       if (deadlineHit) return;
+      // 总调用上限:候选渠道用尽后还有同渠道重试,两条路径都归这一个闸门管
+      if (netAttempts >= maxUpstreamCalls) {
+        const last = ordered[Math.min(i, ordered.length - 1)] || {};
+        const why = `已达本次请求的上游调用上限(${maxUpstreamCalls} 次 = 候选渠道 ${Math.max(1, MAX_ATTEMPTS)} × 每渠道 ${1 + Math.max(0, CONV_RETRIES)} 次重试)`;
+        console.log(`[attempt-cap] ${why}(provider ${(last.provider && last.provider.name) || '?'}, session ${sessionKeyOf(ident.key)})`);
+        entry.ms = Date.now() - started;
+        entry.err = entry.err || why;
+        entry.err_class = entry.err_class || 'too_many_attempts';
+        entry.status = entry.status || 502;
+        finalize();
+        return sendErr(entry.status, 'api_error', `上游请求失败: ${why}`, 'too_many_attempts');
+      }
+      netAttempts++;
       const member = ordered[i];
       const provider = member.provider;
       const wire = wireOf(provider, ep.app);
@@ -1303,7 +1340,7 @@ function proxyHandler(req, res) {
       // count_tokens 在 responses 线上没有对应端点,本地按体积估一个(与旧转换代理同口径)
       if (ep.kind === 'count_tokens' && wire !== 'anthropic') {
         releaseBreaker('success', '', 200);
-        entry.attempts = i + 1; entry.provider = provider.name;
+        entry.attempts = netAttempts; entry.provider = provider.name;
         entry.model_out = member.model || modelIn; entry.wire = wire; entry.status = 200;
         entry.in = Math.max(1, Math.ceil(rawLen / 4));
         finalize();
@@ -1344,7 +1381,7 @@ function proxyHandler(req, res) {
         ? JSON.stringify({ ...body, model, stream: true }) // 见 upstreamStream 注释:非流客户端由响应侧攒整包回
         : JSON.stringify({ ...body, model });
       if (conv) { entry.think = convStats.think || 0; entry.reasoning = convStats.reasoning || 0; }
-      entry.attempts = i + 1;
+      entry.attempts = netAttempts;
       entry.provider = provider.name;
       entry.model_out = model;
       entry.wire = wire;
@@ -1357,6 +1394,9 @@ function proxyHandler(req, res) {
       const firstHeaderMs = firstHeaderTimeoutFor(upstreamStream);
       // 还有后备渠道时,把这次失败记到冷却里再换下一个
       const nextOrFail = (reason, errMsg, errClass) => {
+        // 本次尝试作废:先把它的看门狗(含头阶段那个)拆掉,再去打下一个渠道。
+        // 漏拆的头阶段定时器会在 deadlineAt 到点后对一个早已收尾的请求开火
+        clearAttemptTimers();
         // 客户端已断开:重试没有意义,也别把取消算成渠道失败
         if (clientClosed) {
           if (!finalized) {
@@ -1374,6 +1414,28 @@ function proxyHandler(req, res) {
         finalize();
         sendErr(entry.status, 'api_error', `上游 ${provider.name} 请求失败: ${errMsg}`, entry.err_class || 'upstream_server');
       };
+      // 等响应头这一段也要被端到端总预算夹住。以前总 deadline 的定时器只在**拿到响应头之后**
+      // 才创建,于是这一段只剩 socket timeout:而它是空闲超时,上游每来一个字节就重置一次
+      // (实测每 20ms 补一个未结束的响应头字节,就能把预算拖过一倍以上),客户端最后只能自己
+      // 取消,日志记成 499 client closed 而不是真实的 timeout——设备和服务两端都白等。
+      // 现在头阶段用同一个绝对时刻 deadlineAt 兜底,响应头一到就交给体阶段的定时器接力。
+      const headerDeadline = setTimeout(() => {
+        if (done) return; // 响应头已经回来了,体阶段的 deadlineTimer 接手
+        done = true;
+        deadlineHit = true;
+        entry.status = 504;
+        entry.err = entry.err || `超出端到端总预算(${Math.round(deadlineMs / 1000)}s)`;
+        entry.err_class = entry.err_class || 'timeout';
+        // 熔断许可必须在这里归还:半开探测名额不还,这个渠道会永远卡在不可用
+        releaseBreaker('failure', entry.err, 0);
+        try { creq.destroy(new Error('timeout: 端到端总预算用尽')); } catch {}
+        entry.ms = Date.now() - started;
+        finalize();
+        if (!res.headersSent) sendErr(504, 'api_error', `上游 ${provider.name} 超出端到端总预算`, 'timeout');
+        else if (!res.writableEnded) { try { res.end(); } catch {} }
+      }, Math.max(1, deadlineAt - Date.now()));
+      if (headerDeadline.unref) headerDeadline.unref();
+      activeTimers = { bodyTimer: null, deadlineTimer: headerDeadline };
       const creq = transport.request({
         protocol: upstream.protocol, hostname: upstream.hostname,
         port: upstream.port || (upstream.protocol === 'https:' ? 443 : 80),
@@ -1385,6 +1447,8 @@ function proxyHandler(req, res) {
         timeout: firstHeaderMs,
       }, cres => {
         if (done) return;
+        clearTimeout(headerDeadline); // 头阶段结束,接下来由体阶段的 deadlineTimer 接力
+        activeTimers = null;
         activeRes = cres;
         // 带图请求被上游拒了:先把图换成指路文本在原地重打一次,再谈换渠道/报错。
         // 这条渠道对别的请求是好的,拒的只是这个载荷,换渠道照样拒——grok-vision 是唯一出口。
@@ -1431,13 +1495,8 @@ function proxyHandler(req, res) {
         const bodyTimer = !isSse && NONSTREAM_TOTAL_TIMEOUT_MS ? setTimeout(() => {
           try { cres.destroy(new Error('body timeout')); } catch {}
         }, NONSTREAM_TOTAL_TIMEOUT_MS) : null;
-        // 端到端总 deadline:从客户端请求到达起算,**流式也一样管**。以前流式只有"字节间空闲"
-        // 一条约束,慢慢滴的流能一直拖着;而客户端 300s 早就放弃了,我们还在替一条没人接收的
-        // 响应占着上游连接和渠道额度。这里是整个预算的最外层。
-        // 预算随请求体放大:大上下文压缩请求上游实测 224~286s 才跑完,固定 240s 掐断时上游
-        // 照样计费(渠道面板实测每发 $0.94~0.99),等于白烧。按体积≈每 token 放 2ms、封顶
-        // 再加 10 分钟;客户端真断开由 res.on('close') 立刻掐,放宽不会替没人接收的请求烧额度。
-        const deadlineMs = TOTAL_DEADLINE_MS + Math.min(600000, Math.ceil(rawLen / 4) * 2);
+        // 端到端总 deadline 的**体阶段**:同一段预算在等响应头时已由 headerDeadline 兜过,
+        // 这里接着管"响应头已到、body 还没结束"的那一段。deadlineMs/deadlineAt 在请求入口就算好
         const deadlineTimer = deadlineMs ? setTimeout(() => {
           if (responseDone || convRetrying) return;
           deadlineHit = true;
@@ -1449,7 +1508,7 @@ function proxyHandler(req, res) {
           if (!res.headersSent) {
             upstreamDead(entry.err, 'timeout', { status: 504, message: '超出端到端总预算' });
           }
-        }, Math.max(1, deadlineMs - (Date.now() - started))) : null;
+        }, Math.max(1, deadlineAt - Date.now())) : null;
         // 看门狗只是兜底,不该成为"进程还不能退出"的理由(测试里漏清就会挂满整个总预算)
         if (bodyTimer && bodyTimer.unref) bodyTimer.unref();
         if (deadlineTimer && deadlineTimer.unref) deadlineTimer.unref();
@@ -1579,7 +1638,7 @@ function proxyHandler(req, res) {
             }).then(r => {
               // 客户端已经走了就别再重打一遍:那是在为没人接收的请求烧渠道额度
               if (r && r.retryable && !clientClosed && !res.destroyed && !deadlineHit) {
-                convRetrying = true; convRetries++; entry.attempts = i + 1;
+                convRetrying = true; convRetries++; entry.attempts = netAttempts;
                 clearAttemptTimers(); // 这一发上游已经交给别人的 res,别让它 240s 后再来改这条日志
                 return tryCandidate(i);
               }
@@ -1681,7 +1740,7 @@ function proxyHandler(req, res) {
             }).then(r => {
               // 客户端已经走了就别再换 key 重打一遍:那是在为没人接收的请求烧渠道额度
               if (r && r.retryable && !clientClosed && !res.destroyed && !deadlineHit) {
-                convRetrying = true; convRetries++; rotateConvCacheGen(sessKey, provider.id); entry.attempts = i + 1;
+                convRetrying = true; convRetries++; rotateConvCacheGen(sessKey, provider.id); entry.attempts = netAttempts;
                 clearAttemptTimers(); // 这一发上游已经交给别人的 res,别让它 240s 后再来改这条日志
                 return tryCandidate(i);
               }
@@ -1910,13 +1969,15 @@ function switchClaude(p) {
 // TOML 基本字符串转义
 const tomlStr = s => '"' + String(s ?? '').replace(/\\/g, '\\\\').replace(/"/g, '\\"') + '"';
 
-// 读 config.toml 的顶层键(第一个 [section] 之前的那些)
+// 读 config.toml 的顶层键(第一个 [section] 之前的那些)。
+// 顶层键允许前导空白(Toml 规范:键值对两侧空白随意),所以这里和写入侧一样用 \s*,
+// 否则带缩进的 `  model = "x"` 会被当成没读过,写入时又追加一条同名键。
 function codexTopLevel(text, key) {
   let sawSection = false;
   for (const line of String(text || '').split('\n')) {
     if (/^\s*\[/.test(line)) sawSection = true;
     if (sawSection) continue;
-    const m = line.match(new RegExp('^' + key + '\\s*=\\s*"([^"]*)"'));
+    const m = line.match(new RegExp('^\\s*' + key + '\\s*=\\s*"([^"]*)"'));
     if (m) return m[1];
   }
   return '';
@@ -1939,13 +2000,16 @@ function writeCodexConfig({ section, name, base_url, api_key, wire_api, model, k
   let sawSection = false, hasModel = false, hasProvider = false, currentModel = '';
   let out = kept.map(line => {
     if (/^\s*\[/.test(line)) sawSection = true;
-    if (!sawSection && /^model\s*=/.test(line)) {
+    // \s* 不能省:原文件带合法缩进的 `  model = "x"` 配 ^model 是匹配不上的,那样会走到下面的
+    // head 追加一条新键、旧键原样留着 —— TOML 重复键,输出直接 `Cannot overwrite a value`,
+    // 客户端再也读不出配置(切换还返回成功)
+    if (!sawSection && /^\s*model\s*=/.test(line)) {
       hasModel = true;
       currentModel = (line.match(/=\s*"([^"]*)"/) || [])[1] || '';
       // 路由模式不改动顶层模型名——路由规则就是按它匹配的
       return `model = ${tomlStr(keepModel && currentModel ? currentModel : model)}`;
     }
-    if (!sawSection && /^model_provider\s*=/.test(line)) { hasProvider = true; return `model_provider = ${tomlStr(section)}`; }
+    if (!sawSection && /^\s*model_provider\s*=/.test(line)) { hasProvider = true; return `model_provider = ${tomlStr(section)}`; }
     return line;
   });
   const head = [];
@@ -2321,23 +2385,28 @@ function apiHandler(req, res) {
         if (b.enabled !== undefined && typeof b.enabled !== 'boolean') return send(400, { error: 'enabled 必须是布尔值' });
         if (b.wire_api !== undefined && !(providerApp(prov.id) === 'claude' ? ['anthropic', 'responses', 'chat'] : ['responses', 'chat']).includes(b.wire_api))
           return send(400, { error: providerApp(prov.id) === 'claude' ? 'claude 渠道的 wire_api 必须是 anthropic、responses 或 chat' : 'wire_api 必须是 responses 或 chat' });
-        if (b.name !== undefined) prov.name = String(b.name);
+        // 先在副本上改,全部校验通过再整体替换。以前是直接往 prov 上赋值:base_url 校验失败
+        // 之类的 400 只让**这一项**没写进去,前面已经写进去的 enabled/base_url/name 留在内存里,
+        // 下一次保存别的渠道时被一起落盘——"保存失败"却真的改了配置(还可能顺手停用渠道)。
+        const next = { ...prov };
+        if (providerApp(prov.id) === 'claude' && Array.isArray(next.keys)) next.keys = next.keys.map(k => ({ ...k }));
+        if (b.name !== undefined) next.name = String(b.name);
         if (b.base_url !== undefined) {
           if (!validBaseUrl(b.base_url)) return send(400, { error: 'base_url 必须是合法的 http(s) URL,如 https://api.example.com' });
-          prov.base_url = String(b.base_url).replace(/\/+$/, '');
+          next.base_url = String(b.base_url).replace(/\/+$/, '');
         }
-        if (b.api_key) prov.api_key = String(b.api_key);          // 留空 = 不改动
-        if (b.enabled !== undefined) prov.enabled = !!b.enabled;
-        if (b.note !== undefined) prov.note = String(b.note);
+        if (b.api_key) next.api_key = String(b.api_key);          // 留空 = 不改动
+        if (b.enabled !== undefined) next.enabled = !!b.enabled;
+        if (b.note !== undefined) next.note = String(b.note);
         if (providerApp(prov.id) === 'claude') {
-          if (b.models !== undefined) prov.models = Array.isArray(b.models) ? b.models : String(b.models).split(',').map(s => s.trim()).filter(Boolean);
-          if (b.slots !== undefined) prov.slots = normalizeChannelSlots(b.slots);
-          if (b.ua !== undefined) prov.ua = String(b.ua);
-          if (b.wire_api !== undefined) { if (b.wire_api === 'responses' || b.wire_api === 'chat') prov.wire_api = b.wire_api; else delete prov.wire_api; }
+          if (b.models !== undefined) next.models = Array.isArray(b.models) ? b.models : String(b.models).split(',').map(s => s.trim()).filter(Boolean);
+          if (b.slots !== undefined) next.slots = normalizeChannelSlots(b.slots);
+          if (b.ua !== undefined) next.ua = String(b.ua);
+          if (b.wire_api !== undefined) { if (b.wire_api === 'responses' || b.wire_api === 'chat') next.wire_api = b.wire_api; else delete next.wire_api; }
         } else {
-          if (b.model !== undefined) prov.model = String(b.model);
-          if (b.wire_api !== undefined) prov.wire_api = b.wire_api === 'chat' ? 'chat' : 'responses';
-          if (b.drop_images !== undefined) prov.drop_images = !!b.drop_images;
+          if (b.model !== undefined) next.model = String(b.model);
+          if (b.wire_api !== undefined) next.wire_api = b.wire_api === 'chat' ? 'chat' : 'responses';
+          if (b.drop_images !== undefined) next.drop_images = !!b.drop_images;
         }
         // 多 Key(同渠道多账号):keys 是清单,active_key 是当前生效那把,api_key 跟着它走
         if (b.keys !== undefined) {
@@ -2345,15 +2414,18 @@ function apiHandler(req, res) {
           // 这样「再加一把」不会把老 Key 挤掉(丢 Key 的根因就在这)
           const kr = normalizeKeys(b.keys, ringOf(prov));
           if (kr.error) return send(400, { error: kr.error });
-          if (kr.keys.length) prov.keys = kr.keys; else delete prov.keys;
+          if (kr.keys.length) next.keys = kr.keys; else delete next.keys;
         }
-        if (b.active_key !== undefined) prov.active_key = String(b.active_key || '');
-        if (Array.isArray(prov.keys) && prov.keys.length) {
-          const act = prov.keys.find(k => k.id === prov.active_key) || prov.keys[0];
+        if (b.active_key !== undefined) next.active_key = String(b.active_key || '');
+        if (Array.isArray(next.keys) && next.keys.length) {
+          const act = next.keys.find(k => k.id === next.active_key) || next.keys[0];
           if (b.api_key) act.key = String(b.api_key).trim();   // 编辑弹窗里改的那把就是当前生效那把
-          prov.active_key = act.id;
-          prov.api_key = act.key;
-        } else delete prov.active_key;
+          next.active_key = act.id;
+          next.api_key = act.key;
+        } else delete next.active_key;
+        // 校验全过才落到真对象上:字段逐个赋值而不是整体替换,别把并发期间别处刚写上的字段挤掉
+        for (const k of Object.keys(prov)) if (!(k in next)) delete prov[k];
+        Object.assign(prov, next);
         saveStore();
         return send(200, { ok: true });
       }

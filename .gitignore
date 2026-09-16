@@ -6,6 +6,7 @@ providers.json.bak*
 # 本地路由规则(运行时状态);用 routes.example.json 作模板
 routes.json
 routes.json.tmp
+routes.json.bak*
 
 # 会话绑定(运行时状态,含对话标签=对话内容片段,绝不入库)
 sessions.json
@@ -14,6 +15,7 @@ sessions.json.tmp
 # 子代理槽位(运行时状态;含渠道引用,无密钥但属本机状态)
 slots.json
 slots.json.tmp
+slots.json.bak*
 
 # 客户端配置切换时留下的备份
 *.bak-mixui-*
