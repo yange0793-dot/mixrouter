@@ -66,6 +66,12 @@ const server = http.createServer((req, res) => {
       sse({ type: 'response.completed', response: { status: 'completed', usage: { input_tokens: 5, output_tokens: 9 } } });
       return res.end();
     }
+    if (mode === 'upstream500') {
+      // 上游 5xx(New API 系网关常把错误挂在 SSE 皮里):报错原因必须进日志,
+      // 否则事后翻 requests.jsonl 只看到 "status:500, err:''"——不知道上游说了什么
+      res.writeHead(500, { 'content-type': 'text/event-stream' });
+      return res.end(JSON.stringify({ error: { type: 'server_error', message: '配额池已耗尽 (trace_id=zzz)' } }));
+    }
     if (req.url.includes('/responses')) {
       if (jsonAlways || !body.stream) {
         res.writeHead(200, { 'content-type': 'application/json' });
@@ -556,6 +562,28 @@ test('声明了协议组却绑另一组渠道的规则被拒(否则规则会静�
   });
   assert.strictEqual(ok.status, 200, '未声明组的规则不能误拦');
   await rawRequest(uiPort, 'PUT', '/api/routes', { body: saved });
+});
+
+test('上游 5xx 的原因必须落进请求日志,不能只留一个光秃秃的状态码', async () => {
+  // 线上 9935 条记录里 649 条 5xx,其中 613 条 err 是空串:客户端拿到了原因、
+  // 日志里却没有,事后排查"某渠道为什么 500"只能从零开始。这条钉住它。
+  const saved = JSON.parse(fs.readFileSync(path.join(TMP, 'routes.json'), 'utf8'));
+  mode = 'upstream500';
+  try {
+    await rawRequest(uiPort, 'PUT', '/api/routes', { body: { rules: [{ id: 'r500', match: 'claude-conv', provider: 'pconv', model: 'claude-conv' }], default: {} } });
+    const r = await rawRequest(proxyPort, 'POST', '/v1/messages', {
+      body: { model: 'claude-conv', max_tokens: 8, messages: [{ role: 'user', content: 'hi' }] },
+    });
+    assert.strictEqual(r.status, 500, '上游状态码要如实转发');
+    const log = lastRequestLog();
+    assert.strictEqual(log.status, 500);
+    assert.ok(log.err, 'err 不能是空的——否则事后完全不知道上游为什么失败');
+    assert.match(log.err, /配额池已耗尽/, '要把上游给的原因记下来');
+    assert.match(log.err, /trace_id=zzz/, '上游的追踪号也要留着');
+  } finally {
+    mode = 'json';
+    await rawRequest(uiPort, 'PUT', '/api/routes', { body: saved });
+  }
 });
 
 test('渠道列表与状态接口都不出明文 Key', async () => {

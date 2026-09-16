@@ -1625,6 +1625,8 @@ function proxyHandler(req, res) {
             cres.on('data', c => parts.push(c));
             cres.on('end', () => {
               const text = Buffer.concat(parts).toString('utf8');
+              // 同 anthropic 线:上游给的原因要落进日志,否则只剩一个光秃秃的状态码
+              entry.err = `HTTP ${cres.statusCode}: ${String(text).slice(0, 400).trim() || '(空响应体)'}`;
               finishEntry(extractUsageOpenAI('chat', text));
               if (!res.headersSent) { try { res.writeHead(cres.statusCode, outHeaders); res.end(text); } catch {} }
               else { try { res.end(); } catch {} }
@@ -1664,14 +1666,17 @@ function proxyHandler(req, res) {
             cres.on('data', c => parts.push(c));
             cres.on('end', () => {
               const text = Buffer.concat(parts).toString('utf8');
-              finishEntry();
-              if (res.headersSent) { try { res.end(); } catch {} return; }
               let msg = text;
               try {
                 const j = JSON.parse(text);
                 const e = j.error;
                 msg = (e && (e.message || (typeof e === 'string' ? e : JSON.stringify(e)))) || j.message || text;
               } catch {}
+              // 上游给的原因要落进日志,否则事后只剩一个光秃秃的状态码。
+              // 必须在 finishEntry() **之前**赋值:它负责把这一条写进 requests.jsonl
+              entry.err = `HTTP ${cres.statusCode}: ${String(msg).slice(0, 400)}`;
+              finishEntry();
+              if (res.headersSent) { try { res.end(); } catch {} return; }
               res.writeHead(cres.statusCode, { ...outHeaders, 'Content-Type': 'application/json' });
               res.end(JSON.stringify({ type: 'error', error: { type: 'api_error', message: String(msg).slice(0, 400) } }));
             });
@@ -1766,14 +1771,17 @@ function proxyHandler(req, res) {
             cres.on('data', c => parts.push(c));
             cres.on('end', () => {
               const text = Buffer.concat(parts).toString('utf8');
-              finishEntry();
-              if (res.headersSent) { try { res.end(); } catch {} return; }
               let msg = text;
               try {
                 const j = JSON.parse(text);
                 const e = j.error;
                 msg = (e && (e.message || (typeof e === 'string' ? e : JSON.stringify(e)))) || j.message || text;
               } catch {}
+              // 上游给的原因要落进日志,否则事后只剩一个光秃秃的状态码。
+              // 必须在 finishEntry() **之前**赋值:它负责把这一条写进 requests.jsonl
+              entry.err = `HTTP ${cres.statusCode}: ${String(msg).slice(0, 400)}`;
+              finishEntry();
+              if (res.headersSent) { try { res.end(); } catch {} return; }
               res.writeHead(cres.statusCode, { ...outHeaders, 'Content-Type': 'application/json' });
               res.end(JSON.stringify({ type: 'error', error: { type: 'api_error', message: String(msg).slice(0, 400) } }));
             });
@@ -1873,16 +1881,22 @@ function proxyHandler(req, res) {
           cres.on('data', c => parts.push(c));
           cres.on('end', () => {
             const text = Buffer.concat(parts).toString('utf8');
-            finishEntry();
-            if (res.headersSent) { try { res.end(); } catch {} return; }
             let detail = text;
             try {
               const j = JSON.parse(text);
               const e = j.error;
               detail = (e && (e.message || (typeof e === 'string' ? e : JSON.stringify(e)))) || j.message || text;
             } catch {}
+            const why = String(detail).slice(0, 400).trim() || '(空响应体)';
+            // 日志里也得留下上游给的原因。以前这里只发客户端、不写 entry.err,
+            // 于是线上 649 条 5xx 里 613 条 err 是空串——事后翻日志只知道"某渠道 500"，
+            // 不知道上游说了什么(限流?模型下线?区域故障?),排查等于从零开始。
+            // 必须在 finishEntry() **之前**赋值:它负责把这一条写进 requests.jsonl
+            entry.err = `HTTP ${cres.statusCode}: ${why}`;
+            finishEntry();
+            if (res.headersSent) { try { res.end(); } catch {} return; }
             sendErr(cres.statusCode, 'api_error',
-              `上游 ${provider.name} 返回 ${cres.statusCode}: ${String(detail).slice(0, 400).trim() || '(空响应体)'}`,
+              `上游 ${provider.name} 返回 ${cres.statusCode}: ${why}`,
               entry.err_class);
           });
           return;
