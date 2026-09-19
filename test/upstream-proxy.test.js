@@ -18,11 +18,21 @@ const lanIP = () => {
     for (const entry of list || []) if (entry.family === 'IPv4' && !entry.internal) return entry.address;
   return '';
 };
+// closeAllConnections() 不清理升级后的 CONNECT socket,测试夹具单独登记两端并收尾。
+const tunnelSockets = new WeakMap();
+const trackTunnel = (server, socket) => {
+  let set = tunnelSockets.get(server);
+  if (!set) tunnelSockets.set(server, set = new Set());
+  set.add(socket);
+  // 隧道两端都要记:只掐代理侧,socket.pipe 会吊着上游那端不放
+  socket.on('close', () => set.delete(socket));
+};
 function mockProxy({ refuse = false } = {}) {
   const tunnels = [];
   const server = http.createServer((req, res) => { res.writeHead(405); res.end(); });
   server.on('connect', (req, clientSocket, head) => {
     tunnels.push({ authority: req.url, auth: req.headers['proxy-authorization'] || '' });
+    trackTunnel(server, clientSocket);
     if (refuse) { clientSocket.end('HTTP/1.1 403 Forbidden\r\n\r\n'); return; }
     const [host, port] = req.url.split(':');
     const target = net.connect(Number(port), host, () => {
@@ -30,21 +40,43 @@ function mockProxy({ refuse = false } = {}) {
       if (head.length) target.write(head);
       target.pipe(clientSocket); clientSocket.pipe(target);
     });
+    trackTunnel(server, target);
     const kill = () => { target.destroy(); clientSocket.destroy(); };
     target.on('error', kill); clientSocket.on('error', kill);
+    target.on('close', () => clientSocket.destroy());
+    clientSocket.on('close', () => target.destroy());
   });
   return { server, tunnels };
 }
 // 默认绑全接口:Linux 上 localhost 先解析 ::1,只绑 127.0.0.1 会让用例在 CI 上 ECONNREFUSED
-const listen = (server, host) => new Promise(ok => server.listen(0, host, ok));
-// keep-alive 隧道会让 server.close() 一直等连接,先掐掉现役连接
-const close = server => { try { server.closeAllConnections(); } catch {} return new Promise(ok => server.close(ok)); };
+const listen = (server, host) => new Promise((resolve, reject) => {
+  server.once('error', reject);
+  server.listen(0, host, () => { server.removeListener('error', reject); resolve(); });
+});
+// 先停止接新连接,再清理 keep-alive 与 CONNECT;重复清理已关闭的夹具是安全的。
+const close = server => new Promise((resolve, reject) => {
+  server.close(error => {
+    if (error && error.code !== 'ERR_SERVER_NOT_RUNNING') reject(error);
+    else resolve();
+  });
+  const tunnels = tunnelSockets.get(server);
+  if (tunnels) for (const socket of tunnels) socket.destroy();
+  server.closeAllConnections();
+});
+function agentsFor(t, url, options) {
+  const agents = createProxyAgents(url, options);
+  t.after(() => { agents.http.destroy(); agents.https.destroy(); });
+  return agents;
+}
 const fetchThrough = (url, agent) => new Promise((resolve, reject) => {
   const transport = url.startsWith('https:') ? https : http;
   const req = transport.get(url, { agent }, res => {
     let text = ''; res.on('data', c => text += c);
+    res.on('aborted', () => reject(new Error('上游响应中断')));
+    res.on('error', reject);
     res.on('end', () => resolve({ status: res.statusCode, text }));
   });
+  req.setTimeout(10000, () => req.destroy(new Error('测试请求超时')));
   req.on('error', reject);
 });
 
@@ -63,7 +95,7 @@ test('CONNECT 隧道:上游经代理转发,CONNECT 目标与凭据正确;连接�
 
   const port = upstream.address().port;
   const url = `http://${host}:${port}/v1/messages`;
-  const agents = createProxyAgents(`http://user:p%40ss@127.0.0.1:${proxy.address().port}`);
+  const agents = agentsFor(t, `http://user:p%40ss@127.0.0.1:${proxy.address().port}`);
   process.env.MIXR_UPSTREAM_PROXY = `http://127.0.0.1:${proxy.address().port}`;
   t.after(() => { delete process.env.MIXR_UPSTREAM_PROXY; });
 
@@ -80,12 +112,14 @@ test('CONNECT 隧道:上游经代理转发,CONNECT 目标与凭据正确;连接�
   const refusal = mockProxy({ refuse: true });
   await listen(refusal.server);
   t.after(() => close(refusal.server));
-  const refused = createProxyAgents(`http://127.0.0.1:${refusal.server.address().port}`);
+  const refused = agentsFor(t, `http://127.0.0.1:${refusal.server.address().port}`);
   await assert.rejects(fetchThrough(url, refused.http), /CONNECT 403/);
 
   await close(proxy);
-  assert.equal(typeof upstreamAgent('http:'), 'object');
-  await assert.rejects(fetchThrough(url, upstreamAgent('http:')), /ECONNREFUSED|CONNECT/,
+  const cached = upstreamAgent('http:');
+  t.after(() => cached.destroy());
+  assert.equal(typeof cached, 'object');
+  await assert.rejects(fetchThrough(url, cached), /ECONNREFUSED|CONNECT/,
     '代理挂掉后明确失败,不回落直连');
 });
 
@@ -95,7 +129,7 @@ test('环回上游不走隧道:挂上出站代理后本机渠道照常直连', {
   t.after(() => close(upstream));
   const port = upstream.address().port;
   // 代理指向一个没人听的端口:环回请求若走隧道就会失败
-  const agents = createProxyAgents('http://127.0.0.1:9');
+  const agents = agentsFor(t, 'http://127.0.0.1:9');
   assert.equal((await fetchThrough(`http://127.0.0.1:${port}/v1/messages`, agents.http)).text, 'local-direct');
   assert.equal((await fetchThrough(`http://localhost:${port}/v1/messages`, agents.http)).text, 'local-direct');
   // 绕过表:环回恒绕过;MIXR_UPSTREAM_PROXY_BYPASS 里的域名(支持 . 后缀)也直连
@@ -138,13 +172,13 @@ test('CONNECT 隧道:TLS 上游(自签 CA 校验开启)与 IP 主机无 SNI', { 
   const port = upstream.address().port;
   const url = `https://${host}:${port}/v1/responses`;
   const proxyUrl = `http://127.0.0.1:${proxy.address().port}`;
-  const r = await fetchThrough(url, createProxyAgents(proxyUrl, { https: { ca } }).https);
+  const r = await fetchThrough(url, agentsFor(t, proxyUrl, { https: { ca } }).https);
   assert.equal(r.text, 'tls-tunnel-ok');
   assert.equal(tunnels[0].authority, `${host}:${port}`);
   // 证书未被信任时明确失败(不静默降级)
-  await assert.rejects(fetchThrough(url, createProxyAgents(proxyUrl).https), /self.signed|unable to verify|CERT/i);
+  await assert.rejects(fetchThrough(url, agentsFor(t, proxyUrl).https), /self.signed|unable to verify|CERT/i);
   // 环回 + TLS:直连路径也要能建起会话(绕过隧道,证书由 ca 信任)
   const local = await fetchThrough(`https://127.0.0.1:${port}/v1/responses`,
-    createProxyAgents('http://127.0.0.1:9', { https: { ca } }).https);
+    agentsFor(t, 'http://127.0.0.1:9', { https: { ca } }).https);
   assert.equal(local.text, 'tls-tunnel-ok');
 });

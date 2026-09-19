@@ -16,8 +16,9 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: 22
-      # 测试不过不发版(--test-timeout 防单条用例挂死)
-      - run: node --test --test-timeout=30000 test/*.test.js
+      # 测试与离线验收均通过才发版;与本地/CI 共用超时与隔离入口
+      - run: npm test
+      - run: npm run smoke
       - name: 打包源码
         run: git archive --format=tar.gz -o "mixrouter-${GITHUB_REF_NAME#v}.tar.gz" HEAD
       - name: 创建 GitHub Release

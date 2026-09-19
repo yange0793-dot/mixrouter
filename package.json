@@ -9,7 +9,8 @@
   },
   "scripts": {
     "start": "node mixrouter.js",
-    "test": "node --test --test-timeout=30000 test/*.test.js"
+    "test": "node scripts/run-tests.js",
+    "smoke": "node scripts/smoke-offline.js"
   },
   "license": "MIT"
 }

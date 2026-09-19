@@ -540,7 +540,10 @@ test('路由模式(Codex):顶层 model_provider 换 mixr-router、model 与用�
   assert.ok(text.includes('model_provider = "mixr-router"'));
   assert.ok(text.includes('model = "gpt-6-astra"'), '路由模式不改模型名——路由规则就按它匹配');
   assert.ok(text.includes('[model_providers.custom]'), '用户自己的 section 一字不动');
-  assert.ok(text.includes('base_url = "http://127.0.0.1:8787/v1"'));
+  // 端口取模块导出的 ROUTER_URL,不写死 8787:测试入口会把 MIXROUTER_PORT 隔离成 0(见
+  // scripts/run-tests.js 的 testEnv + test/test-runner.test.js 的隔离断言),写死就跟下一行的
+  // ROUTER_TOKEN 一样量错对象——这里要钉的是"切到路由模式后 base_url 指向 router",不是某个具体端口。
+  assert.ok(text.includes(`base_url = "${ROUTER_URL}/v1"`));
   assert.ok(text.includes(`experimental_bearer_token = "${ROUTER_TOKEN}"`));
   assert.ok(text.includes('requires_openai_auth = false'));
   // 二次切换不产生重复 section
