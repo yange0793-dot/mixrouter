@@ -210,16 +210,16 @@ const member = (id, weight = 1) => ({ provider: { id }, model: '', weight });
 test('pickMember round_robin:按规则游标轮转,单成员直接返回', () => {
   const pools = {};
   const members = [member('a'), member('b')];
-  const seq = [0, 1, 2, 3].map(() => strategyLib.pickMember({ id: 'r1' }, members, 'k', { eligible: () => true, pools }).provider.id);
+  const seq = [0, 1, 2, 3].map(() => strategyLib.pickMember({ id: 'r1' }, members, { eligible: () => true, pools }).provider.id);
   assert.deepEqual(seq, ['a', 'b', 'a', 'b']);
-  assert.equal(strategyLib.pickMember({ id: 'r1' }, [member('solo')], 'k', { eligible: () => true, pools }).provider.id, 'solo');
+  assert.equal(strategyLib.pickMember({ id: 'r1' }, [member('solo')], { eligible: () => true, pools }).provider.id, 'solo');
   // 不同规则各走各的游标
-  assert.equal(strategyLib.pickMember({ id: 'r2' }, members, 'k', { eligible: () => true, pools }).provider.id, 'a');
+  assert.equal(strategyLib.pickMember({ id: 'r2' }, members, { eligible: () => true, pools }).provider.id, 'a');
 });
 
 test('pickMember priority:永远取池序第一个可用,主渠道不可用才降级', () => {
   const members = [member('main'), member('backup')];
-  const pick = eligible => strategyLib.pickMember({ id: 'r', strategy: 'priority' }, members, 'k', { eligible, pools: {} }).provider.id;
+  const pick = eligible => strategyLib.pickMember({ id: 'r', strategy: 'priority' }, members, { eligible, pools: {} }).provider.id;
   assert.equal(pick(() => true), 'main');
   assert.equal(pick(id => id !== 'main'), 'backup');
   // 全池不可用 → 兜底回全量(宁可再试冷却渠道也不死锁)
@@ -229,7 +229,7 @@ test('pickMember priority:永远取池序第一个可用,主渠道不可用才�
 test('pickMember least_used:按注入的活跃会话数取最小', () => {
   const members = [member('a'), member('b'), member('c')];
   const counts = { a: 5, b: 1, c: 3 };
-  const got = strategyLib.pickMember({ id: 'r', strategy: 'least_used' }, members, 'k',
+  const got = strategyLib.pickMember({ id: 'r', strategy: 'least_used' }, members,
     { eligible: () => true, activeCount: id => counts[id], pools: {} });
   assert.equal(got.provider.id, 'b');
 });
@@ -238,7 +238,7 @@ test('pickMember weighted:长跑比例正确,且不往调用者的成员对象�
   const members = [member('a', 3), member('b', 1)];
   const pools = {};
   const tally = { a: 0, b: 0 };
-  for (let i = 0; i < 40; i++) tally[strategyLib.pickMember({ id: 'rw', strategy: 'weighted' }, members, 'k', { eligible: () => true, pools }).provider.id]++;
+  for (let i = 0; i < 40; i++) tally[strategyLib.pickMember({ id: 'rw', strategy: 'weighted' }, members, { eligible: () => true, pools }).provider.id]++;
   assert.deepEqual(tally, { a: 30, b: 10 });
   assert.equal('current' in members[0], false, '调用者传入的成员对象不得被写入 current');
   assert.equal('current' in members[1], false);
@@ -253,7 +253,7 @@ test('pickMember random:只在候选集里出;cool 掉的成员不参与', () =>
     const orig = Math.random;
     Math.random = () => rnd;
     try {
-      return strategyLib.pickMember({ id: 'rr', strategy: 'random' }, members, 'k', { eligible, pools: {} }).provider.id;
+      return strategyLib.pickMember({ id: 'rr', strategy: 'random' }, members, { eligible, pools: {} }).provider.id;
     } finally { Math.random = orig; }
   };
   const all = () => true;

@@ -479,12 +479,17 @@ function healthStatus() {
 
 // 池成员归一化 / 僵尸引用 / 归属判断 / 策略挑选都在 lib/routing/ 下;
 // 这里保持同名同签名的薄包装,调用点与 module.exports 一字不用改。
+// pickMember 是例外:它去掉了从来没人读过的第三个按位形参,调用点同步改过。
 const poolMembers = (rule, app = 'claude') => poolLib.poolMembers(storeOf(app), rule, app);
 const ghostRefs = rule => poolLib.ghostRefs(findProvider, rule);
 const ruleBelongsToApp = (rule, app) => rulesLib.ruleBelongsToApp(rule, app, providerApp);
 const strategyOf = strategyLib.strategyOf;
 const pickWeighted = strategyLib.pickWeighted;
-const pickMember = (rule, members, key) => strategyLib.pickMember(rule, members, key,
+// 第三个按位形参 key 是既存死参数:lib/routing/strategy.js 的 pickMember 从头到尾没读过
+// 它(拆分前的单体同签名、同样不读,所以不是拆分带进来的)。留着它,读代码的人会以为
+// 挑选是按会话分桶的,而游标实际只按 rule.id 存;签名一改,多出来的实参还会落进 opts 槽,
+// 把 TypeError 埋在离真因很远的地方。删掉它,opts 直接落第三位。
+const pickMember = (rule, members) => strategyLib.pickMember(rule, members,
   { eligible: providerEligible, activeCount: id => sess.activeCount(id), pools: sess.pools });
 
 // 拿到本会话该走的渠道(粘性/钉定/重绑的语义见 lib/routing/sessions.js)
