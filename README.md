@@ -7,8 +7,9 @@
 本地模型路由器 + 客户端配置切换器,一个进程同时吃两种协议:
 
 - **Claude Code(Anthropic 协议)`/v1/messages` + Codex(OpenAI 协议)`/v1/responses`**
-  都由 :8787 统一路由;chat 系网关(`/v1/chat/completions`)由代理自动翻译,
-  **只挂 Codex 型通道的模型也能直接给 Claude Code 用**(渠道标 `wire_api: responses`,进程内双向转换)
+  都由 :8787 统一路由;**只挂 Codex / OpenAI 型通道的模型也能直接给 Claude Code 用**——
+  渠道标 `wire_api: responses` 就翻 Responses,标 `wire_api: chat` 就翻 Chat Completions,
+  两条都是进程内双向转换,不用在客户端那侧再挂一个转换代理
 - **同一个 Agent 的多个对话可以走不同渠道(key)**:Claude Code 带 `x-claude-code-session-id`,
   Codex 带 `session-id`/`thread-id`(body 里是 `prompt_cache_key`),代理以它为「对话」身份,
   把渠道池的成员按会话粘性分配——开三个对话就是三个渠道的 key 在并发,
@@ -34,9 +35,14 @@
 ├── routes.json               # 路由规则(本地运行时状态,勿提交;模板见 routes.example.json)
 ├── sessions.json             # 会话→渠道绑定(运行时状态,含对话标签,勿提交)
 ├── slots.json                # 子代理槽位(运行时状态,勿提交)
-├── logs/                     # server.log + requests.jsonl(5MB 轮转)
-├── scripts/import-ccswitch.js# 从 cc-switch 备份库导入渠道(claude + codex 两组)
+├── logs/                     # server.log + requests.jsonl(5MB 轮转;目录由 scripts/launchd-run.sh 建)
+├── scripts/
+│   ├── import-ccswitch.js    # 从 cc-switch 备份库导入渠道(claude + codex 两组)
+│   ├── smoke-offline.js      # 离线端到端验收:零 Key、不碰真配置、不占 8787/8788
+│   ├── launchd-run.sh        # LaunchAgent 入口(可选外壳,仅 macOS)
+│   └── build-app.sh          # 打包桌面应用(可选外壳,仅 macOS + CommandLineTools)
 ├── test/                     # node --test 套件:纯函数单测 + 切换夹具 + 代理/会话/翻译全链路集成
+├── docs/                     # 开发文档(离线运行与验收）+ changes/ 改动记录
 └── .github/workflows/        # CI(Node 18/22/24 矩阵)与 tag 发版(测试不过不发版)
 ```
 
@@ -306,7 +312,12 @@ ZCode 流量在路由、会话、日志中按所选协议归组，不单独冒�
 - 渠道 `wire_api: "responses"`(控制台编辑弹窗里选「Responses」)→ mixrouter 在**自己进程内**翻译:
   请求方向 `system→instructions`、`tool_use→function_call`、`tool_result→function_call_output`、
   图片→`input_image`、`max_tokens→max_output_tokens`;响应方向把 Responses 的 JSON/SSE 译回
-  Anthropic 的 `message` / `message_start…message_stop`(reasoning 事件丢弃,usage 穿过翻译层)。
+  Anthropic 的 `message` / `message_start…message_stop`(明文 reasoning 保留为 thinking,usage 穿过翻译层)。
+- **思考回放按实际出站模型选格式,不按渠道或客户端别名**:
+  `gpt-6-astra` / `gpt-5.6-sol` 用 `summary:[{type:"summary_text",text}]`;
+  DeepSeek 用 `content:[{type:"reasoning_text",text}]`。不能同时塞两种字段,也不能删除历史 thinking
+  规避校验;`[1M]` 后缀不改变这个选择。同一会话从 DeepSeek 切到 Astra、再切回时逐请求选择,
+  不需要清空或改写会话。新模型要先核实协议并补回归,未登记模型沿用原 content 格式。
 - 图片两处都转:消息体里的图片,以及 **`tool_result` 里的图片**(截图类工具的结果就是这种形状)。
   带图的工具结果 `output` 用 `input_text`/`input_image` 内容数组,不带图的维持原来的纯字符串形状。
 - 顺带按真实 Codex 客户端的样子补齐这类通道的形状要求:`include:["reasoning.encrypted_content"]`、
@@ -369,7 +380,9 @@ AgentRouter copy 默认停用)。providers.json 含明文 key,权限 0600,已被
 
 ## 已验证
 
-- **自动化测试**（`npm test`，Node ≥ 18，CI 在 18/22/24 三档跑）：
+- **自动化测试**（`npm test` → `scripts/run-tests.js`，Node ≥ 18）：
+  本地 2026-09-19 在 Node v24.18.0 上运行 405 项全部通过，离线验收 18/18 通过。
+  CI 配置 Node 18/22/24 矩阵，Release 也先跑测试与离线验收；本轮修改尚未推送到 GitHub。
   - 纯函数:模型改写与 `[1M]` beta 头合并、header 消洗、SSE/JSON usage 抽取(三种协议)、key 脱敏、
     TOML 转义、路由解析(优先级/停用/默认兜底/分组)、会话身份识别(Claude 三级 + Codex 四级)、
     `when` 条件、规则归一化、UA 优先级、responses⇄chat 请求翻译、`chatJsonToResponses`。
@@ -385,6 +398,21 @@ AgentRouter copy 默认停用)。providers.json 含明文 key,权限 0600,已被
   - **Claude 组走 Responses v3.3**:Anthropic→Responses 请求映射(system/工具/图片/tool_use/tool_result)、
     Responses→Anthropic 响应映射与 tool_use 收尾、SSE 事件序列翻译、上游整包 JSON 时摊成 Anthropic SSE、
     `count_tokens` 本地估算、上游 5xx 时轮换 `prompt_cache_key` 重试、渠道 API 的 wire_api 校验。
+    思考回放另用严格 mock 复现 `input[38].summary` 缺失与双字段冲突;同一渠道、同一会话在
+    DeepSeek→Astra→Sol→DeepSeek 间切换,覆盖 main/subagent 两槽及流式/非流式;
+    JSON/SSE 返回的 thinking+tool_use 也走完整回放。断言历史不删改、合法请求一次通过,
+    并随 `npm test` / CI / Release 必跑。
+  - **补丁生效核对**:`mixctl status` 对比服务启动时与磁盘当前源码的 SHA-256;
+    已加载/旧进程/无法核对三态分别验,配置与会话变化不误报,不自动重启服务。
+  - **Claude 组走 Chat Completions**(`test/wire-chat.test.js`):转换层纯函数
+    (system 进首条、`tool_use→tool_calls`、`tool_result→role:tool`、`[1M]` 后缀不发给上游、
+    顶层图片转 `image_url` data URI、`reasoning_content→thinking`、工具参数攒齐再物化、
+    工具选择 `none`/`any` 的映射、`tool_result` 里的 `tool_reference` 降级为工具名),
+    非流/流式两条终态纪律(没有终态不得补 `message_stop`)、上游 200 里夹带的裸 JSON 错误体与
+    HTML 错误页在提交前被认出;接线侧另用临时端口验 `messages` 一进一出、SSE 事件序列、
+    `count_tokens` 本地估算不打上游、渠道 API 接受 `wire_api: chat` 并在 `/api/state` 可见。
+    (`tool_result` 里的图片由 `anthropicToChat` 提成一条独立 user 消息,这条分支目前**没有**
+    单独的回归用例。)
   - **Codex 通路 v3.1**:responses 直通(路径/鉴权/UA/会话 id 透传/usage)、responses→chat 翻译
     (请求形状、SSE 事件顺序、工具调用翻译、usage 穿过翻译层)、chat 端点直通与 `wire_api_mismatch_error`、
     Codex 池会话粘性、失败转移、OpenAI 形状错误体、分组规则互不干扰、Codex 会话只能绑 Codex 组渠道、
@@ -401,6 +429,10 @@ AgentRouter copy 默认停用)。providers.json 含明文 key,权限 0600,已被
     子进程冷启动重载槽位表得到同样的两路落点、且不重写客户端配置。
   - **出站代理**:CONNECT 隧道(明文与 TLS 两条路径、`Proxy-Authorization`、连接复用)、
     代理拒连与代理进程消失时报错而非静默直连。
+  - **离线验收** (`npm run smoke`,不在 `npm test` 里,单独跑):起临时实例
+    跑真实一进一出,零 Key、不出网、不占 8787/8788;它自己的隔离与清理由
+    `test/smoke-offline.test.js` 单测钉住(子进程环境不带调用方 `MIXR_*` 残值、端口内核分配、
+    mock 三种协议形状、端口归属硬闸门、临时目录清理)。
 - **真机端到端**(2026-09-10,真实 `claude` CLI 2.1.267 打本地 mock 上游,零成本):
   三个独立对话分别落到三个渠道的三个不同 key;`--continue` 续聊保持同一会话 id 与原渠道;
   手动改绑后下一个请求立即改道。
@@ -415,14 +447,80 @@ AgentRouter copy 默认停用)。providers.json 含明文 key,权限 0600,已被
 ## 开发
 
 ```bash
-npm test                 # node --test test/*.test.js
+npm test                 # node scripts/run-tests.js(隔离入口,本地/CI/Release 共用)
+npm run smoke            # node scripts/smoke-offline.js
 ```
 
+- `npm test` 走 `scripts/run-tests.js`:它把 `HOME`、运行时数据、客户端配置、图片目录与
+  `TMPDIR`/`TMP`/`TEMP` 统一重定向到临时目录后再跑整套 `test/*.test.js`,并根据当前 Node
+  能力决定要不要传 `--test-timeout`(Node 18 没有这个 flag,自动不传),整套另有硬截止。
+  单个文件可用 `npm test -- test/codex.test.js`，同样经过隔离入口。
+  直接 `node --test` 会跳过这层隔离与总时限。
 - 测试不依赖任何安装步骤(零依赖),运行时数据经 `MIXR_DATA_DIR`、
   `MIXR_CLAUDE_SETTINGS`、`MIXR_CODEX_CONFIG`、`MIXR_ZCODE_CONFIG` 环境变量重定向到临时目录，**永不触碰真实配置**。
 - `mixrouter.js` 被 require 时不自动起服务、不注册异常兜底(便于测试);直接 `node mixrouter.js` 才进入常驻模式。
+- **源码修改不热加载**:改完 `mixrouter.js` / `lib/**/*.js` 后先跑 `npm test`,待在途请求结束再
+  `./mixctl restart`,最后 `./mixctl status` 必须显示「已加载当前源码」。状态命令比较服务启动时
+  `/api/state.code_revision` 与磁盘 SHA-256;不一致或无法核对时退出码为 1,不能拿 `/healthz` 的 200
+  当作补丁生效证据。槽位/渠道/会话等运行时配置不计入源码指纹,无需因此重启;不会自动打断活跃会话。
 - 改完 UI 记得确认控制台还能开:`curl -s -o /dev/null -w '%{http_code}' http://127.0.0.1:8788/`。
-- 发版:推 `v*` tag → Release 工作流先跑测试,通过后打源码包并创建 GitHub Release。
+- **离线验收**(换机器、换 Node 大版本、合入前后建议先跑这一条):
+
+  ```bash
+  npm run smoke                       # 退出码 0 = 全绿
+  node scripts/smoke-offline.js       # 等价,直接跑脚本
+  ```
+
+  它起一个**临时实例**跑一进一出的真流量:端口由内核分配(显式断言不落在 8787/8788),
+  上游是本进程内的 mock(不出网、不花上游钱),`HOME` 与 `MIXR_DATA_DIR` 都指向临时目录,
+  `MIXR_VISION_HELPER` 指向一个**故意不存在**的路径——所以它不要求你有任何真实渠道 Key,
+  也不要求作者本机那套可选外壳工具。临时目录取自 `TMPDIR`,所以在 `npm test` 那套重定向过的
+  环境里再跑一遍也照样隔离。
+  它**不读也不监视**你的真实 `~/.claude` / `~/.codex`:那是运行中本来就会被改写的文件,
+  拿它的 mtime 判断"有没有污染"只会误报。防污染靠严格的环境隔离,外加临时 `HOME` 里一份
+  哨兵客户端配置——跑完比对哨兵内容,证明这条路径确实没被触发。
+  **端口归属是先于所有业务请求的硬闸门**:起完之后先比对 `/api/state` 报的 pid 与本次拉起的
+  子进程 pid(以及服务自报的两个端口),对不上就立刻整轮中止、一个业务请求都不发——端口在内核
+  分配到子进程 bind 之间有被抢走的窗口,若那个口上跑的是你自己的实例,继续发请求就会打到真渠道上。
+  其余验收点:代理口 `/healthz`、`/api/state` 不出现原始 Key、Anthropic 直通与
+  `wire_api=responses` / `wire_api=chat` 两条翻译线各一进一出(含 SSE 终态)、`/v1/responses`
+  一进一出、`/v1/models` 与 HEAD 探活、
+  请求日志确实落在临时数据目录、哨兵配置原样未动。
+  子进程、监听、临时目录都在 `finally` 里清掉(先 SIGTERM,5s 不退再 SIGKILL),每步清理都带
+  截止时间;**清理失败会记成一条 FAIL 并让退出码非 0**——收不干净却打 PASS 比不清理更误导。
+  完整的隔离层次、验收清单与可选依赖边界见 **[`docs/offline-run-and-acceptance.md`](docs/offline-run-and-acceptance.md)**。
+- 发版:推 `v*` tag → Release 工作流先跑 `npm test` 和 `npm run smoke`,均通过后打源码包并创建 GitHub Release。
+
+### 环境变量
+
+服务的每个可调项都能用环境变量覆盖,测试与验收脚本正是靠这套把落点挪进临时目录。
+**路径类与端口类都在 `mixrouter.js` 模块顶层读取**——必须在 `require()` **之前**设好,
+require 之后再改不生效。
+
+| 变量 | 默认 | 作用 |
+| --- | --- | --- |
+| `MIXROUTER_PORT` / `MIXUI_PORT` | 8787 / 8788 | 代理口 / 控制台口 |
+| `MIXROUTER_ALT_PORTS` | 空 | 逗号分隔,在这些端口上也服务同一个代理(接管写死了旧端口的客户端) |
+| `MIXR_DATA_DIR` | 仓库根 | providers / routes / slots / sessions / logs 的总目录 |
+| `MIXR_CLAUDE_SETTINGS` | `~/.claude/settings.json` | Claude Code 客户端配置 |
+| `MIXR_CODEX_CONFIG` | `~/.codex/config.toml` | Codex 客户端配置 |
+| `MIXR_ZCODE_CONFIG` | `~/.zcode/v2/config.json` | ZCode 客户端配置 |
+| `MIXR_IMAGE_INBOX` | `~/.claude/vision-inbox` | 识图中继的图片落盘目录(保留 3 天);目录按 `0700` 创建、图片 `0600` |
+| `MIXR_VISION_HELPER` | `~/.claude/bin/grok-vision` | **可选外部依赖**:一个**可执行工具的文件路径**(支持 `~/` 前缀),不是任意 shell 片段。只有它确实存在且可执行时,指路文本才会给出该命令的调用指令;否则告诉模型"本机未配置识图工具" |
+| `MIXR_IMAGE_RELAY` | 开 | `off` 关掉识图中继 |
+| `MIXR_UPSTREAM_PROXY` / `MIXR_UPSTREAM_PROXY_BYPASS` | 空 | 出站 HTTP CONNECT 隧道;环回地址永不隧道,bypass 是逗号分隔的域名白名单 |
+| `MIXR_BODY_LIMIT_MB` | 64 | 请求体上限 |
+| `MIXR_TOTAL_DEADLINE_MS` | 240000 | 端到端总预算(随请求体放大,见「上游健康」) |
+| `MIXR_FIRST_HEADER_TIMEOUT_MS` | 120000 | 等上游响应头 |
+| `MIXR_STREAM_FIRST_HEADER_TIMEOUT_MS` | 60000 | 恒流式形状的等响应头预算 |
+| `MIXR_STREAM_IDLE_TIMEOUT_MS` | 90000 | 流式两字节之间的最大间隔 |
+| `MIXR_NONSTREAM_TOTAL_TIMEOUT_MS` | 180000 | 非流式响应从头到 body 结束 |
+| `MIXR_SSE_KEEPALIVE_MS` | 15000 | 已提交给客户端的流补 SSE 注释的间隔,`0` 关掉 |
+| `MIXR_COOLDOWN_SEC` | 60 | 429/5xx 打冷板凳的时长 |
+| `MIXR_MAX_ATTEMPTS` / `MIXR_CONV_RETRIES` | 3 / 3 | 池内候选渠道数 / 同渠道内换 `prompt_cache_key` 重试次数 |
+| `MIXR_BREAKER_FAILURE_THRESHOLD` / `MIXR_BREAKER_RECOVERY_THRESHOLD` | 3 / 1 | 熔断器连败阈值 / 半开探测成功次数 |
+| `MIXR_SESSION_TTL_MIN` / `MIXR_SESSION_MAX` | 720 / 1000 | 会话绑定空闲失效时间(分钟)/ 会话表上限 |
+| `MIXR_SESSION_LABEL` | 开 | `0` 关掉会话标签采集(标签只在内存,不写请求日志) |
 
 ## Roadmap
 
@@ -437,9 +535,11 @@ npm test                 # node --test test/*.test.js
 - [x] **v3.4 上游健康** — 三段超时(首字节/流式空闲/非流式总)、熔断器(阈值/半开探测/代际守卫)、
   错误分型 err_class、客户端断开掐上游+cancelled 日志、/api/health 视图、default 策略与加权池恢复修正
   (本分支 `fix/upstream-lifecycle-health`,未发版)
-- [ ] 反向补齐(Claude 组渠道只开 chat 系上游时的翻译):尚未实现
 - [x] **v3.5 主链 + 子代理双路** — `/api/claude/split` 与 `mixctl split`:主链五槽统一绑定、
   子代理独立换来源且不影响主链与客户端配置;两路各用各的 Key;`MIXR_UPSTREAM_PROXY` 出站 CONNECT 隧道
+- [x] **v3.3+ Claude 组渠道走 Chat Completions**(原列为「反向补齐」,已实现,详见
+  「Claude 组渠道走 Responses」一节):渠道标 `wire_api: chat` 时由 `lib/wire-chat.js`
+  进程内把 Anthropic 请求翻成 chat、响应/SSE 翻回来,消费方不必再挂本地转换代理
 
 ## License
 
