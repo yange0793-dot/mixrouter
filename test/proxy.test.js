@@ -209,6 +209,76 @@ test('请求体超过上限返回 413 而非静默断连', async () => {
   assert.strictEqual(JSON.parse(r.text).error.type, 'invalid_request_error');
 });
 
+// 413 的两条边界:响应必须在请求体收完之后才结束,且排空本身有预算上限。
+// 这两条都是上面那个用例偶发 write ECONNRESET 的成因侧——一把 write 整个包时,
+// 服务端在请求体没收完就把响应写完,Node 随即销毁 socket,客户端只看到连接被掀掉。
+const withTimeout = (p, ms, what) => Promise.race([p, new Promise((_, rej) => setTimeout(() => rej(new Error(`TIMEOUT: ${ms}ms 内${what}`)), ms))]);
+
+test('大请求的 413 等请求体收完再发,不把还在上传的客户端掀掉', async () => {
+  // 刻意分两段上传:先越过 1MB 上限,停 30ms 再补尾巴,复现"响应比上传先结束"的时序
+  const head = Buffer.alloc(1024 * 1024 + 64 * 1024, 120);
+  const tail = Buffer.alloc(64 * 1024, 120);
+  const errors = [];
+  let tailFlushed = false;
+  const req = http.request({
+    hostname: '127.0.0.1', port: proxyPort, method: 'POST', path: '/v1/messages',
+    headers: { 'Content-Length': head.length + tail.length, 'Content-Type': 'application/json' },
+  });
+  req.on('error', e => errors.push(e.code || e.message));
+  const responded = new Promise((resolve, reject) => {
+    req.on('response', res => {
+      const cs = [];
+      res.on('data', c => cs.push(c));
+      res.on('end', () => resolve({ status: res.statusCode, text: Buffer.concat(cs).toString() }));
+      res.on('error', reject);
+    });
+  });
+  req.write(head);
+  await new Promise(r => setTimeout(r, 30));
+  // 尾包能写完,说明服务端在排空剩余字节而不是直接销毁连接
+  await withTimeout(new Promise(r => req.write(tail, () => { tailFlushed = true; r(); })), 5000, '写完尾包');
+  req.end();
+  const r = await withTimeout(responded, 5000, '收到响应');
+  assert.deepStrictEqual(errors, [], '客户端不该在上传途中被断开(ECONNRESET/EPIPE 都算)');
+  assert.strictEqual(tailFlushed, true);
+  assert.strictEqual(r.status, 413);
+  assert.strictEqual(JSON.parse(r.text).error.type, 'invalid_request_error');
+});
+
+test('灌到超出排空预算的请求被有界终止,不会一直收下去也不会挂死', async () => {
+  // 上限 1MB、排空预算 min(1MB, 32MB)=1MB:灌 3MB 必然击穿排空预算。
+  //
+  // 断言的是**服务端侧的确定事实**,不是客户端能不能读到那条 413。服务端先 flush 响应再销毁
+  // 连接,但客户端完全可能在读到响应之前先撞上 ECONNRESET(实测 Node 18 上就是这么偶发的),
+  // 拿"一定收到 413"当断言等于把内核缓冲时序写进测试。真正要保证的是有界终止:
+  // 代理不再陪着收完整包、不挂死、并且确实把 413 发出去了。
+  const before = mod._state.bodyDrainAborts;
+  const total = 3 * 1024 * 1024;
+  const req = http.request({
+    hostname: '127.0.0.1', port: proxyPort, method: 'POST', path: '/v1/messages',
+    headers: { 'Content-Length': total, 'Content-Type': 'application/json' },
+  });
+  // 越过排空预算后服务端会销毁连接,客户端这边 write 报错是预期行为,不能让它掀掉用例
+  const settled = new Promise(resolve => {
+    req.on('error', () => resolve(null));          // 被断开也是"终止"
+    req.on('close', () => resolve(null));
+    req.on('response', res => {
+      const cs = [];
+      res.on('data', c => cs.push(c));
+      res.on('end', () => resolve({ status: res.statusCode, text: Buffer.concat(cs).toString() }));
+      res.on('error', () => resolve(null));
+    });
+  });
+  req.write(Buffer.alloc(total, 120));
+  req.end();
+  const r = await withTimeout(settled, 5000, '终止(收到响应或连接被断开)');
+  assert.strictEqual(mod._state.bodyDrainAborts, before + 1, '排空预算应被击穿恰好一次,而不是陪着收完 3MB');
+  if (r) {
+    assert.strictEqual(r.status, 413, '有响应就只能是 413,绝不能当成正常请求转发出去');
+    assert.strictEqual(JSON.parse(r.text).error.type, 'invalid_request_error');
+  }
+});
+
 test('base_url 非法时保存被拒(POST 与 PUT 都拦)', async () => {
   const bad = await rawRequest(uiPort, 'POST', '/api/providers', {
     body: { app: 'claude', name: '坏渠道', base_url: 'not-a-url', api_key: '' },

@@ -49,8 +49,34 @@ const PROVIDERS_FILE = path.join(DATA_DIR, 'providers.json');
 const ROUTES_FILE = path.join(DATA_DIR, 'routes.json');
 const LOG_FILE = path.join(DATA_DIR, 'logs', 'requests.jsonl');
 const PUBLIC_DIR = path.join(ROOT, 'public');
-// 请求体上限可用环境变量调小(测试用),默认 64MB
-const BODY_LIMIT = Number(process.env.MIXR_BODY_LIMIT_MB || 64) * 1024 * 1024;
+// 环境变量整数解析:非法值一律回落默认,不让 NaN 渗进后面的比较
+// (定义放在 BODY_LIMIT 之前,因为 BODY_LIMIT 自己就要用它)
+function envInt(name, fallback, min = 1, max = 2147483647) {
+  const raw = process.env[name];
+  const value = raw === undefined || raw.trim() === '' ? fallback : Number(raw);
+  return Number.isSafeInteger(value) && value >= min && value <= max ? value : fallback;
+}
+// 请求体上限可用环境变量调小(测试用),默认 64MB。
+// 必须走整数校验:这里原先写的是 Number(process.env.MIXR_BODY_LIMIT_MB || 64),
+// 传个非数字就得到 NaN,而 `size > NaN` 恒为 false —— 上限静默失效,多大的请求体都照收。
+const BODY_LIMIT = envInt('MIXR_BODY_LIMIT_MB', 64, 1, 2048) * 1024 * 1024;
+// 判定超限之后还愿意替客户端排空多少字节。排空是为了让 413 真能送达:请求体没收完就结束
+// 响应,Node 会直接销毁这条 socket,客户端只看到 ECONNRESET、连错误体都拿不到
+// (大请求用例那条偶发 write ECONNRESET 就是这么来的)。但排空不能没上限,
+// 否则一个一直灌的客户端能把这条连接占死。取「再收一个 BODY_LIMIT」与 32MB 的较小值。
+const BODY_DRAIN_EXTRA = Math.min(BODY_LIMIT, 32 * 1024 * 1024);
+// 排空还受**时间**约束。字节预算只在客户端继续发的时候才会被撞到:一个超限之后干脆
+// 停住不发的客户端(卡死、半开、或故意吊着),既撞不到预算也等不到 `end`,这条连接就会
+// 一直挂到 Node 自己的 requestTimeout(默认 300s)。等一个不会再来的请求体没有意义,
+// 到点就把 413 发出去再断开——对卡住的客户端,这与修复前的行为一致,不会更差。0 = 不设时限。
+const BODY_DRAIN_MS = envInt('MIXR_BODY_DRAIN_MS', 10000, 0, 600000);
+// 排空预算被击穿过的次数(客户端超限之后还在灌,代理不再陪它收)。
+// 既是运维信号,也是测试唯一能确切观测的抓手:"413 有没有送到一个还在猛灌的客户端"
+// 取决于内核缓冲与解析时序,拿它当断言会偶发红;击穿次数是服务端侧的确定事实。
+let bodyDrainAborts = 0;
+// 排空超时(客户端超限后停住不发)的次数。与上面同理:这是服务端侧的确定事实,
+// 客户端那边看到的是 413 还是 ECONNRESET 取决于时序,不能拿来做断言。
+let bodyDrainTimeouts = 0;
 // JSON 嵌套深度上限。V8 的 JSON.parse 是按嵌套深度递归的,叠得太深会抛
 // RangeError: Maximum call stack size exceeded——而这一抛发生在请求处理中途,
 // 客户端拿不到任何响应(干等到自己的超时),日志里一行都留不下。
@@ -78,11 +104,6 @@ function jsonDepthOk(text) {
 }
 // 识图中继开关(图片块落盘+换指路文本,MIXR_IMAGE_RELAY=off 关闭;只作用于 claude 入口)
 const IMAGE_RELAY_ON = process.env.MIXR_IMAGE_RELAY !== 'off';
-function envInt(name, fallback, min = 1, max = 2147483647) {
-  const raw = process.env[name];
-  const value = raw === undefined || raw.trim() === '' ? fallback : Number(raw);
-  return Number.isSafeInteger(value) && value >= min && value <= max ? value : fallback;
-}
 // ---- 端到端超时预算 ----
 // 客户端(Claude Code)默认 API_TIMEOUT_MS=300s 是整条请求的总预算,CLAUDE_BYTE_STREAM_IDLE_TIMEOUT_MS=120s
 // 是"多久没收到字节就本地放弃"。本进程的三段超时必须**全部**落在客户端预算里面:
@@ -837,13 +858,56 @@ function proxyHandler(req, res) {
   if (!ep) return protoError(res, 'claude', 404, 'not_found_error',
     `mixrouter 支持 POST /v1/messages、/v1/messages/count_tokens(Claude)与 /v1/responses、/v1/chat/completions(Codex),收到 ${req.method} ${req.url}`);
 
-  const chunks = []; let size = 0; let rejected = false;
+  const chunks = []; let size = 0; let rejected = false; let drained = 0; let tooLargeSent = false; let drainAborted = false;
+  let drainTimer = null;
+  // 413 只在请求体收完(或排空超限、或排空超时)之后发,发一次。
+  // 顺序很要紧:请求体没收完就结束响应,Node 会直接销毁这条 socket,客户端只看到
+  // ECONNRESET/EPIPE,连"超了多大上限"这句都收不到。test/proxy.test.js 的大请求用例
+  // 一把 write 整个包,偶发 write ECONNRESET 就是这么来的。
+  const sendTooLarge = () => {
+    if (tooLargeSent) return;
+    tooLargeSent = true;
+    // 这是唯一的出口,所以定时器在这里统一清掉:end/error/close/击穿/超时五条路径都经过它,
+    // 少清一次就会留一个悬挂定时器把进程吊住(测试子进程退不出去)。
+    if (drainTimer) { clearTimeout(drainTimer); drainTimer = null; }
+    if (req.destroyed || res.writableEnded) return;
+    try { if (!res.headersSent) protoError(res, ep.app, 413, 'invalid_request_error', `请求体超过 ${Math.floor(BODY_LIMIT / 1024 / 1024)}MB 上限`); } catch {}
+  };
   const overLimit = () => {
     if (rejected) return;
     rejected = true;
-    try { if (!res.headersSent) protoError(res, ep.app, 413, 'invalid_request_error', `请求体超过 ${Math.floor(BODY_LIMIT / 1024 / 1024)}MB 上限`); } catch {}
-    // 不炸 socket:继续排水丢弃剩余数据,让 413 干净送达(炸连接会让客户端只看到 EPIPE)
+    chunks.length = 0;                        // 已收的部分不再需要,立刻放掉这块内存
+    // 不炸 socket:继续排水丢弃剩余数据,排完再把 413 干净送达
     req.removeAllListeners('data');
+    req.removeAllListeners('end');
+    req.on('data', c => {
+      drained += c.length;
+      if (drained <= BODY_DRAIN_EXTRA || drainAborted) return;
+      // 客户端超出排空预算还在灌:先把 413 发出去,等它 flush 完再断,别让它把连接占死。
+      // 击穿只计一次——pause() 之后仍可能有已排队的 data 事件进来
+      drainAborted = true;
+      bodyDrainAborts++;
+      sendTooLarge();
+      const kill = () => { try { req.destroy(); } catch {} };
+      res.once('finish', kill);
+      res.once('close', kill);
+      req.pause();
+    });
+    req.once('end', sendTooLarge);
+    req.once('error', sendTooLarge);
+    req.once('close', sendTooLarge);
+    // 时间兜底:客户端超限后停住不发时,上面三个事件一个都不会来,字节预算也撞不到。
+    // 到点主动发 413 再断,不让这条连接挂到 Node 的 requestTimeout(默认 300s)。
+    if (BODY_DRAIN_MS > 0) {
+      drainTimer = setTimeout(() => {
+        drainTimer = null;
+        bodyDrainTimeouts++;
+        sendTooLarge();
+        const kill = () => { try { req.destroy(); } catch {} };
+        res.once('finish', kill);
+        res.once('close', kill);
+      }, BODY_DRAIN_MS);
+    }
     req.resume();
   };
   req.on('data', c => { size += c.length; if (size > BODY_LIMIT) return overLimit(); chunks.push(c); });
@@ -1049,6 +1113,9 @@ function proxyHandler(req, res) {
         entry.attempts = netAttempts; entry.provider = provider.name;
         entry.model_out = member.model || modelIn; entry.wire = wire; entry.status = 200;
         entry.in = Math.max(1, Math.ceil(rawLen / 4));
+        // 耗时不能漏:同函数其它每个终态都赋了 entry.ms,只有这条本地估算的成功路径没赋,
+        // 于是这一类请求在日志与控制台统计里的耗时是空的,分位数也少了一批样本
+        entry.ms = Date.now() - started;
         finalize();
         if (res.headersSent) return;
         res.writeHead(200, {
@@ -2614,6 +2681,16 @@ module.exports = {
     get sessions() { return sess.sessions; }, set sessions(v) { sess.sessions = v; },
     get cooldowns() { return sess.cooldowns; }, set cooldowns(v) { sess.cooldowns = v; },
     get slotMap() { return slotMap; }, set slotMap(v) { slotMap = v; },
+    // 池轮转游标表(ruleId -> 游标)。**必须是 getter**:resetPools() 会整份换掉这个对象,
+    // 快照下来的引用会在重置后指向旧表。路由预览的「看一眼不改游标」断言要拿它做前后对照。
+    get pools() { return sess.pools; },
+    // 生效中的请求体上限与超限后的排空预算(只读)。测试用它证明非法的 MIXR_BODY_LIMIT_MB
+    // 会回落默认值,而不是变成 NaN 把上限静默取消(`size > NaN` 恒 false = 多大的体都照收)。
+    get bodyLimit() { return BODY_LIMIT; },
+    get bodyDrainExtra() { return BODY_DRAIN_EXTRA; },
+    get bodyDrainMs() { return BODY_DRAIN_MS; },
+    get bodyDrainAborts() { return bodyDrainAborts; },
+    get bodyDrainTimeouts() { return bodyDrainTimeouts; },
     resetPools() { sess.resetPools(); },
     resetHealth() { health.clear(); },
     bindSession(key, providerId, extra = {}) {
