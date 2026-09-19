@@ -21,6 +21,10 @@ const path = require('path');
 const os = require('os');
 const crypto = require('crypto');
 const zcodeConfig = require('./lib/zcode-config');
+// saveJson 原来定义在本文件里;机制已合并进 lib/atomic-write.js
+// (同一个仓库不留两份逐字相同的实现),这里只把名字接过来,
+// 下面的调用点与注入 createSessionStore 的 deps 一字不用改。
+const { writeFileAtomic, writeJsonAtomic: saveJson } = require('./lib/atomic-write');
 const wireResponses = require('./lib/wire-responses');
 const wireChat = require('./lib/wire-chat');
 const { upstreamAgent } = require('./lib/upstream-proxy');
@@ -185,13 +189,7 @@ const CODEX_CONFIG = process.env.MIXR_CODEX_CONFIG || path.join(os.homedir(), '.
 function loadJson(file, fallback) {
   try { return JSON.parse(fs.readFileSync(file, 'utf8')); } catch { return fallback; }
 }
-function saveJson(file, data) {
-  fs.mkdirSync(path.dirname(file), { recursive: true });
-  const tmp = file + '.tmp';
-  fs.writeFileSync(tmp, JSON.stringify(data, null, 2) + '\n');
-  fs.renameSync(tmp, file);
-  try { fs.chmodSync(file, 0o600); } catch {}
-}
+// saveJson 已迁到 lib/atomic-write.js(见顶部 require 处的说明)。
 // 渠道库:按应用分组。兼容 v2.0 的裸数组格式
 function loadStore() {
   const raw = loadJson(PROVIDERS_FILE, null);
@@ -1618,8 +1616,7 @@ function switchClaude(p) {
     if (v) cfg.env[envKey] = v;
     else if (String(cfg.env[envKey] || '').startsWith('mixr-')) delete cfg.env[envKey];
   }
-  fs.writeFileSync(CLAUDE_SETTINGS, JSON.stringify(cfg, null, 2) + '\n');
-  try { fs.chmodSync(CLAUDE_SETTINGS, 0o600); } catch {}
+  writeFileAtomic(CLAUDE_SETTINGS, JSON.stringify(cfg, null, 2) + '\n');
 }
 
 // TOML 基本字符串转义
@@ -1679,8 +1676,7 @@ function writeCodexConfig({ section, name, base_url, api_key, wire_api, model, k
     'requires_openai_auth = false',
     `experimental_bearer_token = ${tomlStr(api_key)}`);
   fs.mkdirSync(path.dirname(CODEX_CONFIG), { recursive: true });
-  fs.writeFileSync(CODEX_CONFIG, out.join('\n').replace(/\n{3,}$/, '\n\n'));
-  try { fs.chmodSync(CODEX_CONFIG, 0o600); } catch {}
+  writeFileAtomic(CODEX_CONFIG, out.join('\n').replace(/\n{3,}$/, '\n\n'));
 }
 
 function switchCodex(p) {
@@ -1707,8 +1703,7 @@ function switchClaudeRouter(options = {}) {
       else if (String(cfg.env[envKey] || '').startsWith('mixr-')) delete cfg.env[envKey];
     }
   }
-  fs.writeFileSync(CLAUDE_SETTINGS, JSON.stringify(cfg, null, 2) + '\n');
-  try { fs.chmodSync(CLAUDE_SETTINGS, 0o600); } catch {}
+  writeFileAtomic(CLAUDE_SETTINGS, JSON.stringify(cfg, null, 2) + '\n');
 }
 function switchCodexRouter() {
   let text = ''; try { text = fs.readFileSync(CODEX_CONFIG, 'utf8'); } catch {}
