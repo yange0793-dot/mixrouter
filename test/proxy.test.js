@@ -513,3 +513,32 @@ test('非流客户端直通:上游收到 stream:true,客户端收到攒出来的
   assert.strictEqual(entry.status, 200);
   assert.strictEqual(entry.err, '');
 });
+
+test('探活:models[0] 带 [1m] 后缀时,要真的把 anthropic-beta 头发出去', async () => {
+  // 回归:applyModel 是把 beta 头写进**传入的 headers 对象**,早先探活传的是字面量 {}——
+  // 后缀剥了、头丢了,上游收到"裸模型名 + 无 beta",声明 1m 的站(anyrouter 的
+  // claude-fable-5-1)一律回 400「请启用 1m 上下文后重试」,渠道能用却永远显示测试失败。
+  const created = JSON.parse((await rawRequest(uiPort, 'POST', '/api/providers', {
+    body: { app: 'claude', name: '探活 1m 渠道', base_url: `http://127.0.0.1:${mockPort}`, api_key: 'sk-test-1m', models: ['beta-model[1m]'] },
+  })).text);
+  const before = mock.requests.length;
+  const r = JSON.parse((await rawRequest(uiPort, 'POST', `/api/providers/${created.id}/test`, { body: {} })).text);
+  assert.strictEqual(r.ok, true, `探活应通过: ${JSON.stringify(r)}`);
+  assert.strictEqual(r.model, 'beta-model', '后缀必须剥掉再发');
+  const sent = mock.requests[before];
+  assert.ok(sent, '探活必须真的打上游');
+  assert.ok(String(sent.headers['anthropic-beta'] || '').includes(BETA), `必须带上 ${BETA},实际: ${sent.headers['anthropic-beta']}`);
+  assert.strictEqual(sent.body.model, 'beta-model');
+  await rawRequest(uiPort, 'DELETE', `/api/providers/${created.id}`);
+});
+
+test('探活:models[0] 无 1m 后缀时不发 beta 头', async () => {
+  const created = JSON.parse((await rawRequest(uiPort, 'POST', '/api/providers', {
+    body: { app: 'claude', name: '探活裸渠道', base_url: `http://127.0.0.1:${mockPort}`, api_key: 'sk-test-plain', models: ['plain-model'] },
+  })).text);
+  const before = mock.requests.length;
+  const r = JSON.parse((await rawRequest(uiPort, 'POST', `/api/providers/${created.id}/test`, { body: {} })).text);
+  assert.strictEqual(r.ok, true);
+  assert.strictEqual(mock.requests[before].headers['anthropic-beta'], undefined);
+  await rawRequest(uiPort, 'DELETE', `/api/providers/${created.id}`);
+});
