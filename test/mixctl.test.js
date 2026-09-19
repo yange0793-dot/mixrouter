@@ -4,6 +4,7 @@ const assert = require('node:assert/strict');
 const http = require('node:http');
 const { spawn } = require('node:child_process');
 const path = require('node:path');
+const { codeRevision } = require('../lib/runtime-code');
 
 function run(args, port) {
   return new Promise((resolve, reject) => {
@@ -17,6 +18,37 @@ function run(args, port) {
     child.on('close', code => resolve({ code, output }));
   });
 }
+
+test('mixctl status 比较运行源码指纹,旧进程和未知版本不得报告已生效', async t => {
+  let revision = codeRevision(path.join(__dirname, '..'));
+  const requests = [];
+  const server = http.createServer((req, res) => {
+    requests.push({ method: req.method, url: req.url });
+    res.setHeader('Content-Type', 'application/json');
+    res.end(JSON.stringify({
+      version: 'test', uptime_s: 61, proxy_port: 8787, ui_port: 8788,
+      code_revision: revision, stats: { reqs: 0, inTok: 0, outTok: 0 },
+    }));
+  });
+  await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
+  t.after(() => new Promise(resolve => server.close(resolve)));
+  const port = server.address().port;
+  const current = await run(['status'], port);
+  assert.equal(current.code, 0);
+  assert.match(current.output, /已加载当前源码/);
+  revision = 'outdated';
+  const stale = await run(['status'], port);
+  assert.equal(stale.code, 1);
+  assert.match(stale.output, /源码已更新,运行进程仍是旧版/);
+  assert.match(stale.output, /mixctl restart/);
+  revision = undefined;
+  const unknown = await run(['status'], port);
+  assert.equal(unknown.code, 1);
+  assert.match(unknown.output, /无法核对已加载版本/);
+  assert.doesNotMatch(unknown.output, /已加载当前源码/);
+  assert.deepEqual(requests, Array.from({ length: 3 }, () => ({ method: 'GET', url: '/api/state' })),
+    '状态检查只读,不自动重启或写配置');
+});
 
 test('mixctl route zcode sends protocol and describes registration rather than active-session switching', async t => {
   const requests = [];
