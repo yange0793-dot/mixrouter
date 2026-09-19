@@ -145,6 +145,63 @@ test('anthropicToResponses:客户端回传的 thinking 翻成 reasoning item(dee
   assert.deepStrictEqual(stats, { think: 1, reasoning: 1 });
 });
 
+test('anthropicToResponses:Astra/Sol 回放 thinking 只用 summary,按出站模型选择', () => {
+  const messages = [
+    { role: 'user', content: '检查' },
+    { role: 'assistant', content: [
+      { type: 'thinking', thinking: '先检查。', signature: '' },
+      { type: 'tool_use', id: 'tu_1', name: 'check', input: {} },
+    ] },
+    { role: 'user', content: [{ type: 'tool_result', tool_use_id: 'tu_1', content: 'ok' }] },
+  ];
+  const summary = { type: 'reasoning', summary: [{ type: 'summary_text', text: '先检查。' }] };
+  for (const model of ['gpt-6-astra', 'gpt-6-astra[1M]', 'gpt-5.6-sol']) {
+    for (const [requestModel, options] of [[model, {}], ['mixr-main', { model }]]) {
+      const r = wire.anthropicToResponses({ model: requestModel, messages }, options);
+      assert.deepStrictEqual(r.input.map(i => i.type), ['message', 'reasoning', 'function_call', 'function_call_output']);
+      assert.deepStrictEqual(r.input[1], summary, model);
+      assert.strictEqual(r.input[1].content, undefined, 'Astra 不接受非空 reasoning.content');
+    }
+  }
+  // 同一段历史切回 DeepSeek 时仍须 reasoning_text,不能全局改成 summary。
+  const deepseek = wire.anthropicToResponses({ model: 'gpt-6-astra', messages }, { model: 'deepseek-v4-flash' });
+  assert.deepStrictEqual(deepseek.input[1], { type: 'reasoning', content: [{ type: 'reasoning_text', text: '先检查。' }] });
+});
+
+test('thinking 经 JSON/SSE 往返后仍能同模型续聊与跨模型切换', () => {
+  for (const model of ['gpt-6-astra', 'deepseek-v4-flash']) {
+    const reasoning = model === 'gpt-6-astra'
+      ? { type: 'reasoning', summary: [{ type: 'summary_text', text: '先检查。' }] }
+      : { type: 'reasoning', content: [{ type: 'reasoning_text', text: '先检查。' }] };
+    const tool = { type: 'function_call', call_id: 'call_roundtrip', name: 'check', arguments: '{}' };
+    const output = [reasoning, tool];
+    const jsonMessage = wire.responsesToAnthropic({ status: 'completed', model, output, usage: {} });
+    const sink = wire.memorySink();
+    const stream = new wire.AnthropicStream(sink.res, model);
+    for (const [output_index, item] of output.entries()) {
+      stream.handle({ type: 'response.output_item.added', output_index, item });
+      stream.handle({ type: 'response.output_item.done', output_index, item });
+    }
+    stream.handle({ type: 'response.completed', response: { status: 'completed', usage: {} } });
+    for (const message of [jsonMessage, wire.collectAnthropicMessage(sink.text())]) {
+      assert.strictEqual(message.stop_reason, 'tool_use');
+      assert.deepStrictEqual(message.content[0], { type: 'thinking', thinking: '先检查。', signature: '' });
+      for (const nextModel of ['gpt-6-astra', 'deepseek-v4-flash']) {
+        const r = wire.anthropicToResponses({ model: 'mixr-main', messages: [
+          message,
+          { role: 'user', content: [{ type: 'tool_result', tool_use_id: 'call_roundtrip', content: 'ok' }] },
+        ] }, { model: nextModel });
+        assert.deepStrictEqual(r.input.map(i => i.type), ['reasoning', 'function_call', 'function_call_output']);
+        assert.deepStrictEqual(r.input[0], nextModel === 'gpt-6-astra'
+          ? { type: 'reasoning', summary: [{ type: 'summary_text', text: '先检查。' }] }
+          : { type: 'reasoning', content: [{ type: 'reasoning_text', text: '先检查。' }] });
+        assert.strictEqual(r.input[1].call_id, 'call_roundtrip');
+        assert.strictEqual(r.input[2].output, 'ok');
+      }
+    }
+  }
+});
+
 test('anthropicToResponses:空 thinking 不生成 reasoning item(空文本不算回传)', () => {
   const stats = {};
   const r = wire.anthropicToResponses({
@@ -234,6 +291,23 @@ function createResponsesUpstream() {
       let body = {};
       try { body = JSON.parse(Buffer.concat(chunks).toString('utf8') || '{}'); } catch {}
       requests.push({ url: req.url, body, headers: req.headers });
+      // 真报错的严格上游:不能用总回 200 的 mock 掩盖 input[N].summary 缺失。
+      for (const [i, item] of (Array.isArray(body.input) ? body.input : []).entries()) {
+        if (item.type !== 'reasoning') continue;
+        let message = '';
+        if (['gpt-6-astra', 'gpt-5.6-sol'].includes(body.model)) {
+          if (!Array.isArray(item.summary)) message = `Missing required parameter: 'input[${i}].summary'.`;
+          else if (item.content && item.content.length) message = `Invalid 'input[${i}].content': array too long. Expected an array with maximum length 0`;
+        } else if (body.model === 'deepseek-v4-flash') {
+          if (!Array.isArray(item.content) || !item.content.some(c => c.type === 'reasoning_text' && c.text.trim())) {
+            message = 'The `reasoning_text` in the thinking mode must be passed back to the API.';
+          }
+        }
+        if (message) {
+          res.writeHead(400, { 'content-type': 'application/json' });
+          return res.end(JSON.stringify({ error: { type: 'invalid_request_error', message } }));
+        }
+      }
       if (failTimes > 0) { failTimes--; res.writeHead(500, { 'content-type': 'application/json' }); return res.end('{"error":{"message":"负载已经达到上限"}}'); }
       if (jsonBody) { res.writeHead(200, { 'content-type': 'application/json' }); return res.end(JSON.stringify(jsonBody)); }
       const text = `conv-echo:${body.model}`;
@@ -328,6 +402,76 @@ test('setup:responses 型 Claude 渠道 + mock 上游', async () => {
   proxyPort = proxySrv.address().port;
   uiPort = uiSrv.address().port;
   proxySrv.unref(); uiSrv.unref();
+});
+
+test('严格 mock 复现 input[38].summary 缺失、双字段冲突和 DeepSeek 错形状', async () => {
+  const prefix = Array.from({ length: 38 }, (_, i) => ({
+    type: 'message', role: i % 2 ? 'assistant' : 'user',
+    content: [{ type: i % 2 ? 'output_text' : 'input_text', text: `历史 ${i}` }],
+  }));
+  const summary = [{ type: 'summary_text', text: '先检查。' }];
+  const content = [{ type: 'reasoning_text', text: '先检查。' }];
+  for (const [model, item, error] of [
+    ['gpt-6-astra', { type: 'reasoning', content }, "Missing required parameter: 'input[38].summary'."],
+    ['gpt-6-astra', { type: 'reasoning', summary, content }, "Invalid 'input[38].content': array too long. Expected an array with maximum length 0"],
+    ['deepseek-v4-flash', { type: 'reasoning', summary }, 'The `reasoning_text` in the thinking mode must be passed back to the API.'],
+  ]) {
+    const r = await rawRequest(upPort, 'POST', '/v1/responses', { body: { model, input: [...prefix, item] } });
+    assert.strictEqual(r.status, 400);
+    assert.strictEqual(JSON.parse(r.text).error.message, error);
+  }
+});
+
+test('长会话续聊:main/subagent 槽位切换模型后,第 38 项按实际出站形状回放', async t => {
+  const previousSlots = mod._state.slotMap;
+  t.after(() => { mod._state.slotMap = previousSlots; });
+  const messages = Array.from({ length: 38 }, (_, i) => ({
+    role: i % 2 ? 'assistant' : 'user', content: `历史 ${i}`,
+  }));
+  messages.push(
+    { role: 'assistant', content: [
+      { type: 'thinking', thinking: '先检查。', signature: '' },
+      { type: 'tool_use', id: 'tu_history', name: 'check', input: { value: 1 } },
+    ] },
+    { role: 'user', content: [{ type: 'tool_result', tool_use_id: 'tu_history', content: 'ok' }] },
+  );
+  const original = JSON.stringify(messages);
+  const revision = JSON.parse((await rawRequest(uiPort, 'GET', '/api/state')).text).code_revision;
+  assert.strictEqual(revision, require('../lib/runtime-code').codeRevision(path.join(__dirname, '..')));
+  assert.match(revision, /^[a-f0-9]{64}$/);
+  for (const slot of ['main', 'subagent']) {
+    for (const stream of [false, true]) {
+      for (const model of ['deepseek-v4-flash', 'gpt-6-astra[1M]', 'gpt-5.6-sol', 'deepseek-v4-flash']) {
+        mod._state.slotMap = { claude: { [slot]: { provider: 'p1', model } }, codex: {} };
+        const before = up.requests.length;
+        const r = await rawRequest(proxyPort, 'POST', '/v1/messages', {
+          headers: { 'x-claude-code-session-id': 'reasoning-replay-regression' },
+          body: {
+            model: `mixr-${slot}`, max_tokens: 64, stream, messages,
+            tools: [{ name: 'check', input_schema: { type: 'object', properties: { value: { type: 'number' } } } }],
+          },
+        });
+        assert.strictEqual(r.status, 200, `${slot}/${model}/${stream}: ${r.text}`);
+        assert.strictEqual(up.requests.length, before + 1, '合法请求一次通过,不能靠失败重试掩盖');
+        if (stream) assert.ok(r.text.includes('event: message_stop'), '流式必须完整收尾');
+        else assert.strictEqual(JSON.parse(r.text).stop_reason, 'end_turn');
+        const seen = up.requests.at(-1).body;
+        const deepseek = model === 'deepseek-v4-flash';
+        assert.strictEqual(seen.model, model.replace('[1M]', ''));
+        assert.deepStrictEqual(seen.input[38], deepseek
+          ? { type: 'reasoning', content: [{ type: 'reasoning_text', text: '先检查。' }] }
+          : { type: 'reasoning', summary: [{ type: 'summary_text', text: '先检查。' }] });
+        assert.strictEqual(seen.input[39].type, 'function_call');
+        assert.strictEqual(seen.input[39].call_id, 'tu_history');
+        assert.strictEqual(seen.input[39].arguments, '{"value":1}');
+        assert.deepStrictEqual(seen.input[40], { type: 'function_call_output', call_id: 'tu_history', output: 'ok' });
+        assert.strictEqual(seen.input.length, 41, '不得删 thinking 或截断历史来躲过校验');
+      }
+    }
+  }
+  assert.strictEqual(JSON.stringify(messages), original, '切换模型不能改写原会话历史');
+  assert.strictEqual(JSON.parse((await rawRequest(uiPort, 'GET', '/api/state')).text).code_revision, revision,
+    '改槽位不改变启动时源码指纹');
 });
 
 test('非流式:messages 翻成 responses 发上游,响应翻回 Anthropic', async () => {
