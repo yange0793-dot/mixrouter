@@ -49,17 +49,19 @@ test('backupFile:同一秒内的连续备份不互相覆盖(名字含毫秒与�
     assert.match(n, /^settings\.json\.bak-mixui-\d{8}-\d{6}-\d{3}-[a-f0-9]{4}$/, `名字形状不符: ${n}`);
 });
 
-test('backupFile:备份权限跟随源文件的 mode,不硬写 0600', t => {
-  fresh(t); seed(0o644);
-  switchClaude(channel());
-  const [name] = baks();
-  assert.equal(fs.statSync(path.join(TMP, name)).mode & 0o777, 0o644,
-    '源是 0644 时备份应是 0644——硬写 0600 会让备份比源更严,语义反了');
-
-  fresh(t); seed(0o600);
-  switchClaude(channel());
-  const [name600] = baks();
-  assert.equal(fs.statSync(path.join(TMP, name600)).mode & 0o777, 0o600, '源是 0600 时备份是 0600');
+// 这一条必须自己构造非 0600 的源。本机源恒为 0600,而 0600 下 `& 0o600` 是空操作
+// (copyFileSync 本来就已把备份设成 0600),用默认源写断言会**恒绿**,什么都没测。
+// 断言的形状是"每个 mode 都取 min(src,0600)":任何单点相等(如 644->644)都证明不了
+// 取交生效,必须同时有 644->600(收紧)与 400->400(不放松)两侧。
+test('backupFile:备份权限取 min(源 mode, 0600)——只收紧不放松', t => {
+  const cases = [[0o600, 0o600], [0o644, 0o600], [0o640, 0o600], [0o666, 0o600], [0o400, 0o400]];
+  for (const [srcMode, want] of cases) {
+    fresh(t); seed(srcMode);
+    switchClaude(channel());
+    const [name] = baks();
+    assert.equal(fs.statSync(path.join(TMP, name)).mode & 0o777, want,
+      `源 ${srcMode.toString(8)} 的备份应为 ${want.toString(8)}`);
+  }
 });
 
 test('backupFile:名字保持"定长前缀在前",混合新旧格式的保留池仍按时间删最旧', t => {

@@ -1602,12 +1602,16 @@ function backupFile(file) {
   // 最后防线;而 backupFile 的调用点外面没有 try/catch,重试或吞错会把"名字还不够唯一"
   // 这个信号藏起来——那正是本批要修的病症。
   fs.copyFileSync(file, bak, fs.constants.COPYFILE_EXCL);
-  // 备份权限取源文件当时的 mode。不硬写 0600:backupFile 对 CLAUDE_SETTINGS 与
-  // CODEX_CONFIG 两处生效(将来可能更多),硬写会让一个 0644 的源得到 0600 的备份,
-  // 即"备份比源更严",语义反了;拷源的 mode 才是忠实副本。
+  // 备份权限取源文件当时的 mode,再与 0600 取交:只收紧、不放松。
+  // 不写成 `statSync(file).mode` 就收工——那是空操作:copyFileSync 本来就把 dst 设成
+  // src 的 mode,再 chmod 成同一个值等于什么都没做(实测 644/600/400 三种源下
+  // chmod 前后逐位相同),那句"不再依赖磁盘上现存的 mode"就成了不成立的话。
+  // 不硬写 0600:backupFile 对 CLAUDE_SETTINGS 与 CODEX_CONFIG 两处生效(将来可能更多),
+  // 硬写会把一个 0400 的源放宽成 0600,即"备份比源更松"——安全动机的改动不该让任何
+  // 东西变松。`& 0o600` 的形状是单调收紧 min(src, 0600)。
   // 这里不套 catch:套上就等于"chmod 失败时回落到 copyFileSync 的平台行为",
   // 而摆脱对那个平台行为的依赖正是这一行的目的。
-  fs.chmodSync(bak, fs.statSync(file).mode);
+  fs.chmodSync(bak, fs.statSync(file).mode & 0o600);
   const dir = path.dirname(file); const base = path.basename(file);
   const olds = fs.readdirSync(dir).filter(f => f.startsWith(base + '.bak-mixui-')).sort();
   for (const f of olds.slice(0, Math.max(0, olds.length - BACKUP_KEEP))) { try { fs.unlinkSync(path.join(dir, f)); } catch {} }
