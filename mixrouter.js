@@ -1592,8 +1592,22 @@ function readClientConfig(file) {
 function backupFile(file) {
   if (!fs.existsSync(file)) return;
   const ts = new Date(); const z = n => String(n).padStart(2, '0');
-  const bak = `${file}.bak-mixui-${ts.getFullYear()}${z(ts.getMonth() + 1)}${z(ts.getDate())}-${z(ts.getHours())}${z(ts.getMinutes())}${z(ts.getSeconds())}`;
-  fs.copyFileSync(file, bak);
+  // 名字必须保住「定长前缀 YYYYMMDD-HHMMSS 在最前」这个性质:下面的保留池靠纯字典序
+  // .sort() 认定最旧的一份,而"字典序=时间序"只在秒位定长时才成立。毫秒补到 3 位同理
+  // (-99 会被排在 -123 之后)。原先是秒级,同一秒内两次备份会同名静默覆盖。
+  const bak = `${file}.bak-mixui-${ts.getFullYear()}${z(ts.getMonth() + 1)}${z(ts.getDate())}` +
+    `-${z(ts.getHours())}${z(ts.getMinutes())}${z(ts.getSeconds())}` +
+    `-${String(ts.getMilliseconds()).padStart(3, '0')}-${crypto.randomBytes(2).toString('hex')}`;
+  // COPYFILE_EXCL:撞名就让它抛,不做重试。名字已带毫秒+随机,撞车概率可忽略,这一道是
+  // 最后防线;而 backupFile 的调用点外面没有 try/catch,重试或吞错会把"名字还不够唯一"
+  // 这个信号藏起来——那正是本批要修的病症。
+  fs.copyFileSync(file, bak, fs.constants.COPYFILE_EXCL);
+  // 备份权限取源文件当时的 mode。不硬写 0600:backupFile 对 CLAUDE_SETTINGS 与
+  // CODEX_CONFIG 两处生效(将来可能更多),硬写会让一个 0644 的源得到 0600 的备份,
+  // 即"备份比源更严",语义反了;拷源的 mode 才是忠实副本。
+  // 这里不套 catch:套上就等于"chmod 失败时回落到 copyFileSync 的平台行为",
+  // 而摆脱对那个平台行为的依赖正是这一行的目的。
+  fs.chmodSync(bak, fs.statSync(file).mode);
   const dir = path.dirname(file); const base = path.basename(file);
   const olds = fs.readdirSync(dir).filter(f => f.startsWith(base + '.bak-mixui-')).sort();
   for (const f of olds.slice(0, Math.max(0, olds.length - BACKUP_KEEP))) { try { fs.unlinkSync(path.join(dir, f)); } catch {} }
