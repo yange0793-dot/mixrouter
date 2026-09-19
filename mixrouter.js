@@ -25,9 +25,21 @@ const wireResponses = require('./lib/wire-responses');
 const wireChat = require('./lib/wire-chat');
 const { upstreamAgent } = require('./lib/upstream-proxy');
 const imageRelay = require('./lib/image-relay');
+const toolFilter = require('./lib/tool-filter');
+const { codeRevision } = require('./lib/runtime-code');
+// ---- 路由与会话模块(require 不启动服务)----
+const endpoints = require('./lib/routing/endpoints');
+const headersLib = require('./lib/routing/headers');
+const rulesLib = require('./lib/routing/rules');
+const strategyLib = require('./lib/routing/strategy');
+const poolLib = require('./lib/routing/pool');
+const { createResolver } = require('./lib/routing/resolve');
+const { createSessionStore } = require('./lib/routing/sessions');
+const identity = require('./lib/session/identity');
 
 const VERSION = '3.5.2';
 const ROOT = __dirname;
+const CODE_REVISION = codeRevision(ROOT);
 // 运行时数据(providers/routes/logs)目录可整体重定向(MIXR_DATA_DIR),测试用,避免碰真实配置
 const DATA_DIR = process.env.MIXR_DATA_DIR || ROOT;
 const PROXY_PORT = Number(process.env.MIXROUTER_PORT || 8787);
@@ -140,9 +152,9 @@ function rotateConvCacheGen(sessionKey, providerId) {
   return gen;
 }
 const convCacheGen = (sessionKey, providerId) => convCacheGens.get(providerId + '\u0000' + (sessionKey || 'anon')) || 0;
-// 会话标签(从 system prompt 的工作目录 / 首条用户消息取,便于控制台认出是哪个对话);置 0 关闭
-const SESSION_LABEL = process.env.MIXR_SESSION_LABEL !== '0';
-const STRATEGIES = ['round_robin', 'weighted', 'least_used', 'random', 'priority'];
+// 会话标签开关(MIXR_SESSION_LABEL)与策略白名单都在拆分出去的模块里各留一份常量,
+// 这里不再重复定义;需要用到的常量从模块取。
+const { SESSION_LABEL } = identity;
 // 客户端真实配置(测试时可用环境变量重定向到临时目录)
 const CLAUDE_SETTINGS = process.env.MIXR_CLAUDE_SETTINGS || path.join(os.homedir(), '.claude', 'settings.json');
 const CODEX_CONFIG = process.env.MIXR_CODEX_CONFIG || path.join(os.homedir(), '.codex', 'config.toml');
@@ -320,6 +332,12 @@ function validateSlotPut(body) {
         return `槽位 "${name}" 绑定的渠道不存在(须为 ${app === 'codex' ? 'Codex' : 'Claude'} 组渠道)`;
       if (app === 'claude' && val.model !== undefined && typeof val.model !== 'string')
         return `槽位 "${name}" 的 model 必须是字符串`;
+      // dropTools:字符串数组(工具名或尾通配 'mcp__*')。不校验就会带着坏值进转发,
+      // 到请求时才以"工具没剥掉"的形式静默失效——查起来要翻日志才知道配错了。
+      if (val.dropTools !== undefined) {
+        if (!Array.isArray(val.dropTools) || val.dropTools.some(x => typeof x !== 'string' || !x.trim()))
+          return `槽位 "${name}" 的 dropTools 必须是非空字符串数组(工具名,或尾部通配如 "mcp__*")`;
+      }
     }
   }
   return null;
@@ -372,6 +390,8 @@ function slotsPublic() {
       name, alias: slotAlias(app, name), env: app === 'claude' ? CLAUDE_SLOT_ENV[name] : '',
       provider: s ? s.provider : '', provider_name: p ? p.name : '',
       enabled: !!p && p.enabled !== false, model,
+      // 回给控制台,一是让剥离规则可见,二是防止 UI 保存 provider/model 时把它当未知字段丢掉
+      dropTools: (s && Array.isArray(s.dropTools)) ? s.dropTools : [],
     };
   };
   return {
@@ -380,216 +400,40 @@ function slotsPublic() {
   };
 }
 
-// 从控制台存进来的规则一律过一遍这里:字段类型收敛,免得坏数据埋到转发时才炸
-function normalizeRule(r) {
-  const src = (r && typeof r === 'object') ? r : {};
-  const pool = (Array.isArray(src.pool) ? src.pool : [])
-    .map(m => {
-      if (typeof m === 'string') return m.trim() ? m.trim() : null;
-      if (!m || typeof m !== 'object' || !m.provider) return null;
-      const o = { provider: String(m.provider).trim() };
-      if (m.model) o.model = String(m.model);
-      const w = Number(m.weight);
-      if (Number.isFinite(w) && w > 0) o.weight = w;
-      return o;
-    })
-    .filter(Boolean);
-  const when = {};
-  for (const f of ['session', 'ua', 'token', 'body']) {
-    const v = src.when && src.when[f];
-    if (v === undefined || v === null || v === '') continue;
-    // when.* 是匹配用的字符串。以前无条件 String():`{body:{}}` 会变成 "[object Object]"
-    // 存进路由,此后这条规则再也匹配不上任何东西,而控制台里它看着好好的。
-    if (typeof v !== 'string' && !(typeof v === 'number' && Number.isFinite(v)))
-      throw zcodeConfig.invalid(`路由规则的 when.${f} 必须是字符串`);
-    when[f] = String(v).trim();
-  }
-  const p = Number(src.priority);
-  return {
-    id: String(src.id || 'r' + Math.random().toString(36).slice(2, 8)),
-    match: String(src.match || ''),
-    provider: String(src.provider || ''),
-    model: String(src.model || ''),
-    pool,
-    strategy: STRATEGIES.includes(src.strategy) ? src.strategy : 'round_robin',
-    priority: Number.isFinite(p) ? p : 0,
-    app: src.app === 'codex' ? 'codex' : (src.app === 'claude' ? 'claude' : ''),
-    when,
-    enabled: src.enabled !== false,
-  };
-}
+// 从控制台存进来的规则一律过一遍 rulesLib.normalizeRule(见 lib/routing/rules.js):
+// 字段类型收敛,免得坏数据埋到转发时才炸。
+// 用函数声明而不是 const 别名:routes 初始化在上面就要用到它,const 会踩 TDZ。
+function normalizeRule(r) { return rulesLib.normalizeRule(r); }
 
 // ---------------------------------------------------------------- 会话身份
-// "对话"= 一个客户端会话。优先用官方头,其次请求体里的会话字段,
-// 都没有(自定义客户端)就用 system/instructions + 首条用户消息的内容指纹兜底。
-function parseSessionId(raw) {
-  const s = String(raw || '').trim();
-  if (!s) return '';
-  // CC 个别版本把 metadata.user_id 塞成 JSON 字符串,里面才是 session_id
-  if (s.startsWith('{')) { try { return String(JSON.parse(s).session_id || '').trim(); } catch { return ''; } }
-  return s;
-}
-function bodySystemText(body) {
-  const sys = body && body.system;
-  if (!sys) return '';
-  if (typeof sys === 'string') return sys;
-  if (Array.isArray(sys)) return sys.map(b => (typeof b === 'string' ? b : (b && b.text) || '')).join('\n');
-  return '';
-}
-function firstUserText(body) {
-  const msgs = Array.isArray(body && body.messages) ? body.messages : [];
-  for (const m of msgs) {
-    // 数组元素不保证是对象:客户端可能塞 null / 数字进来。以前直接读 m.role,
-    // 一个 messages:[null] 就能把整个进程掀掉(未捕获 TypeError,launchd 再拉起来,
-    // 这条会话的请求全部作废),而这不是"恶意输入",只是客户端拼错了。
-    if (!m || typeof m !== 'object' || m.role !== 'user') continue;
-    const c = m.content;
-    if (typeof c === 'string') return c;
-    if (Array.isArray(c)) {
-      // 跳过 CC 注入的 <system-reminder> 块,取真正的人话
-      for (const b of c) {
-        if (b && b.type === 'text' && b.text && !/^\s*<system-reminder>/.test(b.text)) return b.text;
-      }
-    }
-  }
-  return '';
-}
-// ---- Codex(OpenAI 协议)侧的会话身份 ----
-// 实测 codex-cli 0.154:每个请求都带 session-id / thread-id / x-client-request-id(同一个 UUID),
-// 请求体里 prompt_cache_key 同值,client_metadata.session_id 与 x-codex-turn-metadata 里也各有一份
-function codexHeaderSessionId(req) {
-  for (const h of ['session-id', 'thread-id', 'x-client-request-id']) {
-    const v = String(req.headers[h] || '').trim();
-    if (v) return v;
-  }
-  const tm = String(req.headers['x-codex-turn-metadata'] || '').trim();
-  if (tm.startsWith('{')) { try { return String(JSON.parse(tm).session_id || '').trim(); } catch {} }
-  return '';
-}
-function codexBodySessionId(body) {
-  const direct = String((body && body.prompt_cache_key) || '').trim();
-  if (direct) return direct;
-  const cm = body && body.client_metadata;
-  if (cm && typeof cm === 'object' && cm.session_id) return String(cm.session_id).trim();
-  return '';
-}
-function codexSystemText(body) { return (body && typeof body.instructions === 'string') ? body.instructions : ''; }
-// Codex 的 input 是 items 数组;把 role=user 的文本都取出来
-function codexUserTexts(body) {
-  const input = body && body.input;
-  const out = [];
-  if (typeof input === 'string') out.push(input);
-  if (Array.isArray(input)) for (const it of input) {
-    if (!it || it.type !== 'message' || it.role !== 'user') continue;
-    const c = it.content;
-    if (typeof c === 'string') { out.push(c); continue; }
-    if (Array.isArray(c)) {
-      const t = c.filter(b => b && (b.type === 'input_text' || b.type === 'text') && b.text).map(b => b.text).join('');
-      if (t) out.push(t);
-    }
-  }
-  return out;
-}
-// 指纹与标签都用首条用户文本(跨轮稳定):Codex 每轮把历史消息整体重发,首条不变
-function codexFirstUserText(body) { return codexUserTexts(body)[0] || ''; }
-
-// 返回 { key, kind }:kind 标明身份是怎么来的,便于日志排查。
-// key 带来源前缀(cc/cx = 官方会话 id,fp/cxf = 内容指纹),两种客户端永不撞车
-function sessionIdentity(req, body, app = 'claude') {
-  if (app === 'codex') {
-    const header = codexHeaderSessionId(req);
-    if (header) return { key: 'cx:' + header, kind: 'header' };
-    const meta = codexBodySessionId(body);
-    if (meta) return { key: 'cx:' + meta, kind: 'metadata' };
-    const chatSystem = (Array.isArray(body.messages) ? body.messages : [])
-      .filter(m => m && typeof m === 'object' && (m.role === 'system' || m.role === 'developer'))
-      .map(m => typeof m.content === 'string' ? m.content : '').join('\n');
-    const seed = (codexSystemText(body) || chatSystem) + '\u0000' + (codexFirstUserText(body) || firstUserText(body));
-    if (!seed.replace(/\u0000/g, '').trim()) return { key: 'cx-anon', kind: 'anon' };
-    return { key: 'cxf:' + crypto.createHash('sha1').update(seed).digest('hex').slice(0, 16), kind: 'fingerprint' };
-  }
-  const header = parseSessionId(req.headers['x-claude-code-session-id']);
-  if (header) return { key: 'cc:' + header, kind: 'header' };
-  const meta = body && body.metadata && parseSessionId(body.metadata.user_id);
-  if (meta) return { key: 'cc:' + meta, kind: 'metadata' };
-  const seed = bodySystemText(body) + '\u0000' + firstUserText(body);
-  if (!seed.replace(/\u0000/g, '').trim()) return { key: 'anon', kind: 'anon' };
-  return { key: 'fp:' + crypto.createHash('sha1').update(seed).digest('hex').slice(0, 16), kind: 'fingerprint' };
-}
-// 会话标签:优先 system prompt 里的工作目录(CC 的 <env> 块),否则首条用户消息
-function sessionLabel(body, app = 'claude') {
-  if (!SESSION_LABEL) return '';
-  if (app === 'codex') {
-    // Codex 会在用户消息前面塞 <environment_context> / <user_instructions> 这类注入块,
-    // 标签要跳过它们,取第一句真人话;全是注入块时才退回第一块
-    const texts = codexUserTexts(body);
-    const human = texts.find(t => !/^\s*</.test(t)) || texts[0] || '';
-    const t = human.replace(/\s+/g, ' ').trim();
-    return t ? t.slice(0, 60) : '';
-  }
-  const sys = bodySystemText(body);
-  const wd = sys.match(/Working directory:\s*(\S+)/) || sys.match(/<cwd>([^<]+)<\/cwd>/);
-  if (wd) return wd[1].replace(/^\/(?:Users|home)\/[^/]+/, '~');
-  const t = firstUserText(body).replace(/\s+/g, ' ').trim();
-  return t ? t.slice(0, 60) : '';
-}
-// CC 会为同一会话再发一次"起标题"之类的内部请求,它的首条消息不是用户真正说的话。
-// 标签只在会话里还没标签、或现有标签是这种内部文案时才更新,免得把有用的标签覆盖掉。
-const looksInternal = s => /^\s*</.test(s) || /Write the title/i.test(s);
-function applyLabel(s, label) {
-  if (!label || !SESSION_LABEL) return;
-  if (!s.label || (looksInternal(s.label) && !looksInternal(label))) s.label = label;
-}
+// 身份提取(parseSessionId / bodySystemText / firstUserText / codex* / sessionIdentity /
+// sessionLabel / applyLabel / bodyRouteText)整体搬到 lib/session/identity.js,这里只做再导出。
+const {
+  parseSessionId, bodySystemText, firstUserText,
+  codexHeaderSessionId, codexBodySessionId, codexSystemText, codexUserTexts, codexFirstUserText,
+  sessionIdentity, sessionLabel, applyLabel, sessionKeyOf, bodyRouteText,
+} = identity;
 
 // ---------------------------------------------------------------- 会话绑定与渠道池
-// key -> { providerId, model, ruleId, label, kind, created, lastUsed, reqs, pinned }
-let sessions = new Map();
-let pools = {};      // ruleId -> 轮转游标(round_robin / weighted 用)
-let cooldowns = {};  // providerId -> 冷却截止时间戳
-let rrCounter = 0;   // 无规则归属时的全局游标
+// 绑定表、冷却表、轮转游标与"挑哪个渠道"的决定都在 lib/routing/sessions.js 的实例里
+// (见该模块头部注释)。这里只把本进程的数据文件、TTL、上限与渠道可用性判断接进去。
+const sess = createSessionStore({
+  sessionsFile: SESSIONS_FILE, ttlMs: SESSION_TTL_MS, max: SESSION_MAX,
+  cooldownMs: COOLDOWN_MS, loadJson, saveJson,
+  storeOf: app => storeOf(app), providerEligible: id => providerEligible(id),
+});
 
-function loadSessions() {
-  const raw = loadJson(SESSIONS_FILE, null);
-  const list = (raw && raw.bindings) || {};
-  sessions = new Map(Object.entries(list));
-}
-let sessionsDirty = false, sessionsTimer = null;
-// 立即落盘。退出路径要走这个:写盘有 1s 去抖,进程一退,窗口内的绑定就丢了
-function flushSessions() {
-  if (sessionsTimer) { clearTimeout(sessionsTimer); sessionsTimer = null; }
-  if (!sessionsDirty) return;
-  sessionsDirty = false;
-  const bindings = {};
-  for (const [k, v] of sessions) bindings[k] = v;
-  saveJson(SESSIONS_FILE, { version: 1, bindings });
-}
-function saveSessionsSoon() {
-  sessionsDirty = true;
-  if (sessionsTimer) return;
-  sessionsTimer = setTimeout(() => { sessionsTimer = null; flushSessions(); }, 1000);
-  if (sessionsTimer.unref) sessionsTimer.unref();
-}
-// 日志/控制台里显示的短 id:去掉来源前缀再取前 8 位,和客户端自己显示的会话号对得上
-const sessionKeyOf = k => String(k || '').replace(/^(?:cc|fp|cx|cxf):/, '').slice(0, 8);
-
-function pruneSessions() {
-  const now = Date.now();
-  for (const [k, v] of sessions) if (now - (v.lastUsed || 0) > SESSION_TTL_MS) sessions.delete(k);
-  while (sessions.size > SESSION_MAX) {
-    let oldestK = null, oldest = Infinity;
-    for (const [k, v] of sessions) if ((v.lastUsed || 0) < oldest) { oldest = v.lastUsed || 0; oldestK = k; }
-    if (oldestK === null) break;
-    sessions.delete(oldestK);
-  }
-  for (const [id, until] of Object.entries(cooldowns)) if (until <= now) delete cooldowns[id];
-}
-
-function markCooldown(providerId, status) {
-  if (!providerId) return;
-  cooldowns[providerId] = Date.now() + COOLDOWN_MS;
-}
-const inCooldown = id => (cooldowns[id] || 0) > Date.now();
+// 渠道可用性:冷却表 + 上游健康。冷却表由 lib/routing/sessions.js 持有
+const inCooldown = id => sess.inCooldown(id);
 const providerEligible = id => !inCooldown(id) && health.eligible(id);
+const markCooldown = (providerId, status) => sess.markCooldown(providerId);
+const pruneSessions = () => sess.prune();
+
+// 立即落盘(退出路径)
+function flushSessions() { sess.flush(); }
+function saveSessionsSoon() { sess.saveSoon(); }
+function loadSessions() { sess.load(); }
+
 const retryableStatus = status => status === 429 || status >= 500;
 function errorClass(status, code = '') {
   if (code) return ['ECONNREFUSED', 'ENOTFOUND', 'EAI_AGAIN', 'ECONNRESET'].includes(code) ? code.toLowerCase() : 'network_error';
@@ -608,175 +452,30 @@ function healthStatus() {
     max_upstream_calls: Math.max(1, MAX_ATTEMPTS) + Math.max(0, CONV_RETRIES) + 1,
     cooldown_ms: COOLDOWN_MS, failure_threshold: FAILURE_THRESHOLD, recovery_threshold: RECOVERY_THRESHOLD, half_open_max_probes: 1 },
   providers: ['claude', 'codex'].flatMap(app => storeOf(app).map(p => ({ provider: p.id, app,
-    enabled: p.enabled !== false, ...health.view(p.id), cooldown_until: inCooldown(p.id) ? cooldowns[p.id] : 0,
+    enabled: p.enabled !== false, ...health.view(p.id), cooldown_until: inCooldown(p.id) ? sess.cooldowns[p.id] : 0,
     eligible: p.enabled !== false && providerEligible(p.id) }))) };
 }
 
-// 把规则的 pool 归一化成 [{provider, model, weight}],只取本组(app)的渠道
-// 池成员里"不存在/已停用"的直接跳过(池的意义就是自动绕开不可用的);
-// 但单一 provider 目标即使停用也保留成成员——好让调用方给出 provider_disabled_error
-// 而不是含混的 no_route_error
-function poolMembers(rule, app = 'claude') {
-  const group = storeOf(app);
-  const raw = (rule && Array.isArray(rule.pool)) ? rule.pool : [];
-  const out = [];
-  for (const m of raw) {
-    const id = typeof m === 'string' ? m : (m && m.provider);
-    if (!id) continue;
-    const p = group.find(x => x.id === id);
-    if (!p || p.enabled === false) continue;
-    // Codex 渠道自己就带模型名,池成员/规则没写就用它;Claude 侧是"留空即透传请求模型"
-    const model = (typeof m === 'object' && m && m.model) ? m.model
-      : (app === 'codex' ? (rule.model || p.model || '') : (rule.model || ''));
-    const weight = typeof m === 'object' && m && Number(m.weight) > 0 ? Number(m.weight) : 1;
-    out.push({ provider: p, model, weight });
-  }
-  if (!out.length && rule && rule.provider) {
-    const p = group.find(x => x.id === rule.provider);
-    if (p) out.push({ provider: p, model: app === 'codex' ? (rule.model || p.model || '') : (rule.model || ''), weight: 1 });
-  }
-  return out;
-}
-// 规则里指向"根本不存在的渠道"的引用。停用不算——停用是用户主动的状态,池会跳过、
-// 单选会给出 provider_disabled_error;而"渠道 id 压根查不到"只可能是渠道被删了之后
-// 规则没跟着解开,用户看不出任何异常,直到请求打上来才发现。
-// 返回 [{where, id}],where 说清是单选目标还是池里第几个成员。
-function ghostRefs(rule) {
-  if (!rule) return [];
-  const out = [];
-  const pool = Array.isArray(rule.pool) ? rule.pool : [];
-  pool.forEach((m, i) => {
-    const id = typeof m === 'string' ? m : (m && m.provider);
-    if (id && !findProvider(id)) out.push({ where: `池成员 ${i + 1}`, id });
-  });
-  if (rule.provider && !findProvider(rule.provider)) out.push({ where: '单一目标', id: rule.provider });
-  return out;
-}
-// 规则是否属于这一组。显式声明了 app 的规则只在自己那组生效;
-// 没声明时:Claude 通路保持原语义(命中的规则即使没绑定渠道也照旧报错,
-// 好让控制台里"渠道被删了"这种情况有明确提示);Codex 通路则把"整条规则只绑了另一组渠道"
-// 视为不命中,好让后面的 Codex 规则/默认路由接手,而不是被一条 Claude 规则挡住
-function ruleBelongsToApp(rule, app) {
-  if (rule && rule.app) return rule.app === app;
-  if (app !== 'codex') return true;
-  const ids = [rule && rule.provider, ...((rule && rule.pool) || []).map(m => typeof m === 'string' ? m : (m && m.provider))]
-    .filter(Boolean);
-  if (!ids.length) return true;
-  return ids.some(id => providerApp(id) === null || providerApp(id) === app);
-}
-const strategyOf = rule => STRATEGIES.includes(rule && rule.strategy) ? rule.strategy : 'round_robin';
+// 池成员归一化 / 僵尸引用 / 归属判断 / 策略挑选都在 lib/routing/ 下;
+// 这里保持同名同签名的薄包装,调用点与 module.exports 一字不用改。
+const poolMembers = (rule, app = 'claude') => poolLib.poolMembers(storeOf(app), rule, app);
+const ghostRefs = rule => poolLib.ghostRefs(findProvider, rule);
+const ruleBelongsToApp = (rule, app) => rulesLib.ruleBelongsToApp(rule, app, providerApp);
+const strategyOf = strategyLib.strategyOf;
+const pickWeighted = strategyLib.pickWeighted;
+const pickMember = (rule, members, key) => strategyLib.pickMember(rule, members, key,
+  { eligible: providerEligible, activeCount: id => sess.activeCount(id), pools: sess.pools });
 
-// 某渠道当前挂了几个活跃会话(least_used 用)
-function activeCount(providerId) {
-  let n = 0;
-  for (const v of sessions.values()) if (v.providerId === providerId) n++;
-  return n;
-}
+// 拿到本会话该走的渠道(粘性/钉定/重绑的语义见 lib/routing/sessions.js)
+const resolveSessionTarget = (rule, members, key, label, kind, app = 'claude', fallbackStrategy) =>
+  sess.resolveTarget(rule, members, key, label, kind, app, fallbackStrategy);
 
-// 平滑加权轮询(nginx 式):无需按权重展开数组,长期比例精确。m.current 是跨请求累积的余量
-function pickWeighted(members) {
-  if (!members.length) return null;
-  let total = 0, best = null;
-  for (const m of members) {
-    m.current = (m.current || 0) + m.weight;
-    total += m.weight;
-    if (!best || m.current > best.current) best = m;
-  }
-  best.current -= total;
-  return best;
-}
-
-// 从池里给这个会话挑一个渠道:冷却/熔断中的成员不参与挑选;
-// 全池都不可用时退回全量兜底(宁可再试冷却渠道也不死锁)
-function pickMember(rule, members, key) {
-  const cands = members.filter(m => providerEligible(m.provider.id));
-  const pool = cands.length ? cands : members;
-  if (pool.length === 1) return pool[0];
-  const strat = strategyOf(rule);
-  // priority(主备):永远取池序里第一个可用渠道,主渠道冷却中才落到下一个——失败降级语义
-  if (strat === 'priority') return pool[0];
-  if (strat === 'random') return pool[Math.floor(Math.random() * pool.length)];
-  if (strat === 'least_used') {
-    let best = pool[0];
-    for (const m of pool) if (activeCount(m.provider.id) < activeCount(best.provider.id)) best = m;
-    return best;
-  }
-  const rid = (rule && rule.id) || '_';
-  pools[rid] = pools[rid] || 0;
-  if (strat === 'weighted') {
-    // 平滑加权轮询需要跨请求保留 current;按当前候选重建,冷却恢复/新增的渠道能重新进入轮转
-    const wkey = '__w_' + rid;
-    const prev = Array.isArray(pools[wkey]) ? pools[wkey] : [];
-    const w = pool.map(m => {
-      const old = prev.find(x => x.provider.id === m.provider.id);
-      return old ? { ...m, current: old.current } : { ...m, current: 0 };
-    });
-    pools[wkey] = w;
-    return pickWeighted(w) || pool[0];
-  }
-  // round_robin:按会话数轮转,新会话依次落到不同渠道
-  const idx = (pools[rid]++) % pool.length;
-  return pool[idx];
-}
-
-// 拿到本会话该走的渠道:已有绑定且渠道仍可用 → 复用(粘性);否则挑一个并绑定
-// fallbackStrategy 仅供日志兜底无规则对象时使用(default 路由也能带上配置的策略)
-function resolveSessionTarget(rule, members, key, label, kind, app = 'claude', fallbackStrategy) {
-  const effectiveRule = rule || { id: 'default', strategy: fallbackStrategy };
-  pruneSessions();
-  const now = Date.now();
-  const bound = sessions.get(key);
-  const touch = () => { bound.lastUsed = now; applyLabel(bound, label); };
-  // 槽位请求(别名 mixr-*)只代表"这一条请求"照槽位表走,不代表对话换了渠道:
-  // 手动钉定不该劫持它,否则会把槽位渠道的落点模型发给被钉定的那个渠道(400 或记到错账号)
-  const slotRequest = String((rule && rule.id) || '').startsWith('slot:');
-  if (bound) {
-    // 手动钉定压过策略:哪怕这个渠道不在池里也照走——钉定的意义就是"这个对话我要它走这里"
-    if (bound.pinned && !slotRequest) {
-      const p = storeOf(app).find(x => x.id === bound.providerId);
-      if (p && p.enabled !== false && !inCooldown(bound.providerId)) {
-        touch();
-        return { member: { provider: p, model: bound.model || (rule && rule.model) || '', weight: 1 }, sticky: true, rebind: false };
-      }
-    }
-    const m = members.find(x => x.provider.id === bound.providerId);
-    if (m && providerEligible(bound.providerId)) {
-      touch();
-      return { member: m, sticky: true, rebind: false };
-    }
-  }
-  const picked = pickMember(effectiveRule, members, key);
-  return { member: picked, sticky: !!bound, rebind: true };
-}
-
-const sessionEntry = (key, kind, members, label, app = 'claude') => {
-  let s = sessions.get(key);
-  if (!s) {
-    s = { app, providerId: '', model: '', ruleId: '', label: label || '', kind, created: Date.now(), lastUsed: Date.now(), reqs: 0, inTok: 0, outTok: 0, pinned: false };
-    sessions.set(key, s);
-  }
-  if (kind && s.kind !== kind) s.kind = kind;
-  if (!s.app) s.app = app;
-  applyLabel(s, label);
-  return s;
-};
+const sessionEntry = (key, kind, members, label, app = 'claude') => sess.entry(key, kind, label, app);
 
 loadSessions();
 
 // 控制台用:当前活跃会话一览(不含任何密钥;key 只给短 id 便于对照日志)
-function sessionList() {
-  pruneSessions();
-  const out = [];
-  for (const [k, v] of sessions) {
-    const p = v.providerId ? findProvider(v.providerId) : null;
-    out.push({ key: k, short: sessionKeyOf(k), app: v.app || 'claude', kind: v.kind || '', label: v.label || '',
-      provider: v.providerId || '', provider_name: p ? p.name : '', model: v.model || '',
-      rule: v.ruleId || '', reqs: v.reqs || 0, inTok: v.inTok || 0, outTok: v.outTok || 0,
-      created: v.created || 0, lastUsed: v.lastUsed || 0, pinned: !!v.pinned,
-      cooldown: !!v.providerId && inCooldown(v.providerId) });
-  }
-  return out.sort((a, b) => (b.lastUsed || 0) - (a.lastUsed || 0));
-}
+const sessionList = () => sess.list({ findProvider, short: sessionKeyOf });
 
 // ---------------------------------------------------------------- 请求日志
 const ring = [];
@@ -801,103 +500,19 @@ function todayStats() {
   return { reqs, inTok, outTok };
 }
 
-// 内容分流(when.body)的匹配文本:system/instructions + 最后一条消息。
-// 不用整包 body——历史每轮重发,对话里出现过的短语会永久劫持路由(实测:一条引用了规则原文的
-// 子代理报告进来后,主槽请求全部被判给内容分流规则)。压缩类请求的指令就在最后一条消息里。
-function bodyRouteText(body) {
-  const b = body && typeof body === 'object' ? body : {};
-  const parts = [];
-  const sys = b.system ?? b.instructions;
-  if (typeof sys === 'string') parts.push(sys);
-  else if (Array.isArray(sys)) {
-    for (const x of sys) {
-      if (typeof x === 'string') parts.push(x);
-      else if (x && x.type === 'text') parts.push(x.text || '');
-    }
-  }
-  // Responses 形状的 input 可以是字符串(等价于单条 user 消息),也可以是数组。
-  // 以前只认数组,字符串形状的合法请求拿到空匹配文本、静默落到默认渠道——
-  // 同一句话写成数组就能命中内容分流。两种形状现在一视同仁。
-  const msgs = Array.isArray(b.messages) ? b.messages
-    : (Array.isArray(b.input) ? b.input : (typeof b.input === 'string' && b.input ? [{ role: 'user', content: b.input }] : []));
-  const last = msgs.length ? msgs[msgs.length - 1] : null;
-  if (last && typeof last === 'object') {
-    const c = last.content ?? last.text ?? '';
-    parts.push(typeof c === 'string' ? c : JSON.stringify(c));
-  }
-  // 压缩指令拼在最后一条 user 消息里,其后可能还挂着 system 通告(如 ToolSearch 工具清单)——
-  // 实测 2.1.270 每条主链请求末尾都带 system 通告,只看数组末尾会漏掉全部真实 Claude Code 请求。
-  // 补上最后一条 user 消息;历史消息依旧不进匹配文本,防劫持边界不变。
-  let lastUser = null;
-  for (let i = msgs.length - 1; i >= 0; i--) {
-    if (msgs[i] && msgs[i].role === 'user') { lastUser = msgs[i]; break; }
-  }
-  if (lastUser && lastUser !== last) {
-    const c = lastUser.content ?? lastUser.text ?? '';
-    parts.push(typeof c === 'string' ? c : JSON.stringify(c));
-  }
-  return parts.join('\n');
-}
-
+// 内容分流(when.body)的匹配文本由 lib/session/identity.js 的 bodyRouteText 提供
+// (只看 system/instructions + 最后一条消息,历史不进匹配文本)
 // ---------------------------------------------------------------- 路由解析
 // match 为请求模型名的子串,逗号分隔多个,大小写不敏感
 // 先按 priority 降序(同值保持数组顺序),命中首个启用且满足 when 的规则
 // 路由目标来自哪一组由端点决定:Anthropic 端点取 Claude 组,OpenAI 端点取 Codex 组
-function matchWhen(rule, ctx) {
-  const w = (rule && rule.when) || {};
-  for (const field of ['session', 'ua', 'token', 'body']) {
-    const want = String(w[field] || '').trim().toLowerCase();
-    if (!want) continue;
-    // body 只在真有规则要匹配时才由调用方拼出来(压缩这类请求体可以到上百 KB)
-    const have = field === 'body'
-      ? (typeof ctx.bodyText === 'function' ? ctx.bodyText() : '')
-      : (ctx && ctx[field]) || '';
-    if (!String(have).toLowerCase().includes(want)) return false;
-  }
-  return true;
-}
-function resolveRoute(modelIn, ctx = {}, app = 'claude') {
-  const m = String(modelIn || '').toLowerCase();
-  const order = routes.rules
-    .map((r, i) => ({ r, i }))
-    .sort((a, b) => ((Number(b.r.priority) || 0) - (Number(a.r.priority) || 0)) || (a.i - b.i));
-  // 内容分流:带 when.body 的规则按请求内容命中,先于槽位别名与普通规则评估。
-  // 同一个模型名底下可能干着不同的事(Claude Code 的压缩请求走的还是主模型别名),
-  // 只有请求体认得出来;match 留空 = 不限模型。
-  for (const { r } of order) {
-    if (!r.enabled || !String((r.when && r.when.body) || '').trim()) continue;
-    if (!ruleBelongsToApp(r, app)) continue;
-    if (!matchWhen(r, ctx)) continue;
-    const hits = String(r.match || '').split(',').map(s => s.trim().toLowerCase()).filter(Boolean);
-    if (hits.length && !hits.some(h => m.includes(h))) continue;
-    const members = poolMembers(r, app);
-    return { rule: r, members, content: true, ghosts: ghostRefs(r),
-      provider: members.length ? members[0].provider : null,
-      model: (members.length ? members[0].model : r.model) || modelIn, strategy: strategyOf(r) };
-  }
-  // 槽位别名精确匹配,优先于一切规则(客户端槽位 env 写的就是别名,不能被子串规则截胡)
-  const slot = resolveSlot(app, modelIn);
-  if (slot) {
-    const members = poolMembers(slot.rule, app);
-    return { rule: slot.rule, members, slot: slot.name, ghosts: ghostRefs(slot.rule),
-      provider: members.length ? members[0].provider : null,
-      model: (members.length ? members[0].model : slot.model) || modelIn, strategy: 'round_robin' };
-  }
-  for (const { r } of order) {
-    if (!r.enabled) continue;
-    const hits = String(r.match || '').split(',').map(s => s.trim().toLowerCase()).filter(Boolean);
-    if (!hits.length || !hits.some(h => m.includes(h))) continue;
-    if (!ruleBelongsToApp(r, app)) continue;
-    if (!matchWhen(r, ctx)) continue;
-    const members = poolMembers(r, app);
-    return { rule: r, members, ghosts: ghostRefs(r), provider: members.length ? members[0].provider : null,
-      model: (members.length ? members[0].model : r.model) || modelIn, strategy: strategyOf(r) };
-  }
-  const d = routes.default || {};
-  const members = poolMembers(d, app);
-  return { rule: null, members, ghosts: ghostRefs(d), provider: members.length ? members[0].provider : null,
-    model: (members.length ? members[0].model : d.model) || modelIn, strategy: strategyOf(d) };
-}
+// 具体匹配顺序与返回形状见 lib/routing/resolve.js
+const matchWhen = rulesLib.matchWhen;
+const resolveRoute = createResolver({
+  getRoutes: () => routes, storeOf: app => storeOf(app),
+  resolveSlot: (app, modelIn) => resolveSlot(app, modelIn),
+  findProvider, providerApp,
+});
 
 // 目标模型带 [1M] 后缀 → 去掉后缀并追加 1M beta 头
 function applyModel(targetModel, headers) {
@@ -926,26 +541,11 @@ function openaiError(res, status, type, message) {
 const protoError = (res, app, status, type, message) =>
   app === 'codex' ? openaiError(res, status, type, message) : anthropicError(res, status, type, message);
 
-// HTTP 头只允许 latin-1:渠道名等注入头之前消洗掉非 ASCII,避免 ERR_INVALID_CHAR 打崩进程
-// 头部值消洗:去掉非可见 ASCII,并**截断**。
-// 截断不是洁癖:这些值会原样进响应头(x-mixrouter-model / -session / -provider),
-// 而模型名和会话 id 都是客户端说了算的。几十 KB 的模型名会让响应头越过 Node 的
-// 16KB 上限,客户端拿到的是 HPE_HEADER_OVERFLOW 这种协议级报错——连一个 HTTP 状态码
-// 都看不到,比 "模型名太长" 难查得多。256 对 UA / 模型名 / 渠道名都足够宽裕。
-const safeHeader = s => String(s ?? '').replace(/[^\x20-\x7E]/g, '').trim().slice(0, 256);
-
-// base_url 必须是合法 http(s) URL;坏值存进库会埋雷到首次转发才炸
-function validBaseUrl(u) {
-  try {
-    const x = new URL(String(u));
-    if (x.protocol !== 'http:' && x.protocol !== 'https:') return false;
-    // URL 里带 user:pass 时必须拒绝:转发只用 hostname,凭据会被**静默丢弃**,
-    // 用户以为凭据写进去了、实际请求一个字节都没带,只拿到 401 却看不出原因。
-    // 凭据该填在渠道的 API Key 字段里(那才是会进 Authorization/x-api-key 的地方)
-    if (x.username || x.password) return false;
-    return true;
-  } catch { return false; }
-}
+// HTTP 头值消洗与 base_url 校验见 lib/routing/headers.js(与上游转发共用的纯函数)
+const safeHeader = headersLib.safeHeader;
+const authHeaderValue = headersLib.authHeaderValue;
+const hasCtlChar = headersLib.hasCtlChar;
+const validBaseUrl = headersLib.validBaseUrl;
 
 // 从 SSE/JSON 响应文本里尽力抠 usage(输入来自 message_start,输出来自 message_delta)
 function extractUsage(text) {
@@ -1190,27 +790,12 @@ function streamChatAsResponses(cres, res, model, onUsage, extraHeaders) {
 
 // ---------------------------------------------------------------- 代理服务
 // 端点 → 客户端组与协议:Claude 组说 Anthropic,Codex 组说 OpenAI
-const ENDPOINTS = [
-  { re: /^\/v1\/messages\/?$/, app: 'claude', kind: 'messages', path: '/v1/messages' },
-  { re: /^\/v1\/messages\/count_tokens\/?$/, app: 'claude', kind: 'count_tokens', path: '/v1/messages/count_tokens' },
-  { re: /^\/v1\/responses\/?$/, app: 'codex', kind: 'responses', path: '/v1/responses' },
-  { re: /^\/v1\/chat\/completions\/?$/, app: 'codex', kind: 'chat/completions', path: '/v1/chat/completions' },
-];
-function classifyProxyRequest(req) {
-  const p = String(req.url || '').split('?')[0];
-  for (const e of ENDPOINTS) if (e.re.test(p)) return e;
-  return null;
-}
-// 本渠道对这次请求该说哪种协议:Claude 组默认 Anthropic,标了 wire_api='responses' 或
-// 'chat' 的渠道(只挂 Codex/OpenAI 型通道的模型,如 anyrouter 的 gpt-6-astra、tokenrhythm
-// 的 glm-5.3-flash)由代理现场翻译;Codex 组按渠道的 wire_api(都是 responses:原样转发;
-// chat:只开 completions 的网关,由代理现场翻译)
-const wireOf = (provider, app) => app === 'claude'
-  ? (provider.wire_api === 'responses' || provider.wire_api === 'chat' ? provider.wire_api : 'anthropic')
-  : (provider.wire_api === 'chat' ? 'chat' : 'responses');
-const upstreamPathOf = (wire, ep) => wire === 'anthropic' ? ep.path : (wire === 'chat' ? '/v1/chat/completions' : '/v1/responses');
-// Channel bases may already end in /v1. Keep custom prefixes, append the version once.
-const joinUpstreamPath = (pathname, endpoint) => pathname.replace(/\/+$/, '').replace(/\/v1$/, '') + endpoint;
+// 端点识别与协议→上游路径换算见 lib/routing/endpoints.js
+const ENDPOINTS = endpoints.ENDPOINTS;
+const classifyProxyRequest = endpoints.classifyProxyRequest;
+const wireOf = endpoints.wireOf;
+const upstreamPathOf = endpoints.upstreamPathOf;
+const joinUpstreamPath = endpoints.joinUpstreamPath;
 
 // GET /v1/models:只读清单(Codex 组渠道的模型 + 路由目标模型 + Codex 槽位别名),给会探模型的客户端用
 function modelList() {
@@ -1497,6 +1082,16 @@ function proxyHandler(req, res) {
       const headers = wire === 'anthropic' ? buildUpstreamHeaders(provider, req) : buildOpenAiHeaders(provider, req, upstreamStream);
       // [1M] 后缀与 beta 头只对 Anthropic 上游有意义;Responses 上游收的是裸名
       const model = wire === 'anthropic' ? applyModel(member.model || modelIn, headers) : wireResponses.stripModelSuffix(member.model || modelIn);
+      // 槽位级工具剥离(见 lib/tool-filter.js):命中槽位配了 dropTools 就从**出站 body**里
+      // 删掉这些工具。位置必须在 outBody 之前——五种 wire 分支共用同一个 body,这里删一次
+      // 就全覆盖;放到各分支里写就要写五遍,漏一处就是"某条线上主链还有 Bash"。
+      // body 是整条请求共用的对象,failover 复用同一对象:apply 是幂等的,第二轮返回 0,
+      // entry.tools_dropped 不会被重复计数(只记第一次真删掉的数量)。
+      const slotCfg = resolved.slot ? ((slotMap.claude || {})[resolved.slot] || null) : null;
+      if (slotCfg && Array.isArray(slotCfg.dropTools) && slotCfg.dropTools.length) {
+        const dropped = toolFilter.apply(body, slotCfg.dropTools);
+        if (dropped) entry.tools_dropped = (entry.tools_dropped || 0) + dropped;
+      }
       // prompt_cache_key 的渠道亲和(new-api 系)只对 responses 线有意义,chat 线没有这个概念
       const convKey = conv && wire === 'responses' ? convCacheKey(sessKey, provider.id, convCacheGen(sessKey, provider.id)) : '';
       // 转换线的诊断计数:客户端到底把 thinking 回传了没有。deepseek 系 responses 上游要求
@@ -2416,17 +2011,25 @@ function testProviderUpstream(p, u) {
     });
   }
   // claude(Anthropic 系):最小 messages 请求(路径复用 joinUpstreamPath,base_url 带 /v1 不会拼成 /v1/v1)
-  const model = applyModel(p.models[0] || 'claude-opus-5', {});
+  //
+  // headers 必须**先建好再交给 applyModel**:它把 [1m] 后缀换成 anthropic-beta 头是写进
+  // 传入对象的,早先这里传的是字面量 {},改完即丢——探活发出去的是"裸模型名 + 无 beta 头",
+  // 而声明了 1m 的上游(anyrouter 的 claude-fable-5-1)对这种请求一律回 400「请启用 1m 上下文
+  // 后重试」。于是渠道明明能跑真实流量,卡片上却永远挂着那次失败。转发链路(见 applyModel 的
+  // 另一处调用)不存在这个问题。
+  const headers = { 'Content-Type': 'application/json',
+    'x-api-key': p.api_key, 'Authorization': 'Bearer ' + p.api_key,
+    'User-Agent': DEFAULT_UA, 'anthropic-version': '2023-06-01' };
+  const model = applyModel(p.models[0] || 'claude-opus-5', headers);
   const body = JSON.stringify({ model, max_tokens: 1, messages: [{ role: 'user', content: 'ping' }] });
+  headers['Content-Length'] = Buffer.byteLength(body);
   return new Promise(resolve => {
     const transport = u.protocol === 'https:' ? https : http;
     const creq = transport.request({
       protocol: u.protocol, hostname: u.hostname, port: u.port || (u.protocol === 'https:' ? 443 : 80),
       path: joinUpstreamPath(u.pathname, '/v1/messages'), method: 'POST', timeout: TEST_TIMEOUT_MS,
       agent: upstreamAgent(u.protocol),
-      headers: { 'Content-Type': 'application/json', 'Content-Length': Buffer.byteLength(body),
-        'x-api-key': p.api_key, 'Authorization': 'Bearer ' + p.api_key,
-        'User-Agent': DEFAULT_UA, 'anthropic-version': '2023-06-01' },
+      headers,
     }, cres => {
       const cs = []; cres.on('data', c => { if (cs.length < 64) cs.push(c); });
       cres.on('end', () => resolve({ ok: cres.statusCode >= 200 && cres.statusCode < 300, status: cres.statusCode,
@@ -2458,16 +2061,7 @@ function publicProvider(p) {
     active_key: ring.some(k => k.id === p.active_key) ? p.active_key : ((ring[0] || {}).id || '') };
 }
 
-// 凭据能不能安全地放进 HTTP 头。换行/回车不只是"看着别扭":Node 的 transport.request 会
-// **同步**抛 ERR_INVALID_CHAR,而那一抛发生在 tryCandidate 里、任何 try 之外——这一次请求
-// 就此消失:不写日志、不还熔断名额、客户端干等到自己的超时。CRLF 还会顺带把后面的内容
-// 变成额外的上游请求头(凭据注入)。控制台写入时拦一道,转发时再兜一道。
-function authHeaderValue(v) {
-  const s = String(v == null ? '' : v);
-  // eslint-disable-next-line no-control-regex
-  return /[\x00-\x1F\x7F]/.test(s) ? s.replace(/[\x00-\x1F\x7F]/g, '') : s;
-}
-const hasCtlChar = v => /[\x00-\x1F\x7F]/.test(String(v == null ? '' : v));
+// authHeaderValue / hasCtlChar 已在文件头部从 lib/routing/headers.js 引入(同实现同文案)
 
 // 控制台写接口的类型闸门。以前大量字段直接 String(b.x):对象会变成 "[object Object]"
 // 存进配置(models 就真被存成 ["[object Object]"])、数组会被当成字符串、数字/对象塞进
@@ -2566,12 +2160,12 @@ function apiHandler(req, res) {
     if (req.method === 'GET' && p === '/api/state') {
       return send(200, {
         version: VERSION, proxy_port: PROXY_PORT, ui_port: UI_PORT,
-        uptime_s: Math.floor(process.uptime()), pid: process.pid,
+        uptime_s: Math.floor(process.uptime()), pid: process.pid, code_revision: CODE_REVISION,
         stats: todayStats(),
         providers: { claude: store.claude.map(publicProvider), codex: store.codex.map(publicProvider) },
         current, live: liveState(), routes, slots: slotsPublic(),
         sessions: sessionList(),
-        cooldowns: Object.entries(cooldowns).map(([id, until]) => ({ provider: id, until, name: (findProvider(id) || {}).name || id })),
+        cooldowns: Object.entries(sess.cooldowns).map(([id, until]) => ({ provider: id, until, name: (findProvider(id) || {}).name || id })),
         session_ttl_min: Math.round(SESSION_TTL_MS / 60000), cooldown_s: Math.round(COOLDOWN_MS / 1000),
         router: { id: ROUTER_ID, url: ROUTER_URL, token: ROUTER_TOKEN,
           claude_base: ROUTER_URL, codex_base: ROUTER_URL + '/v1', zcode_base: ROUTER_URL,
@@ -2836,13 +2430,13 @@ function apiHandler(req, res) {
       return send(200, { sessions: sessionList() });
     }
     if (req.method === 'DELETE' && p === '/api/sessions') {
-      sessions.clear(); saveSessionsSoon();
+      sess.sessions.clear(); saveSessionsSoon();
       return send(200, { ok: true, cleared: true });
     }
     let ms = p.match(/^\/api\/sessions\/([^/]+)\/pin$/);
     if (req.method === 'POST' && ms) {
       const key = decodeURIComponent(ms[1]);
-      const s = sessions.get(key);
+      const s = sess.sessions.get(key);
       if (!s) return send(404, { error: '会话不存在(可能已过期)' });
       const b = await readObject();
       const id = String(b.provider || '');
@@ -2854,7 +2448,7 @@ function apiHandler(req, res) {
         s.providerId = id;
         s.pinned = true;
         if (b.model !== undefined) s.model = String(b.model || '');
-        delete cooldowns[id]; // 手动指定即视为"这个渠道我要用",清掉冷却
+        delete sess.cooldowns[id]; // 手动指定即视为"这个渠道我要用",清掉冷却
       } else {
         s.pinned = false; // 置空 = 解除钉定,下次请求重新按策略分配
         s.providerId = '';
@@ -2865,8 +2459,8 @@ function apiHandler(req, res) {
     ms = p.match(/^\/api\/sessions\/([^/]+)$/);
     if (req.method === 'DELETE' && ms) {
       const key = decodeURIComponent(ms[1]);
-      if (!sessions.has(key)) return send(404, { error: '会话不存在(可能已过期)' });
-      sessions.delete(key); saveSessionsSoon();
+      if (!sess.sessions.has(key)) return send(404, { error: '会话不存在(可能已过期)' });
+      sess.sessions.delete(key); saveSessionsSoon();
       return send(200, { ok: true });
     }
 
@@ -2899,7 +2493,7 @@ function apiHandler(req, res) {
       }
       routes = next;
       saveRoutes();
-      pools = {}; // 规则变了,轮转游标作废
+      sess.resetPools(); // 规则变了,轮转游标作废
       return send(200, { ok: true });
     }
 
@@ -2920,9 +2514,18 @@ function apiHandler(req, res) {
         if (!zcodeConfig.isObject(patch)) continue;
         for (const [name, val] of Object.entries(patch)) {
           if (val === null) { delete slotMap[app][name]; continue; }
-          slotMap[app][name] = app === 'claude'
-            ? { provider: val.provider, model: String(val.model || '').trim() }
-            : { provider: val.provider };
+          if (app === 'claude') {
+            // dropTools 是**部分更新**:这一轮没带就保留已有值。写成无条件赋值会把用户
+            // 在控制台改 provider/model 时的剥离规则一起抹掉——剥离静默失效,主链又拿到 Bash。
+            const prev = slotMap[app][name] || {};
+            const next = { provider: val.provider, model: String(val.model || '').trim() };
+            const drop = val.dropTools === undefined ? prev.dropTools
+              : (val.dropTools || []).map(x => String(x).trim()).filter(Boolean);
+            if (drop && drop.length) next.dropTools = drop;
+            slotMap[app][name] = next;
+          } else {
+            slotMap[app][name] = { provider: val.provider };
+          }
         }
       }
       saveSlots();
@@ -3008,15 +2611,15 @@ module.exports = {
     get store() { return store; }, set store(v) { store = v; },
     get routes() { return routes; }, set routes(v) { routes = v; },
     get current() { return current; }, set current(v) { current = v; },
-    get sessions() { return sessions; }, set sessions(v) { sessions = v; },
-    get cooldowns() { return cooldowns; }, set cooldowns(v) { cooldowns = v; },
+    get sessions() { return sess.sessions; }, set sessions(v) { sess.sessions = v; },
+    get cooldowns() { return sess.cooldowns; }, set cooldowns(v) { sess.cooldowns = v; },
     get slotMap() { return slotMap; }, set slotMap(v) { slotMap = v; },
-    resetPools() { pools = {}; },
+    resetPools() { sess.resetPools(); },
     resetHealth() { health.clear(); },
     bindSession(key, providerId, extra = {}) {
-      sessions.set(key, { providerId, model: '', ruleId: '', label: '', kind: 'header',
+      sess.sessions.set(key, { providerId, model: '', ruleId: '', label: '', kind: 'header',
         created: Date.now(), lastUsed: Date.now(), reqs: 0, inTok: 0, outTok: 0, pinned: false, ...extra });
-      return sessions.get(key);
+      return sess.sessions.get(key);
     },
   },
 };
