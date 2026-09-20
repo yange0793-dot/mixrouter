@@ -29,7 +29,7 @@
 ```
 ~/mixrouter/
 ├── mixrouter.js              # 核心:零依赖 Node 单进程(代理 + 控制台 API)
-├── mixctl                    # 管理命令(含 sessions / slots / route)
+├── mixctl                    # 管理命令(含 sessions / slots / route / explain)
 ├── public/index.html         # Web 控制台(渠道 / 路由 / 槽位 / 会话 / 请求日志)
 ├── providers.json            # 渠道(含 key,0600,勿提交;模板见 providers.example.json)
 ├── routes.json               # 路由规则(本地运行时状态,勿提交;模板见 routes.example.json)
@@ -51,7 +51,7 @@
 ```bash
 npm start                     # 或 ./mixctl start(后台常驻 + .run/mixrouter.pid)
 ./mixctl stop
-./mixctl status|ls|sessions|slots|split <主渠道ID> <主模型> <子代理渠道ID> <子代理模型> [--apply]|logs [n]|route <claude|codex|zcode> [--slots]|open
+./mixctl status|ls|sessions|slots|explain <claude|codex> <model> [--kind <kind>] [--session <完整会话键>] [--json]|split <主渠道ID> <主模型> <子代理渠道ID> <子代理模型> [--apply]|logs [n]|route <claude|codex|zcode> [--slots]|open
 ```
 
 - **代理端口 8787**,按端点自动分派到对应渠道组:
@@ -369,6 +369,45 @@ Codex 只说 `/v1/responses`(0.153 起 `wire_api = "chat"` 已被上游客户端
   Claude 通路客户端未带 UA 时兜底 `claude-cli/…`,Codex 通路兜底 `codex_cli_rs/…`
   (agentrouter 一类网关校验 UA 形态,裸 curl 会 401)。
 
+## 只读路由诊断(explain / routing preview)
+
+"这条请求会走哪条规则、落到哪个渠道、为什么"——`mixctl explain` 与 `POST /api/routing/preview`
+回答这一问题,二者共用同一份解释器,输出同构。它**复用真实 resolver**(`createResolver` 的 trace 回调),
+不另写一套匹配算法,所以不会出现"预览说一套、实跑另一套"。
+
+```bash
+./mixctl explain claude claude-opus-5                      # 自然语言摘要
+./mixctl explain codex gpt-5 --kind chat/completions       # 指定端点类型
+./mixctl explain claude claude-opus-5 --session cc:完整会话键  # 让预览带上已有粘性/钉定
+./mixctl explain claude claude-opus-5 --json               # 结构化输出,失败时也输出可解析对象且 exit 1
+./mixctl explain --input body.json                         # 输入对象从文件读;文件名写 - 则读 stdin
+echo '{"app":"claude","model":"m","context":{"bodyText":"…"}}' | ./mixctl explain --input -
+```
+
+`--input` 与位置参数、`--kind`、`--session` 互斥;两种形态都不接受在 argv 里明文写凭据
+(客户端 token 只属于请求体,不属于命令行——`ps` 能看到别人的 argv)。
+
+**边界(这三点最容易被误读)**
+
+- **只解释当前快照,不是承诺**。首选渠道是"此刻这条请求会落到哪",不保证上游成功,也不代表重试之后的落点。
+  `model` 为空表示透传请求模型,不是最终 wire 模型。`random` 策略在多个可选成员时**只给候选、不预测**
+  (预览不取随机数);`round_robin`/`weighted` 给的是"当前游标/余量下的下一位",预览**不消耗**它们。
+- **零副作用**。不写日志、不建会话、不动冷却或熔断计数、不发上游请求、不改槽位与游标。
+  已有会话粘性与 `least_used` 计数都在**副本**上按真实的 TTL/容量淘汰规则重算,原会话表一个字节不动。
+- **不回显敏感内容**。渠道字段走白名单(`id/name/model/models/wire_api/ua/enabled/slots`),
+  `base_url`、`api_key`、`keys`、`active_key`、请求头原文一律不出现在结果里;输入的 token/bodyText
+  只回显"有没有"与长度。`when.token` 只回显 `{present,len}`(它是匹配凭据的子串,原文可能就是你的一段 Key)。
+  各类展示数组有长度上限,触顶会在 `warnings` 与 `limits.arrays` 里注明**省略了多少**,不静默截断,
+  也不会用全空数组冒充"已经脱敏"。
+
+错误分型与实跑对齐:`provider_disabled` / `wire_api_mismatch` / `no_route` 三个码分别映射到实跑
+`protoError` 的 `provider_disabled_error` / `wire_api_mismatch_error` / `no_route_error`。
+`bad_app` / `bad_model` / `kind_app_mismatch` 是**预览专有**码,实跑里构造不出对应路径,故不加 `_error` 后缀
+(硬造后缀等于假装对齐)。失败结果同样带 `warnings` 与 `limits`,不会因为 `ok:false` 就把诊断信息丢掉。
+
+`POST /api/routing/preview` 与其它控制台 API 走同一道闸门:JSON 对象校验、体积上限、跨站检查;
+请用 POST 携带上下文。它**不读** `/api/state`、不列/剪枝/保存会话、不写日志、不访问上游。
+
 ## 导入渠道(待用户确认后再执行)
 
 ```bash
@@ -381,7 +420,7 @@ AgentRouter copy 默认停用)。providers.json 含明文 key,权限 0600,已被
 ## 已验证
 
 - **自动化测试**（`npm test` → `scripts/run-tests.js`，Node ≥ 18）：
-  本地 2026-09-19 在 Node v24.18.0 上运行 405 项全部通过，离线验收 18/18 通过。
+  本地 2026-09-20 在 Node v24.18.0 上运行 686 项全部通过，离线验收 18/18 通过。
   CI 配置 Node 18/22/24 矩阵，Release 也先跑测试与离线验收；本轮修改尚未推送到 GitHub。
   - 纯函数:模型改写与 `[1M]` beta 头合并、header 消洗、SSE/JSON usage 抽取(三种协议)、key 脱敏、
     TOML 转义、路由解析(优先级/停用/默认兜底/分组)、会话身份识别(Claude 三级 + Codex 四级)、

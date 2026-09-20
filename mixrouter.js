@@ -38,6 +38,7 @@ const rulesLib = require('./lib/routing/rules');
 const strategyLib = require('./lib/routing/strategy');
 const poolLib = require('./lib/routing/pool');
 const { createResolver } = require('./lib/routing/resolve');
+const { createExplainer } = require('./lib/routing/explain');
 const { createSessionStore } = require('./lib/routing/sessions');
 const wireOpenai = require('./lib/wire-openai-bridge');
 const identity = require('./lib/session/identity');
@@ -537,6 +538,16 @@ const resolveRoute = createResolver({
   getRoutes: () => routes, storeOf: app => storeOf(app),
   resolveSlot: (app, modelIn) => resolveSlot(app, modelIn),
   findProvider, providerApp,
+});
+// 诊断只读装配:不经 /api/state、sessionList 或任何会剪枝/落盘的会话入口。
+const explainRoute = createExplainer({
+  getRoutes: () => routes, storeOf: app => storeOf(app),
+  resolveSlot: (app, modelIn) => resolveSlot(app, modelIn), findProvider, providerApp,
+  slotExists: (app, modelIn) => Object.keys(slotMap[app] || {})
+    .some(name => slotAlias(app, name) === String(modelIn || '').trim().toLowerCase()),
+  listPools: () => sess.pools, inCooldown, healthEligible: id => health.eligible(id),
+  sessionSnapshot: () => ({ bindings: sess.sessions, now: Date.now(), ttlMs: SESSION_TTL_MS, max: SESSION_MAX }),
+  uiPort: UI_PORT,
 });
 
 // 目标模型带 [1M] 后缀 → 去掉后缀并追加 1M beta 头
@@ -2018,6 +2029,11 @@ function apiHandler(req, res) {
   };
 
   Promise.resolve().then(async () => {
+    // ---- 路由预览(POST 只为携带上下文,仍过 readObject 与跨站闸门)
+    if (req.method === 'POST' && p === '/api/routing/preview') {
+      const result = explainRoute(await readObject());
+      return send(result.ok ? 200 : result.error.httpStatus, result);
+    }
     // ---- 状态
     if (req.method === 'GET' && p === '/api/state') {
       return send(200, {
@@ -2447,6 +2463,8 @@ if (require.main === module) {
 // 供测试与脚本复用;store/routes/current 经 _state 存取以保持闭包绑定
 module.exports = {
   VERSION, proxyHandler, apiHandler, listen,
+  // 新增只读诊断导出;resolveRoute 与真实请求的选择入口保持不变。
+  explainRoute,
   resolveRoute, applyModel, safeHeader, extractUsage, maskKey, tomlStr, validBaseUrl,
   switchClaude, switchCodex, switchClaudeRouter, switchCodexRouter, switchRouter,
   switchZcode, switchZcodeRouter, zcodeSpec, zcodeRouterSpec, liveZcodeState, joinUpstreamPath,
