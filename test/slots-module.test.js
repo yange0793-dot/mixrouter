@@ -246,8 +246,28 @@ test('claudeSplitPatch:给了 main → 六个槽全指向该主槽', () => {
   assert.deepEqual(Object.keys(p).sort(), [...CLAUDE_SLOTS].sort());
   assert.deepEqual(p.main, { provider: 'pa', model: 'm-main' });
   assert.deepEqual(p.subagent, { provider: 'pb', model: 'x' });
-  assert.deepEqual(p.opus, p.main, '非 subagent 槽全部跟 main');
-  assert.deepEqual(p.haiku, p.main);
+  assert.deepEqual(p.opus, p.main, '非 subagent 槽跟 main');
+  // ⚠ haiku **不**等于 p.main:它原有 dropTools 会被保留(2026-09-20 起)。
+  // 整体替换会把用户配好的剥离规则静默抹掉——打上去才发现工具没剥,所以要分开断言。
+  assert.deepEqual(p.haiku, { ...p.main, dropTools: ['Bash', 'mcp__*'] },
+    'haiku 跟 main 的 provider/model,但保留自己原有的 dropTools');
+  assert.deepEqual(Object.keys(p).filter(n => p[n].dropTools), ['haiku'],
+    '只有原本配了 dropTools 的槽带它,别的槽不许凭空长出来');
+});
+
+test('claudeSplitPatch:换主槽时保留各槽原有备池,但换了落点模型就丢弃', () => {
+  const t = T();
+  const pool = [{ provider: 'pb', model: 'm-main' }];
+  const base = { claude: { ...MAP().claude, opus: { provider: 'pa', model: 'm-first', pool, strategy: 'priority' } }, codex: {} };
+  // 落点模型没变 → 备池与策略都保留(整体替换会让备池静默消失,402 时才发现)
+  const same = t.claudeSplitPatch(base, { main: { provider: 'pa', model: 'm-first' }, subagent: { provider: 'pb', model: 'x' } });
+  assert.deepEqual(same.opus.pool, pool, '同落点模型时备池必须保留');
+  assert.equal(same.opus.strategy, 'priority', '策略跟着备池一起保留');
+  // 换了落点模型 → 旧备池配的就是别的模型,必须丢弃(否则会拿错模型打备渠道)
+  const changed = t.claudeSplitPatch(base, { main: { provider: 'pa', model: 'm-OTHER' }, subagent: { provider: 'pb', model: 'x' } });
+  assert.equal(changed.opus.pool, undefined, '落点模型变了,旧备池不该跟过来');
+  assert.equal(changed.opus.strategy, undefined);
+  assert.equal(changed.opus.model, 'm-OTHER');
 });
 
 test('claudeSplitPatch:不给 main 时要求现有固定槽已统一,否则报错', () => {
@@ -435,9 +455,18 @@ test('无 I/O:模块不 require 网络/文件模块,不读环境变量', () => {
     assert.equal(new RegExp(`require\\(['"](node:)?${bad}['"]\\)`).test(src), false, `不该 require ${bad}`);
   }
   assert.equal(/process\.env/.test(src), false, '不该读环境变量');
-  // 只允许 require 叶子模块 zcode-config
+  // 只允许 require 叶子模块。白名单**逐项列全**,新增一项必须在这里显式登记:
+  //   zcode-config —— 类型判断工具
+  //   ./strategy   —— 取 STRATEGIES 白名单校验槽位 strategy。它自身**零 require**,
+  //                   是纯函数叶子,不违反本用例要防的"模块偷偷做 I/O"。
+  //                   (2026-09-20 加入:校验收到的 strategy 必须是真策略名,抄一份常量会与真值漂移)
   const reqs = [...src.matchAll(/require\((['"])([^'"]+)\1\)/g)].map(m => m[2]);
-  assert.deepEqual(reqs, ['../zcode-config'], '除 zcode-config 外不应有其它 require');
+  assert.deepEqual(reqs, ['../zcode-config', './strategy'], 'require 清单变了就必须显式登记');
+  // 逐个核白名单里的模块本身也是叶子:否则"间接 I/O"会绕过上面所有断言
+  for (const m of ['../lib/routing/strategy.js']) {
+    const leaf = require('node:fs').readFileSync(require.resolve(m), 'utf8');
+    assert.equal(/require\(/.test(leaf), false, `${m} 必须零 require`);
+  }
 });
 
 test('无 I/O:require 本模块不产生副作用(不抛、导出齐全、无计时器)', () => {

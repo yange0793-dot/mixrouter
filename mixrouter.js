@@ -370,11 +370,16 @@ function flushSessions() { sess.flush(); }
 function saveSessionsSoon() { sess.saveSoon(); }
 function loadSessions() { sess.load(); }
 
-const retryableStatus = status => status === 429 || status >= 500;
+// 渠道级、与本次载荷无关的失败:换一条候选渠道重打可能就好了。
+// 429 限流、5xx 上游故障是老面孔;402 是「这家池子的额度跑干了」
+// (AgentRouter 等聚合站的 Budget pool 按放量窗口计费,窗口外恒 402),
+// 语义上与 429 同类——错峰的另一家渠道此刻可能正好有量,不换就是白等。
+const retryableStatus = status => status === 429 || status === 402 || status >= 500;
 function errorClass(status, code = '') {
   if (code) return ['ECONNREFUSED', 'ENOTFOUND', 'EAI_AGAIN', 'ECONNRESET'].includes(code) ? code.toLowerCase() : 'network_error';
   if (status === 401 || status === 403) return 'authentication';
   if (status === 429) return 'rate_limit';
+  if (status === 402) return 'budget_exhausted';
   if (status >= 500) return 'upstream_server';
   return status >= 400 ? 'upstream_request' : '';
 }
@@ -941,10 +946,10 @@ function proxyHandler(req, res) {
           releaseBreaker('rejected', '', cres.statusCode);
           return tryCandidate(i);
         }
-        // 上游整体性故障(5xx / 限流)时,趁还没给客户端写任何字节重来:
+        // 上游整体性故障(5xx / 限流 / 额度耗尽)时,趁还没给客户端写任何字节重来:
         // 转换场景先在同一个渠道里换一代 prompt_cache_key(坏上游渠道会被亲和钉住),
         // 次数用完再换池里的下一个渠道
-        if ((cres.statusCode >= 500 || cres.statusCode === 429) && ((conv && convRetries < CONV_RETRIES) || i + 1 < ordered.length)) {
+        if (retryableStatus(cres.statusCode) && ((conv && convRetries < CONV_RETRIES) || i + 1 < ordered.length)) {
           done = true;
           cres.resume(); // 排水丢弃,避免占住 socket
           // 这次尝试作废,先拆掉它的看门狗再去打下一个渠道
@@ -2146,6 +2151,14 @@ function apiHandler(req, res) {
             const drop = val.dropTools === undefined ? prev.dropTools
               : (val.dropTools || []).map(x => String(x).trim()).filter(Boolean);
             if (drop && drop.length) next.dropTools = drop;
+            // pool / strategy 同样是部分更新语义:没带就保留,带了 [] 就清空。
+            // 写成无条件赋值会把已配好的备池抹掉——用户以为备池还在,打上去 402 才发现没了。
+            const pool = val.pool === undefined ? prev.pool : (val.pool || []);
+            if (Array.isArray(pool) && pool.length) {
+              next.pool = pool.map(x => (typeof x === 'string' ? { provider: x } : { ...x }));
+            }
+            const strat = val.strategy === undefined ? prev.strategy : val.strategy;
+            if (strat && next.pool) next.strategy = strat;
             slotMap[app][name] = next;
           } else {
             slotMap[app][name] = { provider: val.provider };
