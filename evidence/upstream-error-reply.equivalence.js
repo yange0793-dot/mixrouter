@@ -81,6 +81,7 @@ async function startRouter() {
     stdio: ['ignore', 'pipe', 'pipe'],
   });
   let out = '', err = '';
+  const stderrAfterBanner = { text: '' };
   child.stdout.on('data', c => { out += c; });
   child.stderr.on('data', c => { err += c; });
   const t0 = Date.now();
@@ -90,8 +91,15 @@ async function startRouter() {
   }
   const m = [...out.matchAll(/代理 :(\d+)\(.*?控制台 http:\/\/([\d.]+):(\d+)/g)];
   if (!m.length) throw new Error(`没看到横幅\n${out}\n${err}`);
+  // 横幅到手后 router 再往 stderr 写东西,一律当作**本次取证不可信**并立刻报出来。
+  // 原先 stderr 只在"router 提前退出"那条错误路径里被带出,正常路径直接丢弃 ——
+  // 于是任何被 router 吞掉/降级的异常都成了静默的背景噪声。
+  // 本批踩过的真实形态:`--root` 指向不存在的路径时不是干净报错,而是崩在
+  // startRouter 的裸 'error' 事件上;若它没走到退出分支,这份对照就会拿一份
+  // **没跑起来的树**的摘要去和另一份比,而摘要相同这件事本身看不出任何异常。
+  child.stderr.on('data', c => { stderrAfterBanner.text += c.toString(); });
   const last = m[m.length - 1];
-  return { child, data, proxyPort: Number(last[1]), uiPort: Number(last[3]), root };
+  return { child, data, proxyPort: Number(last[1]), uiPort: Number(last[3]), root, stderrAfterBanner };
 }
 
 const request = (port, opts, body) => new Promise((resolve, reject) => {
@@ -162,5 +170,16 @@ async function main() {
   }
   const digest = crypto.createHash('sha256').update(JSON.stringify(obs, Object.keys(obs[0]).sort())).digest('hex');
   console.log(`\nROOT=${ROOT}\nOBSERVATIONS=${obs.length}\nDIGEST_SHA256=${digest}`);
+  // ⚠ 摘要可比的前提:两次跑必须真的都跑在这棵树上、且 router 没在背后报错。
+  // 摘要只覆盖观测体,所以"同一份坏树跑两次"也会得到相同摘要 —— 那种绿是假的。
+  if (rt.stderrAfterBanner.text.trim()) {
+    console.error(`取证失败:router 在横幅之后往 stderr 写了内容,本次摘要不可信:\n${rt.stderrAfterBanner.text}`);
+    process.exitCode = 1;
+  }
+  const srcSha = require('crypto').createHash('sha256')
+    .update(require('fs').readFileSync(require('path').join(ROOT, 'lib', 'wire-anthropic-translator.js')))
+    .digest('hex').slice(0, 16);
+  console.log(`SRC wire-anthropic-translator.js=${srcSha}`);
+
 }
 main().catch(e => { console.error('取证脚本失败:', e); process.exit(1); });
