@@ -40,6 +40,13 @@ const poolLib = require('./lib/routing/pool');
 const { createResolver } = require('./lib/routing/resolve');
 const { createExplainer } = require('./lib/routing/explain');
 const { createSessionStore } = require('./lib/routing/sessions');
+const slotsLib = require('./lib/routing/slots');
+const { createRequestLog } = require('./lib/observability/request-log');
+// 备份清点(只读)。这里只取 listBackups —— 差异预览(compareWithLive)是 mixctl backups --diff
+// 的事,不往常驻进程里接:控制台要的是"盘上有哪些备份、下一份顶掉谁",不是逐个解析配置正文。
+const { listBackups } = require('./lib/backup/inventory');
+// 备份池目标表**唯一**一份(见该模块文件头:/api/backups 与 mixctl 都从它取,谁都不许自己再列)。
+const { backupTargets } = require('./lib/backup/targets');
 const wireOpenai = require('./lib/wire-openai-bridge');
 const identity = require('./lib/session/identity');
 
@@ -221,6 +228,27 @@ const storeOf = app => (app === 'codex' ? store.codex : store.claude);
 const findProvider = id => store.claude.find(p => p.id === id) || store.codex.find(p => p.id === id) || null;
 const providerApp = id => store.claude.some(p => p.id === id) ? 'claude' : (store.codex.some(p => p.id === id) ? 'codex' : null);
 
+// 日志脱敏用的密钥清单:**每次调用现取**,不缓存、不导出。
+// 必须是"现取"而不是构造时快照 —— store 里的渠道是运行时可变的:控制台新加的渠道、
+// 新加的 key、以及 PUT /api/providers 换上的新 key,都不会进任何启动期快照。
+// 而"新填的 key"恰恰是最容易填错、最容易撞上游 401、也最容易被 401 原文回显进 err 的那一把。
+// 取 p.api_key 与 p.keys[].key 两处(老式单 key 渠道只有前者,多账号渠道两者都有),
+// 顺带把 router token 带上:它同样会被上游当成 Authorization 回显。
+function channelSecrets() {
+  const out = [];
+  for (const list of [store.claude, store.codex]) {
+    for (const p of list || []) {
+      if (!p) continue;
+      if (typeof p.api_key === 'string' && p.api_key) out.push(p.api_key);
+      if (Array.isArray(p.keys)) {
+        for (const k of p.keys) if (k && typeof k.key === 'string' && k.key) out.push(k.key);
+      }
+    }
+  }
+  if (ROUTER_TOKEN) out.push(ROUTER_TOKEN);
+  return out;
+}
+
 // 规则字段:
 //   match    请求模型名子串(逗号分隔多个,大小写不敏感)
 //   provider 单一目标渠道;pool 非空时优先用池(会话粘性分发)
@@ -267,125 +295,31 @@ function reportGhostRoutes() {
 //   Codex 组槽名自拟(如 worker/reviewer),codex exec -m mixr-<槽名> 即可选用。
 // 请求模型名精确等于别名时按槽位分发,优先于一切路由规则;槽位目标不受会话粘性影响
 // (粘性只在同一条规则的池内生效),渠道停用会给出明确的 provider_disabled_error。
-const CLAUDE_SLOTS = ['main', 'opus', 'sonnet', 'fable', 'haiku', 'subagent'];
-const CLAUDE_SLOT_ENV = {
-  main: 'ANTHROPIC_MODEL',
-  opus: 'ANTHROPIC_DEFAULT_OPUS_MODEL',
-  sonnet: 'ANTHROPIC_DEFAULT_SONNET_MODEL',
-  fable: 'ANTHROPIC_DEFAULT_FABLE_MODEL',
-  haiku: 'ANTHROPIC_DEFAULT_HAIKU_MODEL',
-  subagent: 'CLAUDE_CODE_SUBAGENT_MODEL',
-};
-const slotAlias = (app, name) => 'mixr-' + name;
-// 渠道级模型映射(cc-switch 同款):直连「切换」时写入对应 env,值可带 [1M] 能力声明
-const CLAUDE_SLOT_KEYS = ['opus', 'sonnet', 'fable', 'haiku', 'subagent'];
-const normalizeChannelSlots = slots => {
-  // 传了非对象(字符串/数字/数组)就明确报错。以前这里是 `typeof slots === 'object' ? slots : {}`,
-  // 于是 {slots:"nope"} 会把该渠道**所有槽位一次清空**并回 200:用户以为自己改的是某一样,
-  // 实际把整组映射抹平了,而且没有任何提示。
-  if (slots !== undefined && slots !== null && (typeof slots !== 'object' || Array.isArray(slots)))
-    throw zcodeConfig.invalid('slots 必须是对象(键为槽位名,值为模型名)');
-  const src = (slots && typeof slots === 'object') ? slots : {};
-  const out = {};
-  for (const k of CLAUDE_SLOT_KEYS) {
-    const v = src[k];
-    if (v === undefined || v === null || v === '') { out[k] = ''; continue; }
-    if (typeof v !== 'string' && !(typeof v === 'number' && Number.isFinite(v)))
-      throw zcodeConfig.invalid(`slots.${k} 必须是字符串`);
-    out[k] = String(v).trim();
-  }
-  return out;
-};
-const CODEX_SLOT_NAME_RE = /^[a-z0-9][a-z0-9-]{0,23}$/;
+//
+// 槽位的**形状逻辑**(常量表、别名、归一化、解析、写入校验、公开视图)整体搬到了
+// lib/routing/slots.js;本文件只保留三件事,它们都不是"槽位形状"而是**编排与事务边界**:
+//   1) 持有槽位表单例 slotMap(可变的,跨全文件共享)
+//   2) 读盘 loadSlots / 落盘 saveSlots —— 模块不碰 I/O
+//   3) configureClaudeSplit 的失败即回滚(previous / catch 回滚 / switchClaudeRouter)
+// 模块无状态:上面这些调用点把 slotMap 逐个显式传进去,模块既不读它也不改它。
+// 常量与别名用解构再导出的写法接过来,调用点与 module.exports 一字不用改。
+const {
+  CLAUDE_SLOTS, CLAUDE_SLOT_ENV, CLAUDE_SLOT_KEYS, slotAlias, normalizeChannelSlots,
+} = slotsLib;
 
 function loadSlots() {
   const raw = loadJson(SLOTS_FILE, null);
-  return {
-    claude: (raw && typeof raw.claude === 'object' && raw.claude) || {},
-    codex: (raw && typeof raw.codex === 'object' && raw.codex) || {},
-  };
+  // 形状归一化在 lib/routing/slots.js(纯转换,不碰磁盘);这里只管读盘
+  return slotsLib.normalizeSlotsFile(raw);
 }
 let slotMap = loadSlots();
 const saveSlots = () => saveJson(SLOTS_FILE, { version: 1, claude: slotMap.claude, codex: slotMap.codex });
 
-// 请求模型名 → 命中的槽位。返回 null 表示不是槽位别名,继续走普通规则。
-// model 落点:Claude 槽用绑定时选的模型(空串回退渠道第一个);Codex 渠道自带模型名。
-function resolveSlot(app, modelIn) {
-  const m = String(modelIn || '').trim().toLowerCase();
-  if (!m.startsWith('mixr-')) return null;
-  const reg = slotMap[app] || {};
-  for (const name of Object.keys(reg)) {
-    const s = reg[name];
-    if (!s || !s.provider) continue;
-    if (m !== slotAlias(app, name)) continue;
-    const p = storeOf(app).find(x => x.id === s.provider) || null;
-    const model = app === 'codex' ? ((p && p.model) || '')
-      : (s.model || (p && Array.isArray(p.models) && p.models[0]) || '');
-    return {
-      name,
-      provider: p,
-      model,
-      // rule.model 带上落点模型,poolMembers 才能把 Claude 槽的模型送进转发(空 = 透传别名)
-      rule: {
-        id: `slot:${app}/${name}`, match: slotAlias(app, name), provider: s.provider,
-        model, pool: [], strategy: 'round_robin', priority: 1000, app, when: {}, enabled: true,
-      },
-    };
-  }
-  return null;
-}
-
-// 槽位写入校验:返回错误文案或 null。body 形如 {claude:{opus:{provider,model}|null}, codex:{...}}
-function validateSlotPut(body) {
-  for (const app of ['claude', 'codex']) {
-    const patch = body[app];
-    if (patch === undefined) continue;
-    if (!zcodeConfig.isObject(patch)) return `${app} 槽位必须是对象`;
-    for (const [name, val] of Object.entries(patch)) {
-      if (app === 'claude' && !CLAUDE_SLOTS.includes(name))
-        return `Claude 槽位只能是 ${CLAUDE_SLOTS.join(' / ')},收到 "${name}"`;
-      if (app === 'codex' && !CODEX_SLOT_NAME_RE.test(name))
-        return `Codex 槽位名只能用小写字母、数字、连字符(≤24 位),收到 "${name}"`;
-      if (val === null) continue;
-      if (!zcodeConfig.isObject(val) || !val.provider || typeof val.provider !== 'string')
-        return `槽位 "${name}" 必须是 {provider, model} 或 null`;
-      if (!findProvider(val.provider) || providerApp(val.provider) !== app)
-        return `槽位 "${name}" 绑定的渠道不存在(须为 ${app === 'codex' ? 'Codex' : 'Claude'} 组渠道)`;
-      if (app === 'claude' && val.model !== undefined && typeof val.model !== 'string')
-        return `槽位 "${name}" 的 model 必须是字符串`;
-      // dropTools:字符串数组(工具名或尾通配 'mcp__*')。不校验就会带着坏值进转发,
-      // 到请求时才以"工具没剥掉"的形式静默失效——查起来要翻日志才知道配错了。
-      if (val.dropTools !== undefined) {
-        if (!Array.isArray(val.dropTools) || val.dropTools.some(x => typeof x !== 'string' || !x.trim()))
-          return `槽位 "${name}" 的 dropTools 必须是非空字符串数组(工具名,或尾部通配如 "mcp__*")`;
-      }
-    }
-  }
-  return null;
-}
-
-function claudeSplitPatch(body) {
-  const bad = message => { throw Object.assign(new Error(message), { statusCode: 400 }); };
-  const target = (value, label) => {
-    if (!zcodeConfig.isObject(value) || typeof value.provider !== 'string' ||
-        typeof value.model !== 'string' || !value.model.trim()) bad(`${label} 必须指定 provider 和 model`);
-    const provider = store.claude.find(p => p.id === value.provider);
-    if (!provider || provider.enabled === false) bad(`${label} 必须选择已启用的 Claude 组渠道`);
-    return { provider: provider.id, model: value.model.trim() };
-  };
-  if (body.apply !== undefined && typeof body.apply !== 'boolean') bad('apply 必须是布尔值');
-  const subagent = target(body.subagent, '子代理');
-  if (body.main === undefined) {
-    const fixed = CLAUDE_SLOTS.filter(n => n !== 'subagent').map(n => slotMap.claude[n]);
-    if (fixed.some(s => !s || !s.provider || !s.model) ||
-        fixed.some(s => s.provider !== fixed[0].provider || s.model !== fixed[0].model))
-      bad('请先指定 main 建立统一主槽，再单独切换 subagent');
-    target(fixed[0], '主槽');
-    return { subagent };
-  }
-  const main = target(body.main, '主槽');
-  return Object.fromEntries(CLAUDE_SLOTS.map(n => [n, { ...(n === 'subagent' ? subagent : main) }]));
-}
+const slotTable = slotsLib.createSlotTable({ storeOf, findProvider, providerApp });
+const validateSlotPut = body => slotTable.validateSlotPut(body);
+const resolveSlot = (app, modelIn) => slotTable.resolveSlot(slotMap, app, modelIn);
+const slotsPublic = () => slotTable.slotsPublic(slotMap);
+const claudeSplitPatch = body => slotTable.claudeSplitPatch(slotMap, body);
 
 function configureClaudeSplit(body) {
   const patch = claudeSplitPatch(body);
@@ -399,26 +333,6 @@ function configureClaudeSplit(body) {
     saveStore();
   }
   return { ok: true, applied: !!body.apply, slots: slotsPublic().claude };
-}
-
-// 控制台用:槽位一览(带渠道名/落点模型/停用状态;不含密钥)
-function slotsPublic() {
-  const entry = (app, name) => {
-    const s = (slotMap[app] || {})[name];
-    const p = s && s.provider ? findProvider(s.provider) : null;
-    const model = p ? (app === 'codex' ? (p.model || '') : (s.model || (Array.isArray(p.models) && p.models[0]) || '')) : (s && s.model) || '';
-    return {
-      name, alias: slotAlias(app, name), env: app === 'claude' ? CLAUDE_SLOT_ENV[name] : '',
-      provider: s ? s.provider : '', provider_name: p ? p.name : '',
-      enabled: !!p && p.enabled !== false, model,
-      // 回给控制台,一是让剥离规则可见,二是防止 UI 保存 provider/model 时把它当未知字段丢掉
-      dropTools: (s && Array.isArray(s.dropTools)) ? s.dropTools : [],
-    };
-  };
-  return {
-    claude: CLAUDE_SLOTS.map(n => entry('claude', n)),
-    codex: Object.keys(slotMap.codex || {}).filter(n => slotMap.codex[n]).map(n => entry('codex', n)),
-  };
 }
 
 // 从控制台存进来的规则一律过一遍 rulesLib.normalizeRule(见 lib/routing/rules.js):
@@ -504,27 +418,14 @@ loadSessions();
 const sessionList = () => sess.list({ findProvider, short: sessionKeyOf });
 
 // ---------------------------------------------------------------- 请求日志
-const ring = [];
-function logRequest(entry) {
-  ring.push(entry);
-  if (ring.length > RING_SIZE) ring.shift();
-  try {
-    if (fs.existsSync(LOG_FILE) && fs.statSync(LOG_FILE).size > LOG_ROTATE_BYTES) {
-      try { fs.renameSync(LOG_FILE, LOG_FILE + '.old'); } catch {}
-    }
-    fs.appendFileSync(LOG_FILE, JSON.stringify(entry) + '\n');
-  } catch {}
-}
-function todayStats() {
-  const d = new Date(); const day = `${d.getFullYear()}-${d.getMonth() + 1}-${d.getDate()}`;
-  let reqs = 0, inTok = 0, outTok = 0;
-  for (const e of ring) {
-    const ed = new Date(e.ts); const eday = `${ed.getFullYear()}-${ed.getMonth() + 1}-${ed.getDate()}`;
-    if (eday !== day) continue;
-    reqs++; inTok += e.in || 0; outTok += e.out || 0;
-  }
-  return { reqs, inTok, outTok };
-}
+// 环形缓冲 + 落盘 + 白名单 + 脱敏 + 累计器都在 lib/observability/request-log.js 里;
+// 这里只建**一个实例**(不是模块级单例:实例持有 file/capacity/时钟/secrets 取值函数,
+// 测试与将来的多实例都要能各建各的)并把上面那几个真值传进去。
+// secrets 必须传**函数**:见 channelSecrets 的注释(启动期快照漏新渠道)。
+const requestLog = createRequestLog({
+  file: LOG_FILE, capacity: RING_SIZE, maxBytes: LOG_ROTATE_BYTES, secrets: channelSecrets,
+  onError: (error, ctx) => console.error(`[log] ${ctx.op} 落盘失败(${ctx.file}): ${error.message}`),
+});
 
 // 内容分流(when.body)的匹配文本由 lib/session/identity.js 的 bodyRouteText 提供
 // (只看 system/instructions + 最后一条消息,历史不进匹配文本)
@@ -833,7 +734,8 @@ function proxyHandler(req, res) {
       sess.outTok = (sess.outTok || 0) + (entry.out || 0);
       sess.lastUsed = Date.now();
       saveSessionsSoon();
-      logRequest(entry);
+      // append 是同步的:先于客户端看到终态 —— 现有的 /api/logs 即时可见性靠这一点
+      requestLog.append(entry);
     };
     const sendErr = (status, type, message, errClass) => {
       entry.status = status;
@@ -2039,7 +1941,7 @@ function apiHandler(req, res) {
       return send(200, {
         version: VERSION, proxy_port: PROXY_PORT, ui_port: UI_PORT,
         uptime_s: Math.floor(process.uptime()), pid: process.pid, code_revision: CODE_REVISION,
-        stats: todayStats(),
+        stats: requestLog.today(),
         providers: { claude: store.claude.map(publicProvider), codex: store.codex.map(publicProvider) },
         current, live: liveState(), routes, slots: slotsPublic(),
         sessions: sessionList(),
@@ -2055,40 +1957,68 @@ function apiHandler(req, res) {
       return send(200, healthStatus());
     }
     // ---- 日志(支持过滤:app / provider 模型子串 / model 子串 / status=ok|err|具体码 / limit)
+    // 查询串是 URLSearchParams,得显式摊成普通对象:list() 的 limit 归一化读的是 `query.limit`,
+    // 而 URLSearchParams 没有自有属性(取 query.limit 恒 undefined),直接透传会把**所有**
+    // limit(含 limit=1)静默变成默认 200。摊平后 list 侧那条 limit 语义守卫才真的生效。
     if (req.method === 'GET' && p === '/api/logs') {
-      const q = url.searchParams;
-      const limit = Math.min(Number(q.get('limit') || 200), RING_SIZE);
-      const app = q.get('app') || '';
-      const prov = (q.get('provider') || '').toLowerCase();
-      const model = (q.get('model') || '').toLowerCase();
-      const sess = (q.get('session') || '').toLowerCase();
-      const status = q.get('status') || '';
-      let items = ring;
-      if (app) items = items.filter(e => (e.app || 'claude') === app);
-      if (prov) items = items.filter(e => (e.provider || '').toLowerCase().includes(prov));
-      if (model) items = items.filter(e => (e.model_in || '').toLowerCase().includes(model) || (e.model_out || '').toLowerCase().includes(model));
-      if (sess) items = items.filter(e => (e.session || '').toLowerCase().includes(sess));
-      if (status === 'ok') items = items.filter(e => e.status >= 200 && e.status < 400 && !e.err);
-      else if (status === 'err') items = items.filter(e => e.status >= 400 || e.status === 0 || e.err);
-      else if (status) items = items.filter(e => String(e.status) === status);
-      return send(200, { logs: items.slice(-limit).reverse() });
+      return send(200, { logs: requestLog.list(Object.fromEntries(url.searchParams)).logs });
     }
     // ---- 统计:ring 内存窗口内的全量聚合(总数/成功率/token/按组/按渠道/按模型)
+    // 响应体只保留旧字段:summary() 是超集,但 /api/stats 的消费方按旧形状读,不在这里加字段
+    // (p50/p95/ms_sample/attempts/failover/capacity/range 走 /api/metrics 与 summary 的调用方)。
     if (req.method === 'GET' && p === '/api/stats') {
-      let reqs = 0, ok = 0, inTok = 0, outTok = 0, cache = 0;
-      const byProvider = {}, byModel = {}, byApp = {};
-      for (const e of ring) {
-        reqs++;
-        if (e.status >= 200 && e.status < 400 && !e.err) ok++;
-        inTok += e.in || 0; outTok += e.out || 0; cache += e.cache_read || 0;
-        const ay = e.app || 'claude';
-        byApp[ay] = (byApp[ay] || 0) + 1;
-        const pv = e.provider || '(未知)';
-        byProvider[pv] = (byProvider[pv] || 0) + 1;
-        const mk = e.model_out || e.model_in || '(?)';
-        byModel[mk] = (byModel[mk] || 0) + 1;
-      }
-      return send(200, { reqs, ok, ok_rate: reqs ? Math.round(ok * 100 / reqs) : 100, inTok, outTok, cache, by_app: byApp, by_provider: byProvider, by_model: byModel });
+      const { reqs, ok, ok_rate, inTok, outTok, cache, by_app, by_provider, by_model } = requestLog.summary();
+      return send(200, { reqs, ok, ok_rate, inTok, outTok, cache, by_app, by_provider, by_model });
+    }
+    // ---- Prometheus 文本指标(纯新增端点):进程生命周期 counter + 内存窗口 gauge。
+    // 只读、无参数;不返回任何密钥(标签集固定 app/status_class/wire/direction/quantile/kind)。
+    if (req.method === 'GET' && p === '/api/metrics') {
+      const body = requestLog.metrics();
+      res.writeHead(200, { 'Content-Type': 'text/plain; version=0.0.4', 'Content-Length': Buffer.byteLength(body) });
+      return res.end(body);
+    }
+    // ---- 备份清点(纯新增端点,只读、无参数)。backupFile 每次改写客户端配置前都复制一份
+    // `.bak-mixui-<时间戳>-<随机>` 到同目录,池子满了按纯字典序删最前几个 —— 但从头到尾没有
+    // 任何出口把这些备份列出来过,mixctl backups 也只服务于本机命令行。这个端点把同一份清点
+    // 交给控制台用:每个备份的名字/大小/mtime/sha256 短摘要 + 下一次备份会删哪几个 + 保留上限。
+    //
+    // ⚠ 响应里**不得出现任何配置正文或密钥**:
+    //   · 列池子只需要目录项里的**文件名**,所以这条路径根本不去读两个配置文件的内容
+    //     (mixrouter.js 里读它们正文的地方只有 readClientConfig / writeCodexConfig 那几个写路径)。
+    //   · 摘要算的是备份文件本身,明文不进结果;sha256 截断到 12 位十六进制,是摘要不是凭据。
+    //   · 不进请求日志,也不落盘。
+    // 这一条是**独立分支**,不调用别的端点、不碰 proxyHandler / 路由块 / sess. / 槽位块。
+    if (req.method === 'GET' && p === '/api/backups') {
+      return send(200, {
+        keep: BACKUP_KEEP,
+        dirs: backupTargets({ root: ROOT, home: os.homedir(), env: process.env }).map(({ id, label, file, dir }) => {
+          // 目录不在(比如没装 codex 的机器上没有 ~/.codex)不是错误,是"这里查过、没有";
+          // 但状态要跟着结果一起报,别把"没查成"混进"零份备份"。
+          let listing;
+          try { listing = listBackups({ dir, base: file, keep: BACKUP_KEEP }); }
+          catch (e) { return { id, label, dir, ok: false, error: { code: e.code || 'list_failed' }, backups: [], unparsable: [], next_delete: [] }; }
+          return {
+            id, label, dir, ok: true,
+            total: listing.total, legacy: listing.legacyCount,
+            backups: listing.entries.map(e => ({
+              name: e.name, size: e.size,
+              // 时间用 entries 里现成的 iso(= 同一个 ts 的 ISO 写法),不在这里另造一个。
+              // 三个出口都只认这一个字段名,免得同一份数据出现"iso / ts / mtime"三种时间写法。
+              iso: e.iso,
+              mode: e.mode.toString(8).padStart(3, '0'),
+              // 短摘要。刻意不用 maskKey 的"掐头 6 位 + 去尾 4 位":那是给 api key 的写法,
+              // 套在摘要上会造出一个看着像摘要、其实核对不了完整性的片段。
+              sha256_12: e.sha256 ? e.sha256.slice(0, 12) : null,
+              legacy: e.legacy,
+            })),
+            // 前缀命中但解析不出时间的名字照样占保留池名额,单独报出来 —— 它们是"池子里有谁
+            // 和名字说的不一致"的唯一线索。
+            unparsable: listing.unparsable.map(u => ({ name: u.name, reason: u.reason })),
+            next_delete: listing.retention.wouldDeleteOnNextBackup,
+            next_delete_count: listing.retention.wouldDeleteCount,
+          };
+        }),
+      });
     }
     // ---- 渠道 CRUD(app = claude | codex)
     if (req.method === 'POST' && p === '/api/providers') {
@@ -2434,30 +2364,72 @@ function listen(port, handler, label) {
 // 被测试 require 时不自动起服务、不吞异常;只有直接运行才进入常驻模式
 if (require.main === module) {
   process.title = 'mixrouter';
-  Promise.all([listen(PROXY_PORT, proxyHandler, 'proxy'), listen(UI_PORT, apiHandler, 'ui')]).then(async () => {
-    console.log(`[mixrouter v${VERSION}] 代理 :${PROXY_PORT}(Claude /v1/messages · Codex /v1/responses)  控制台 http://${HOST}:${UI_PORT}  渠道 claude ${store.claude.length} / codex ${store.codex.length}`);
-    reportGhostRoutes();
-    for (const port of altPorts(PROXY_PORT, UI_PORT)) {
-      try {
-        await listen(port, proxyHandler, `proxy-alt`);
-        console.log(`  兼容监听 :${port}(旧客户端指向的端口,同一份状态)`);
-      } catch (e) {
-        console.error(`  兼容监听 :${port} 未拿到(${e.code || e.message})——该端口上还有别的服务在跑,不影响主端口`);
+  // 长驻进程兜底:单次请求内的意外异常只记日志,不退出
+  process.on('uncaughtException', e => console.error(`[uncaught] ${new Date().toISOString()} ${e.stack || e}`));
+  process.on('unhandledRejection', e => console.error(`[unhandled] ${new Date().toISOString()} ${e && (e.stack || e.message) || e}`));
+  // 监听、排空、收尾落盘都交给 lib/server/lifecycle.js。它 require 零副作用,不注册 signal、
+  // 不决定退出码、不调 process.exit —— 那些仍然留在下面这块 main 里。
+  // ⚠ 这是**改关停语义**,不是把上面那几行搬个家:
+  //   现役:收到 SIGTERM → 同步落盘四个目标 → process.exit(0),**不排空**,
+  //         两个 server 上在途的响应直接被连接 reset 掉;
+  //   现在:停收新连接 → 排空在途响应(周期扫空闲连接)→ 落盘 → exit(0)。
+  //   能这么改而不把「停止」变成「重启」,全靠下面 drainTimeoutMs 那个推算。
+  const { createLifecycle } = require('./lib/server/lifecycle');
+  const lifecycle = createLifecycle({
+    host: HOST, proxyPort: PROXY_PORT, uiPort: UI_PORT,
+    altPorts: altPorts(PROXY_PORT, UI_PORT),
+    proxyHandler, apiHandler,
+    // ⚠ 这一行是整套接线唯一「差一点就出事」的地方:别删、别改大、别交给默认值。
+    // 排空最多能拖多久,由**关停方的耐心**决定,不是由这里定。两条耐心:
+    //   - mixctl 的 stop():process.kill(pid,'SIGTERM') 之后每 200ms 轮询 alive(pid),
+    //     Date.now()-t0 > 4000 就 process.kill(pid,'SIGKILL');
+    //   - launchd 的 KeepAlive.SuccessfulExit=false 只认 exit 0 是「正常停止」,
+    //     被信号打死 = 非正常退出 = **立刻重新拉起**。
+    // 两条合起来:排空+落盘一旦越过 4000ms,进程会在收尾落盘跑完之前被 SIGKILL,
+    // 于是「停止」退化成「丢状态 + 被拉起重启」。lifecycle 的默认值是 15000,
+    // 照默认接上去正好落进这条路径。
+    // 取 2000:2000(排空上限)+ MIN_FLUSH_BUDGET_MS 1000(lifecycle 的落盘预算下限,
+    // 排空之后 flush 至少要留这么多,否则排空吃光预算、flush 被瞬间判超时)
+    // = 3000 < 4000,余下约 1000ms 留给进程启动、信号投递与调度抖动。
+    drainTimeoutMs: 2000,
+    // 契约来自 lifecycle 的 runFlush:**返回按目标分列的对象**,每项 {ok:true} 或
+    // {ok:false,error};返回非对象记 _overall 失败;**抛错则整体失败且后面的目标不再跑**。
+    // 所以四个目标各自 try/catch —— 这是对现役那句
+    //   try { saveStore(); saveRoutes(); saveSlots(); flushSessions(); } catch {}
+    // 的净改进:现役第一个抛异常,后面三个全部跳过,而且没人知道跳过了。分目标返回之后,
+    // 「哪个没落成」是 stop() 结果里的一个字段(flushResult/flushError),不再是悄无声息。
+    // 四个目标都是同步的(saveJson 是 lib/atomic-write 的同步原子写,sess.flush() 同步刷盘),
+    // 直接返回普通对象即可,不需要是 async 函数。
+    onFlush: () => {
+      const goals = [['store', saveStore], ['routes', saveRoutes], ['slots', saveSlots], ['sessions', flushSessions]];
+      const result = {};
+      for (const [goal, fn] of goals) {
+        try { fn(); result[goal] = { ok: true }; }         // 单个目标抛错不带走在它后面的目标
+        catch (e) { result[goal] = { ok: false, error: (e && e.message) || String(e) }; }
       }
-    }
+      return result;
+    },
+    // 沿用现役那两行 console.error 的风格,不新造一套日志格式
+    onWarning: (code, message) => console.error(`[lifecycle] ${code} ${message}`),
+  });
+  lifecycle.start().then(rep => {
+    // 端口从**实际绑定结果**取,不再打配置常量:PROXY_PORT/UI_PORT 设成 0 时,
+    // 原先的横幅与 /api/state 会一起自报 0,拿不到内核真正分配的口。
+    console.log(`[mixrouter v${VERSION}] 代理 :${rep.proxy.port}(Claude /v1/messages · Codex /v1/responses)  控制台 http://${HOST}:${rep.ui.port}  渠道 claude ${store.claude.length} / codex ${store.codex.length}`);
+    reportGhostRoutes();
+    // 兼容监听:best-effort。拿不到的口 lifecycle 已经按同样的措辞 warn 过,
+    // 这里只补报拿到的那些(与现役一行一条的格式一致)。
+    for (const entry of rep.alt) console.log(`  兼容监听 :${entry.port}(旧客户端指向的端口,同一份状态)`);
   }).catch(e => {
     console.error(`启动失败: ${e.message}(端口 ${PROXY_PORT}/${UI_PORT} 是否被占用?)`);
     process.exit(1);
   });
-  // 长驻进程兜底:单次请求内的意外异常只记日志,不退出
-  process.on('uncaughtException', e => console.error(`[uncaught] ${new Date().toISOString()} ${e.stack || e}`));
-  process.on('unhandledRejection', e => console.error(`[unhandled] ${new Date().toISOString()} ${e && (e.stack || e.message) || e}`));
-  // 优雅退出:落盘运行时状态 + 以 0 退出。launchd 的 KeepAlive.SuccessfulExit=false 靠这个区分
-  // 「mixctl stop / launchctl kickstart -k 的正常停止」与「真崩了」,前者不会被立刻重新拉起。
-  for (const sig of ['SIGTERM', 'SIGINT']) process.on(sig, () => {
-    try { saveStore(); saveRoutes(); saveSlots(); flushSessions(); } catch {}
-    process.exit(0);
-  });
+  // 优雅退出:先停收新连接、排空在途响应,再落盘,最后以 0 退出。launchd 的
+  // KeepAlive.SuccessfulExit=false 靠这个区分「mixctl stop / launchctl kickstart -k 的正常停止」
+  // 与「真崩了」,前者不会被立刻重新拉起 —— 而这套区分成立的前提,是整条路径不越过
+  // mixctl 的 4000ms 强杀线(推算见上面 drainTimeoutMs),否则进程被信号打死 = 非 0 退出
+  // = 反而被 launchd 立刻拉起来。
+  for (const sig of ['SIGTERM', 'SIGINT']) process.on(sig, () => { lifecycle.stop().then(() => process.exit(0)); });
 }
 
 // 供测试与脚本复用;store/routes/current 经 _state 存取以保持闭包绑定

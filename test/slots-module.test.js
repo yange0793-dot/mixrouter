@@ -335,6 +335,33 @@ test('slotsPublic:绑到已删渠道 → provider 名空、enabled false,但仍�
   assert.equal(ghost.enabled, false);
 });
 
+test('slotsPublic:绑到存在但已停用的渠道 → enabled false,但 provider 与渠道名照给(停用≠已删)', () => {
+  // 覆盖缺口:接线后的反证里,把 `enabled: !!p && p.enabled !== false` 改成 `enabled: !!p`
+  // (丢掉"渠道停用"这一维)时,9 个测试文件 195 条测试全绿——这条行为此前零覆盖。
+  // 它和上一条"已删渠道"是**两种不同的脏状态**,别混:
+  //   已删(pdeleted):findProvider 返回 null → provider_name 空、model 回退到槽里存的值;
+  //   停用(pdead)  :渠道还在,名字/模型都能取到,只有 enabled 这一维要说 false。
+  // 把两者混成一条断言,就只能测出"有个东西是 false",测不出是哪一维在起作用。
+  const pub = T().slotsPublic({ claude: { haiku: { provider: 'pdead', model: 'm-off' } }, codex: {} });
+  const haiku = pub.claude.find(e => e.name === 'haiku');
+  assert.equal(haiku.enabled, false, '停用渠道上的槽必须报 enabled:false');
+  // 仍被列出、且渠道身份信息完整(别和"已删"混同)
+  assert.equal(haiku.provider, 'pdead');
+  assert.equal(haiku.provider_name, '停用渠道', '渠道还在,名字必须取得到');
+  assert.equal(haiku.alias, 'mixr-haiku');
+  assert.equal(haiku.model, 'm-off');
+  // 反证:同一次调用里,绑在**启用**渠道上的槽必须是 enabled:true——
+  // 否则上面那条可能只是"整个字段恒 false",压根没在区分渠道状态
+  const mixed = T().slotsPublic({ claude: { haiku: { provider: 'pdead', model: 'm-off' },
+                                            main: { provider: 'pa', model: 'm-first' } }, codex: {} });
+  assert.equal(mixed.claude.find(e => e.name === 'haiku').enabled, false);
+  assert.equal(mixed.claude.find(e => e.name === 'main').enabled, true, '反证失败:启用渠道的槽本该 true');
+  // codex 组同样遵守(夹具里 pxdead 是停用的 Codex 渠道)
+  const cx = T().slotsPublic({ claude: {}, codex: { worker: { provider: 'pxdead' } } });
+  assert.equal(cx.codex.find(e => e.name === 'worker').enabled, false);
+  assert.equal(cx.codex.find(e => e.name === 'worker').provider_name, '停用 Codex');
+});
+
 test('slotsPublic:codex 表里的空条目(null/undefined/空串)被过滤掉,不产出空槽', () => {
   // 变异验证时发现的覆盖缺口:原实现的 `filter(n => slotMap.codex[n])` 防的是
   // slots.json 被手工改坏/留下 {worker: null} 这种空条目。没有这条断言时,

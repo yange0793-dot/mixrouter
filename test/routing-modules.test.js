@@ -17,6 +17,7 @@ const poolLib = require(path.join(ROOT, 'lib/routing/pool.js'));
 const { createResolver } = require(path.join(ROOT, 'lib/routing/resolve.js'));
 const { createSessionStore } = require(path.join(ROOT, 'lib/routing/sessions.js'));
 const identity = require(path.join(ROOT, 'lib/session/identity.js'));
+const slotsLib = require(path.join(ROOT, 'lib/routing/slots.js'));
 
 // ---------------------------------------------------------------- 端点识别
 test('classifyProxyRequest:带查询串/末尾斜杠都认,未知路径返回 null', () => {
@@ -597,6 +598,61 @@ test('模块间不再重复定义:主文件里的公开接口与拆分模块是�
   assert.equal(mod._state.sessions instanceof Map, true);
   // 路由层不再反向依赖客户端配置模块
   assert.equal(require(path.join(ROOT, 'lib/routing/rules.js')).normalizeRule({ match: 'y' }).match, 'y');
+});
+
+// 槽位这一批的"同一实现"断言。写法与上面那条不同,这里说明为什么:
+//   - CLAUDE_SLOTS / CLAUDE_SLOT_ENV / CLAUDE_SLOT_KEYS / slotAlias / normalizeChannelSlots
+//     在主文件里是**解构赋值**(= slotsLib.X),所以对象同一性成立,可以直接 assert.equal。
+//   - resolveSlot / slotsPublic / claudeSplitPatch / validateSlotPut 在主文件里是**注入 slotMap 的
+//     薄包装**(模块签名多了首参 slotMap),包装本身必然是另一个函数对象 —— 对它们做 assert.equal(mod.X,
+//     slotsLib.X) 是恒假的,写上去只会红。这类要靠"哨兵注入"证明没有第二份实现:
+//     把模块产出的 createSlotTable 换成返回哨兵的版本,重新 require 主文件;主文件若真从模块取实现,
+//     它的槽位接口就必须吐哨兵;若本地又长回一份实现,则原样返回真结果,断言立刻红。
+test('槽位接口与 lib/routing/slots.js 是同一实现:常量同一 + 哨兵注入穿透', t => {
+  fixture(t);
+  const mod = require(path.join(ROOT, 'mixrouter.js'));
+
+  // (1) 解构型:直接对象同一性
+  for (const k of ['CLAUDE_SLOTS', 'CLAUDE_SLOT_ENV', 'CLAUDE_SLOT_KEYS', 'slotAlias', 'normalizeChannelSlots']) {
+    assert.equal(mod[k], slotsLib[k], `${k} 必须就是 slots 模块导出的那个对象/函数`);
+  }
+  // 内容也钉住:防"另写一份同值常量"绕过同一性(同值不同引用会同时被上面和这里挡住)
+  assert.deepEqual(mod.CLAUDE_SLOTS, ['main', 'opus', 'sonnet', 'fable', 'haiku', 'subagent']);
+  assert.deepEqual(mod.CLAUDE_SLOT_KEYS, ['opus', 'sonnet', 'fable', 'haiku', 'subagent']);
+  assert.deepEqual(Object.keys(mod.CLAUDE_SLOT_ENV).sort(), [...mod.CLAUDE_SLOTS].sort());
+
+  // (2) 包装型:哨兵注入。主文件 require 时才会调用 createSlotTable,
+  //     所以必须在 require 之前把导出换掉,并清掉主文件自己的 require 缓存。
+  const SENTINEL = 'slots-sentinel-4f2a';
+  const origCreate = slotsLib.createSlotTable;
+  let ctorCalls = 0;
+  try {
+    slotsLib.createSlotTable = () => {
+      ctorCalls++;
+      return {
+        resolveSlot: () => SENTINEL,
+        slotsPublic: () => SENTINEL,
+        claudeSplitPatch: () => SENTINEL,
+        validateSlotPut: () => SENTINEL,
+      };
+    };
+    delete require.cache[require.resolve(path.join(ROOT, 'mixrouter.js'))];
+    const wired = require(path.join(ROOT, 'mixrouter.js'));
+
+    assert.equal(ctorCalls, 1, '主文件应当且只应当用模块的 createSlotTable 建一次槽位表');
+    assert.equal(wired.resolveSlot('claude', 'mixr-main'), SENTINEL, 'resolveSlot 没走模块实现');
+    assert.equal(wired.slotsPublic(), SENTINEL, 'slotsPublic 没走模块实现');
+    assert.equal(wired.claudeSplitPatch({}), SENTINEL, 'claudeSplitPatch 没走模块实现');
+    assert.equal(wired.validateSlotPut({}), SENTINEL, 'validateSlotPut 没走模块实现');
+
+    // 反证上面四条不是"压根没人调用":同样这批名字在真实现下必须吐真值(非哨兵)
+    assert.notEqual(SENTINEL, wired.CLAUDE_SLOTS);
+    assert.equal(Array.isArray(wired.CLAUDE_SLOTS), true, '反证失败:常量本该是真数组');
+  } finally {
+    slotsLib.createSlotTable = origCreate;
+    delete require.cache[require.resolve(path.join(ROOT, 'mixrouter.js'))];
+    require(path.join(ROOT, 'mixrouter.js')); // 还原成真实现的缓存,不给后面的用例留脏状态
+  }
 });
 
 test('require 主模块不会自启服务:进程立即退出且不写 stdout', t => {

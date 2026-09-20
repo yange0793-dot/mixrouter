@@ -1,0 +1,259 @@
+'use strict';
+// `GET /api/backups` 的离线回归:走**真实 apiHandler**,只监听临时回环端口。
+// 环境变量(经 scripts/run-tests 的 testEnv)把 DATA_DIR 与两个客户端配置全部重定向到临时目录,
+// 端口是 0(=内核分配),所以 8787/8788 上跑着的常驻服务一点不受影响,本用例也不读真实 HOME 配置。
+//
+// 这一组的取舍:
+//   · 断言必须能抓住**最坏的一种错:端点把配置正文返回出去**。所以有一条专门的用例在
+//     现役文件与它的备份里各放一把哨兵密钥,断言响应里既不出现哨兵本体、也不出现它
+//     长度 ≥6 的**任意子串** —— 只查整串挡不住"掐头去尾"的假掩码,而那正是 mixrouter.js
+//     maskKey 的写法,是这个仓库里现成的漏法(阈值为何是 6 见下面的 assertNoLeak)。
+//   · 只读性同样用磁盘快照证明(名字 + mtime + 内容哈希),不读代码。
+//   · 形状按"控制台要用的东西"钉:名字/大小/时间/短摘要 + 下一次删哪几个 + 保留上限。
+const { test, before, after } = require('node:test');
+const assert = require('node:assert/strict');
+const fs = require('node:fs');
+const os = require('node:os');
+const path = require('node:path');
+const http = require('node:http');
+const crypto = require('node:crypto');
+const { testEnv } = require('../scripts/run-tests');
+
+// 环境必须在 require mixrouter.js **之前**定好:模块顶层就把 DATA_DIR / CLAUDE_SETTINGS /
+// CODEX_CONFIG 三个常量读死了,之后再改 process.env 对它们无效。
+const TMP = fs.mkdtempSync(path.join(os.tmpdir(), 'mixr-bak-api-'));
+const env = testEnv(process.env, TMP);
+for (const key of Object.keys(process.env)) if (/^(MIXR_|MIXROUTER_|MIXUI_)/.test(key)) delete process.env[key];
+Object.assign(process.env, env);
+for (const dir of ['home', 'data', 'tmp']) fs.mkdirSync(path.join(TMP, dir), { recursive: true });
+
+const mod = require('../mixrouter');
+let server;
+
+const SETTINGS = path.join(TMP, 'home', '.claude', 'settings.json');
+const CODEX = path.join(TMP, 'home', '.codex', 'config.toml');
+const DATA = path.join(TMP, 'data');
+
+const bakName = (base, stamp, ms = '000', rand = 'abcd') => `${base}.bak-mixui-${stamp}-${ms}-${rand}`;
+const put = (file, text) => fs.writeFileSync(file, text);
+
+function get(pathname) {
+  return new Promise((resolve, reject) => {
+    const req = http.request({ hostname: '127.0.0.1', port: server.address().port, path: pathname, method: 'GET' }, res => {
+      const chunks = [];
+      res.on('data', c => chunks.push(c));
+      res.on('error', reject);
+      res.on('aborted', () => reject(new Error('response aborted')));
+      res.on('end', () => {
+        const text = Buffer.concat(chunks).toString('utf8');
+        let json = null;
+        try { json = JSON.parse(text); } catch {}
+        resolve({ status: res.statusCode, type: res.headers['content-type'], text, json });
+      });
+    });
+    req.on('error', reject);
+    req.setTimeout(3000, () => req.destroy(new Error('test request timeout')));
+    req.end();
+  });
+}
+
+function snapshot(dir) {
+  const out = {};
+  for (const name of fs.readdirSync(dir).sort()) {
+    const full = path.join(dir, name);
+    const st = fs.lstatSync(full);
+    out[name] = { size: st.size, mtimeMs: st.mtimeMs, mode: st.mode & 0o777,
+      sha256: st.isFile() ? crypto.createHash('sha256').update(fs.readFileSync(full)).digest('hex') : null };
+  }
+  return out;
+}
+
+// 输出里不许出现的片段:整串 + 它的任意 MIN_FRAG 字符以上子串。
+//
+// 阈值为什么是 6,而不是"看着更稳妥的 8":这个仓库里现成的漏法是 mixrouter.js 的
+// maskKey —— `k.slice(0, 6) + '…' + k.slice(-4)`。掐头去尾之后**最长的一段连续原文
+// 就是 6 个字符**,8 的阈值正好从它上面跨过去(实测:对一把 37 字符的哨兵,阈值 8 判 0 命中,
+// 阈值 6 才判出命中)。所以"≥8"这条线单独用是不够的 —— 它挡得住单侧截断,挡不住掐头去尾。
+// 反向证据在注入回归里:把端点改成返回 `maskKey` 式掩码,阈值 8 的版本全绿通过。
+//
+// 阈值也不能再往下压:6 已经是我们会留下来的**最短**有意义的连续片段(再短就是巧合了),
+// 而这里所有哨兵都是几十字符的随机串,不存在"短片段本来就该出现"的误伤面。
+const MIN_FRAG = 6;
+function assertNoLeak(text, needles, label) {
+  for (const needle of needles) {
+    assert.ok(!text.includes(needle), `${label}: 响应里出现了原值 ${needle}`);
+    for (let n = MIN_FRAG; n <= needle.length; n++) {
+      for (let i = 0; i + n <= needle.length; i++) {
+        const frag = needle.slice(i, i + n);
+        assert.ok(!text.includes(frag), `${label}: 响应里出现了原值的子串 ${JSON.stringify(frag)}(长度 >= ${MIN_FRAG} 的一律不许留)`);
+      }
+    }
+  }
+}
+
+// 哨兵本体必须是**纯高熵串**,不能带字典词前缀:阈值 6 的断言会把 `backup-…` 里的
+// "backup" 当成泄漏片段报出来(那是夹具的错,不是实现的错)。前缀只用来区分不同用例,
+// 拼在**外面**(见 liveSecret / backupSecret 的构造),不进哨兵本体。
+const sentinel = tag => `${tag}${crypto.randomBytes(16).toString('hex')}`;
+const fakeSk = tag => `sk-${tag}${crypto.randomBytes(20).toString('base64url')}`;
+
+// 每个用例自己去清缓存目录里的夹具,免得上一条留下的备份跑进下一条的清点里。
+function clearPool(dir, base) {
+  for (const n of fs.readdirSync(dir)) if (n.startsWith(`${base}.bak-mixui-`)) fs.unlinkSync(path.join(dir, n));
+}
+
+before(async () => {
+  server = await mod.listen(0, mod.apiHandler);
+  assert.ok(![8787, 8788].includes(server.address().port), '测试不得占用常驻端口');
+});
+after(async () => {
+  if (server) await new Promise(resolve => server.close(resolve));
+  fs.rmSync(TMP, { recursive: true, force: true });
+});
+
+test('GET /api/backups: 200 + JSON,清点三处备份池并给出下一次会删哪几个与保留上限', async () => {
+  const dir = path.dirname(SETTINGS);
+  fs.mkdirSync(dir, { recursive: true });
+  put(SETTINGS, JSON.stringify({ env: {} }));
+  clearPool(dir, 'settings.json');
+  // 六份:保留上限 5,下一次备份落盘后池子 7 份,超上限 2 —— 删字典序最前两个。
+  const stamps = ['20260101-000000', '20260201-000000', '20260301-000000', '20260401-000000', '20260501-000000', '20260601-000000'];
+  for (const s of stamps) put(path.join(dir, bakName('settings.json', s)), `{"n":"${s}"}`);
+  const newest = bakName('settings.json', stamps[5]);
+
+  const r = await get('/api/backups');
+  assert.equal(r.status, 200);
+  assert.match(r.type, /application\/json/);
+  assert.equal(r.json.keep, 5);
+  assert.deepEqual(r.json.dirs.map(d => d.id).sort(), ['claude', 'codex', 'data']);
+  // label 两个出口都要有(目标表统一之后不再"CLI 有、端点没有")
+  for (const d of r.json.dirs) assert.ok(typeof d.label === 'string' && d.label, `目标 ${d.id} 缺 label`);
+
+  const claude = r.json.dirs.find(d => d.id === 'claude');
+  assert.equal(claude.ok, true);
+  assert.equal(claude.total, 6);
+  assert.equal(claude.backups.length, 6);
+  assert.equal(claude.next_delete.length, 2, '6 份 + 新来 1 份 = 7,超上限 2');
+  assert.ok(claude.next_delete.includes(bakName('settings.json', stamps[0])), '最早一份在删除集合里');
+
+  // 摘要必须是**备份文件**的摘要。拿真实字节核一次,而不是只看长度像。
+  const digest = crypto.createHash('sha256').update(fs.readFileSync(path.join(dir, newest))).digest('hex');
+  const entry = claude.backups.find(b => b.name === newest);
+  assert.equal(entry.sha256_12, digest.slice(0, 12));
+  assert.equal(entry.sha256_12.length, 12);
+  assert.equal(entry.size, fs.statSync(path.join(dir, newest)).size);
+  assert.equal(entry.legacy, false);
+  // 时间字段**统一叫 iso**(entries 里现成那个)。三个出口一个 iso、一个 ts、一个 mtime
+  // 是同一份数据的三种写法,这里钉死只留 iso。
+  assert.match(entry.iso, /^\d{4}-\d{2}-\d{2}T/);
+  assert.ok(!('mtime' in entry) && !('ts' in entry), '时间只许有一种写法(iso)');
+  // 只给文件名/大小/时间/摘要/权限,不给任何正文。字段集**钉死**:以后往条目里加字段
+  // (尤其是任何"顺手带上原文"的字段)必须在这里一并说明,否则这条用例会红。
+  assert.deepEqual(Object.keys(entry).sort(), ['iso', 'legacy', 'mode', 'name', 'sha256_12', 'size'],
+    '条目字段是固定的这几个,加字段要在这里一并说明');
+  assert.match(entry.mode, /^[0-7]{3,4}$/);
+});
+
+test('GET /api/backups: 响应里不含配置正文的哨兵密钥(现役与备份两侧都不许出现)', async () => {
+  const dir = path.dirname(SETTINGS);
+  fs.mkdirSync(dir, { recursive: true });
+  // 两把哨兵用**单字母** tag 区分,不拼 `live-`/`backup-` 这种字典词前缀:
+  // 阈值 6 的片段断言会把 "backup" 本身当成泄漏片段报出来 —— 那是夹具的错,不是实现的错。
+  const liveSecret = sentinel('L');
+  const backupSecret = sentinel('B');
+  const sk = fakeSk('api');
+  put(SETTINGS, JSON.stringify({ env: { ANTHROPIC_AUTH_TOKEN: liveSecret, OPENAI_API_KEY: sk } }));
+  clearPool(dir, 'settings.json');
+  put(path.join(dir, bakName('settings.json', '20260601-000000')), JSON.stringify({ env: { ANTHROPIC_AUTH_TOKEN: backupSecret, OPENAI_API_KEY: sk } }));
+
+  const r = await get('/api/backups');
+  assert.equal(r.status, 200);
+  // 先证明这个端点确实在工作(报出了那一份备份),否则"没漏"可能只是"什么都没返回"
+  const claude = r.json.dirs.find(d => d.id === 'claude');
+  assert.equal(claude.total, 1, '端点必须真的清点到了那份备份,否则这条断言会被空响应骗过');
+  assertNoLeak(r.text, [liveSecret, backupSecret, sk], 'GET /api/backups');
+  // 连键名也不行:ANTHROPIC_AUTH_TOKEN 是配置里的字段名,它不该跟着正文一起过来
+  assert.ok(!r.text.includes('ANTHROPIC_AUTH_TOKEN'), '配置正文的键名同样不许出现');
+  assert.ok(!r.text.includes('OPENAI_API_KEY'), '配置正文的键名同样不许出现');
+});
+
+test('GET /api/backups: 只读 —— 跑完磁盘快照逐字节不变,一份备份都不删(即使池子超限)', async () => {
+  const dir = path.dirname(SETTINGS);
+  fs.mkdirSync(dir, { recursive: true });
+  put(SETTINGS, JSON.stringify({ env: {} }));
+  clearPool(dir, 'settings.json');
+  for (let i = 1; i <= 8; i++) put(path.join(dir, bakName('settings.json', `20260${i}01-000000`)), `{"i":${i}}`);
+  const before = snapshot(dir);
+  assert.equal(Object.keys(before).length, 9);
+
+  const r = await get('/api/backups');
+  assert.equal(r.status, 200);
+  assert.equal(r.json.dirs.find(d => d.id === 'claude').total, 8);
+  assert.deepEqual(snapshot(dir), before, '端点不得写盘:名字、mtime、内容哈希都必须一模一样');
+});
+
+test('GET /api/backups: 空池与不存在的目录都是 200 —— "没查成"要能被区分出来', async () => {
+  const dir = path.dirname(SETTINGS);
+  fs.mkdirSync(dir, { recursive: true });
+  put(SETTINGS, JSON.stringify({ env: {} }));
+  clearPool(dir, 'settings.json');
+  // codex 目录不存在:~/.codex 在没装 codex 的机器上是常态
+  fs.rmSync(path.dirname(CODEX), { recursive: true, force: true });
+
+  const r = await get('/api/backups');
+  assert.equal(r.status, 200);
+  const claude = r.json.dirs.find(d => d.id === 'claude');
+  assert.equal(claude.total, 0);
+  assert.deepEqual(claude.backups, []);
+  assert.deepEqual(claude.next_delete, []);
+  const codex = r.json.dirs.find(d => d.id === 'codex');
+  assert.equal(codex.ok, false, '目录不存在不等于"零份备份",状态要分开报');
+  assert.equal(codex.error.code, 'ENOENT');
+  assert.deepEqual(codex.backups, []);
+});
+
+test('GET /api/backups: 前缀命中但解析不出时间的名字照样算进池子份数,并单列出来', async () => {
+  const dir = path.dirname(SETTINGS);
+  fs.mkdirSync(dir, { recursive: true });
+  put(SETTINGS, JSON.stringify({ env: {} }));
+  clearPool(dir, 'settings.json');
+  put(path.join(dir, 'settings.json.bak-mixui-backup'), 'hand-made');
+  put(path.join(dir, bakName('settings.json', '20260601-000000')), '{}');
+
+  const r = await get('/api/backups');
+  assert.equal(r.status, 200);
+  const claude = r.json.dirs.find(d => d.id === 'claude');
+  assert.equal(claude.total, 2, 'total 是"前缀命中数",不是"解析成功的数" —— 后者会让保留池看着比实际小');
+  assert.equal(claude.backups.length, 1);
+  assert.deepEqual(claude.unparsable, [{ name: 'settings.json.bak-mixui-backup', reason: 'bad-shape' }]);
+});
+
+test('GET /api/backups: 秒级历史格式被标成 legacy(它与现行格式不保证唯一)', async () => {
+  const dir = path.dirname(SETTINGS);
+  fs.mkdirSync(dir, { recursive: true });
+  put(SETTINGS, JSON.stringify({ env: {} }));
+  clearPool(dir, 'settings.json');
+  put(path.join(dir, bakName('settings.json', '20260101-000000', '000', 'aaaa')), 'new');
+  put(path.join(dir, 'settings.json.bak-mixui-20251231-235959'), 'legacy');
+
+  const r = await get('/api/backups');
+  const claude = r.json.dirs.find(d => d.id === 'claude');
+  assert.equal(claude.total, 2);
+  assert.equal(claude.legacy, 1);
+  assert.deepEqual(claude.backups.map(b => b.legacy).sort(), [false, true]);
+});
+
+test('GET /api/backups: 只接受 GET,且不影响别的端点', async () => {
+  const post = await new Promise((resolve, reject) => {
+    const req = http.request({ hostname: '127.0.0.1', port: server.address().port, path: '/api/backups', method: 'POST' }, res => {
+      const chunks = []; res.on('data', c => chunks.push(c));
+      res.on('end', () => resolve({ status: res.statusCode, text: Buffer.concat(chunks).toString('utf8') }));
+    });
+    req.on('error', reject); req.end();
+  });
+  assert.equal(post.status, 404, '这条只读分支不接 POST');
+  // 新增分支不得改变既有端点的行为
+  const metrics = await get('/api/metrics');
+  assert.equal(metrics.status, 200);
+  assert.match(metrics.text, /^# /m);
+});
