@@ -418,7 +418,7 @@ test('backups: DATA_DIR 与 mixrouter.js 同一条解析规则(MIXR_DATA_DIR 生
 });
 
 // 上面那条只证明"MIXR_DATA_DIR 生效"。它**证明不了默认路径对不对** —— 那条路径全程设着
-// MIXR_DATA_DIR,而 MIXX_DATA_DIR 一旦设上,`env.MIXR_DATA_DIR || root` 就永远短路到 env,
+// MIXR_DATA_DIR,而 MIXR_DATA_DIR 一旦设上,`env.MIXR_DATA_DIR || root` 就永远短路到 env,
 // root 是对是错都照不出来。这条就是来补那个盲区的:不设 MIXR_DATA_DIR,只用 CLI 自己进程的
 // root 推,并且断言**推出来的目录里确实躺着那份备份**。
 //
@@ -464,4 +464,72 @@ test('mixctl 的用法输出里包含 backups', async () => {
   assert.match(r.stdout, /backups/);
   assert.match(r.stdout, /mixctl backups \[--json\] \[<文件名前缀>\]/);
   assert.match(r.stdout, /mixctl backups --diff <备份名>/);
+});
+
+// ---------------------------------------------------------------- 默认值分支必须有断言
+//
+// 上面那些用例**全部设着 MIXR_DATA_DIR / MIXR_CLAUDE_SETTINGS / MIXR_CODEX_CONFIG**,
+// 于是 `env.X || <默认>` 永远短路到 env 那一侧,默认值分支一次都走不到。
+// 实测过一次代价:把 `lib/backup/targets.js` 里 claude 的默认值改成 WRONG-DEFAULT.json,
+// 本文件全部用例**仍然全绿** —— 那个注入证明的不是"实现没问题",是"这里没有断言"。
+//
+// 所以这一条**故意不设三个环境变量**,拿默认值去对真值:
+//   真值 = `lib/backup/targets.js` 的 LIVE_FILES —— 而它同时是 `mixrouter.js` 里
+//   DATA_DIR / CLAUDE_SETTINGS / CODEX_CONFIG 三个常量的来源(主文件已改为从它取)。
+// 于是"清点报出来的路径"与"主文件真正读写的那个路径"是**同一份计算**,不是两份碰巧相等。
+test('backups: 不设环境变量时,清点用的默认路径与主文件读写的活文件是同一份计算', async () => {
+  const { LIVE_FILES } = require('../lib/backup/targets');
+  const root = path.join(__dirname, '..');           // = mixrouter.js 的 ROOT(__dirname)
+  const home = os.homedir();                          // 不换 HOME:这一条就是要走默认分支
+  const fakeEnv = {};                                 // 三个变量全缺席 ⇒ 只能走默认值
+
+  // (a) 真值侧:**写死在用例里的字面量**,不从 LIVE_FILES 推导。
+  //     ⚠ 第一版我写成 `want.claude = LIVE_FILES.claudeSettings(...)` —— 那是**恒绿**的:
+  //     被测方与期望方读同一个来源,把 LIVE_FILES 改坏时两侧一起坏、照样相等。
+  //     实测过:注入 WRONG-DEFAULT.json 后第一版 20/20 全绿。
+  //     用例的期望值必须是**独立于实现**的一份,否则它测的是"实现等于它自己"。
+  const want = {
+    data: path.join(root, 'providers.json'),
+    claude: path.join(home, '.claude', 'settings.json'),
+    codex: path.join(home, '.codex', 'config.toml'),
+  };
+  // 顺带核 LIVE_FILES 确实还在(它是主文件的来源),但不拿它当期望值。
+  assert.equal(typeof LIVE_FILES.claudeSettings, 'function', 'LIVE_FILES 应仍导出,主文件靠它');
+  // 默认值必须是"家目录下",不能退化成仓库里 —— 那正是 mixctl 曾经犯过的错
+  // (把 DATA_DIR 的默认根写成 path.resolve(__dirname,'..') = 仓库的父目录)。
+  assert.ok(want.claude.startsWith(home + path.sep),
+    `claude 默认值应落在家目录下,实得 ${want.claude}`);
+  assert.ok(want.codex.startsWith(home + path.sep),
+    `codex 默认值应落在家目录下,实得 ${want.codex}`);
+  assert.ok(want.data.startsWith(root + path.sep) || want.data === root,
+    `data 默认值应落在仓库目录(ROOT),实得 ${want.data}`);
+
+  // (b) 消费侧:真跑一次 mixctl backups --json —— 用**裸环境**起,三个变量一个都不设。
+  //     ⚠ 不能复用上面的 run():它**硬编码**了 MIXR_DATA_DIR/CLAUDE_SETTINGS/CODEX_CONFIG,
+  //     用它就等于又走 env 分支,这条用例会变成恒绿。这是本用例唯一容易写错的地方。
+  const r = await new Promise((resolve, reject) => {
+    const child = spawn(process.execPath, [MIXCTL, 'backups', '--json'], {
+      env: { ...process.env, HOME: home, USERPROFILE: home,
+             MIXR_DATA_DIR: '', MIXR_CLAUDE_SETTINGS: '', MIXR_CODEX_CONFIG: '' },
+      stdio: ['ignore', 'pipe', 'pipe'],
+    });
+    let stdout = ''; let stderr = '';
+    child.stdout.on('data', c => { stdout += c; });
+    child.stderr.on('data', c => { stderr += c; });
+    child.on('error', reject);
+    child.on('close', code => resolve({ code, stdout, stderr }));
+  });
+  assert.equal(r.code, 0, `退出码 ${r.code}\n${r.stderr}`);
+  const parsed = JSON.parse(r.stdout);
+  // 比**全长路径**,只比目录不够:第一版我只比了 path.dirname,于是把默认值改成
+  // WRONG-DEFAULT.json 时目录没变、照样绿 —— 比目录的断言看不见文件名的分叉。
+  // —— `dirs[].file` 是 JSON 里现成的全长路径,直接用它,不用从 dir 拼回来。
+  const got = {};
+  for (const d of parsed.dirs) got[d.id] = d.file;
+  assert.equal(got.claude, want.claude,
+    `claude 默认路径不一致:清点报 ${got.claude},真值 ${want.claude}`);
+  assert.equal(got.codex, want.codex,
+    `codex 默认路径不一致:清点报 ${got.codex},真值 ${want.codex}`);
+  assert.equal(got.data, want.data,
+    `data 默认路径不一致:清点报 ${got.data},真值 ${want.data}`);
 });

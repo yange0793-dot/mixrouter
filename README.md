@@ -580,6 +580,30 @@ require 之后再改不生效。
   「Claude 组渠道走 Responses」一节):渠道标 `wire_api: chat` 时由 `lib/wire-chat.js`
   进程内把 Anthropic 请求翻成 chat、响应/SSE 翻回来,消费方不必再挂本地转换代理
 
+### 计划中(还没做)
+
+- [ ] **`mixctl restore` 备份还原** —— 现在只有 `mixctl backups` 清点和 `--diff` 预览,
+  还原得自己 `cp`。要做成:`--dry-run` 为**默认**(不打 `--yes` 就只打印将要写什么),
+  真写之前先给现役文件做一份 `.bak-mixui-*`(复用 `lib/config-backup.js` 的备份),
+  写完成功再提示重启客户端。
+- [ ] **备份保留池超限时主动提示** —— 保留池只在 `mixctl backups` / `GET /api/backups`
+  被读到时才**推算**「下一份会删谁」;生成备份的那条路径(`backupFile`)什么也不说。
+  要在写入前把「这一份会顶掉 `settings.json.bak-mixui-…-abcd`」喊出来,让用户在删除
+  **发生之前**有机会另存。
+- [ ] **`/api/logs?since=` 之外的日志窗口补齐** —— `since` 已接线(`Object.fromEntries(searchParams)`
+  把参数带进 `requestLog.list`,实测生效),但 `limit` 仍是「先取最近 N 条再筛」的语义,
+  没有 `until`、也没有「按时间窗分页」。长窗口排查只能靠 `logs [n]` 加大 n 再自己截。
+- [ ] **请求日志的磁盘轮转策略** —— 现在只有 `LOG_ROTATE_BYTES` 一个字节上限,超了就从
+  头部截。没有按天分文件、没有压缩、没有「保留最近 N 天」。`logs/requests.jsonl` 长到
+  几百 MB 之后,`mixctl logs` 每次都要整份读进内存再取尾部。
+- [ ] **上游渠道的并发压测 / 故障注入工具** —— 现在的渠道测试只发一个最小请求(探活),
+  答案只有「通/不通」。缺一个能按并发数与持续时间压的档:
+  观察同一个 key 在 N 路并发下的 429/5xx 分布、给渠道池排优先级;以及一个故障注入档,
+  在本地制造固定的 429/500/首字节超时,用来回归超时预算与失败转移的行为。
+- [ ] **槽位级预算与用量分开记账** —— `requests.jsonl` 已经带 `session`/`session_kind`,
+  但 `/api/stats` 仍按 app/provider/model 聚合。子代理槽位(见 v3.5)烧的是另一个 key,
+  现在想知道「子代理这一路今天花了多少」只能人工 grep 日志。
+
 ## License
 
 [MIT](LICENSE)

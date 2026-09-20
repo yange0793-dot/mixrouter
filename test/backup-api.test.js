@@ -131,6 +131,19 @@ test('GET /api/backups: 200 + JSON,清点三处备份池并给出下一次会删
 
   const claude = r.json.dirs.find(d => d.id === 'claude');
   assert.equal(claude.ok, true);
+  // 端点现在从 lib/backup/targets.js 取目标表,而 mixrouter.js 另有 CLAUDE_SETTINGS /
+  // CODEX_CONFIG 两个常量。两套推导必须落到同一个目录,否则端点会去清点一个没有备份的
+  // 目录然后报"0 份"。
+  //
+  // ⚠ 这条**只证到哪一步,写清楚**:测试环境设了 MIXR_CLAUDE_SETTINGS,所以它证的是
+  // "targets.js 认这个环境变量,并且认出来的目录和主文件用的是同一个" —— 也就是**环境变量
+  // 那条分支**两边一致。它**证不了** env 未设时的**默认值**分支(`~/.claude/settings.json`
+  // vs `~/.codex/config.toml` 这两个硬编码字符串)两边一致:那两个常量没从 mixrouter.js
+  // 导出,测试拿不到它们作对照,而测试全程设着环境变量、默认值分支根本走不到。
+  // 实测过:把 targets.js 里 claude 的默认值改成 WRONG-DEFAULT.json,这条用例**仍然全绿**。
+  // 默认值分支不一致是**未覆盖**的残余风险,不是已证事实 —— 别把这两句读成同一件事。
+  assert.equal(claude.dir, path.dirname(SETTINGS), 'claude 备份池目录必须与 mixrouter.js 的 CLAUDE_SETTINGS 同源(环境变量分支)');
+  assert.equal(r.json.dirs.find(d => d.id === 'codex').dir, path.dirname(CODEX));
   assert.equal(claude.total, 6);
   assert.equal(claude.backups.length, 6);
   assert.equal(claude.next_delete.length, 2, '6 份 + 新来 1 份 = 7,超上限 2');

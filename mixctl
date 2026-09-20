@@ -8,10 +8,13 @@ const fs = require('fs');
 const path = require('path');
 const os = require('os');
 const { codeRevision } = require('./lib/runtime-code');
-const { listBackups } = require('./lib/backup/inventory');
 const { compareWithLive } = require('./lib/backup/compare');
 const { backupTargets } = require('./lib/backup/targets');
 const { baseFromBackupName } = require('./lib/backup/naming');
+// CLI 呈现层:备份清点的摊平/打印,与用法串。两者原先都长在本文件里,
+// 与 lib/backup/* 的职责混在一起;搬出去之后本文件只剩"取数 + 拼参数 + 分发"。
+const backupView = require('./lib/cli/backup-view');
+const { EXPLAIN_USAGE, BACKUPS_USAGE, SPLIT_USAGE, ROUTE_USAGE, MAIN_USAGE } = require('./lib/cli/usage');
 
 const ROOT = __dirname;
 const RUN_DIR = path.join(ROOT, '.run');
@@ -46,8 +49,7 @@ const apiPost = (p, body = {}) => new Promise((ok, bad) => {
 });
 
 // explain 单独走结构化协议,不复用会把 error 对象变成 [object Object] 的 apiPost。
-const EXPLAIN_USAGE = 'mixctl explain <claude|codex> <model> [--kind <kind>] [--session <cc:…|cx:…|fp:…|cxf:…>] [--json]\n' +
-  'mixctl explain --input <file|-> [--json]';
+// (EXPLAIN_USAGE 等用法串在 lib/cli/usage.js,与顶层总览同处维护)
 const EXPLAIN_INPUT_LIMIT = 1024 * 1024;
 const EXPLAIN_RESPONSE_LIMIT = 2 * 1024 * 1024;
 const EXPLAIN_TIMEOUT_MS = 5000;
@@ -336,7 +338,7 @@ async function sessions() {
 }
 // 把客户端切到路由模式(此后流量按路由规则分发);--slots 同时按槽位表写 Claude 槽位 env
 async function route(app, wire = 'anthropic', withSlots = false) {
-  if (!['claude', 'codex', 'zcode'].includes(app)) return console.log('用法: mixctl route <claude|codex|zcode> [anthropic|responses|chat] [--slots]');
+  if (!['claude', 'codex', 'zcode'].includes(app)) return console.log(ROUTE_USAGE);
   if (app === 'zcode' && !['anthropic', 'responses', 'chat'].includes(wire)) return console.log('ZCode 协议必须为 anthropic、responses 或 chat');
   if (withSlots && app !== 'claude') return console.log('--slots 只对 claude 有意义(Codex 槽位是路由别名,客户端无需写入)');
   try {
@@ -380,7 +382,7 @@ async function splitCmd(args) {
     subagent: { provider: values[1], model: values[2] }, apply,
   };
   else {
-    console.log('用法: mixctl split <主渠道ID> <主模型> <子代理渠道ID> <子代理模型> [--apply]\n      mixctl split subagent <渠道ID> <模型> [--apply]');
+    console.log(SPLIT_USAGE);
     process.exitCode = 1; return;
   }
   try {
@@ -415,19 +417,9 @@ function logs(n = 20) {
 // 配置路径与 mixrouter.js 同源同默认值(那里是 CLAUDE_SETTINGS / CODEX_CONFIG 两个常量),
 // 环境变量名也照抄 —— 测试靠它们把两处重定向到临时目录。这里读的只有**目录项**(备份文件名),
 // 配置正文一个字节都不读:列备份池需要的就是文件名。
-const BACKUPS_KEEP = 5;                       // = mixrouter.js BACKUP_KEEP(lib/backup/inventory.js 的 DEFAULT_KEEP 同值)
+const BACKUPS_KEEP = backupView.BACKUPS_KEEP;  // = mixrouter.js BACKUP_KEEP(lib/config-backup.js 的 DEFAULT_KEEP)
 const BACKUPS_MAX_BYTES = 512 * 1024;         // 差异预览的读回上限
-const BACKUPS_USAGE = 'mixctl backups [--json] [<文件名前缀>]\n' +
-  'mixctl backups --diff <备份名> [--file <现役路径>] [--json]\n' +
-  '  清点客户端配置的备份池(只读:不产生、不改写、不删除任何文件)\n' +
-  '  无参数时列出 DATA_DIR 与两个客户端配置的备份;给了文件名前缀(如 settings.json)只列那一处\n' +
-  '  --diff  预览一份备份与现役文件的差异(值由 lib/backup/compare.js 内部脱敏,这里不另做一层)\n' +
-  '          现役文件默认由备份名推出并在输出里标出;推不出来就报错,不猜一个来比\n' +
-  '  --file  在 --diff 下显式指定现役文件(覆盖推导);只在 --diff 下有意义\n' +
-  '  --json  输出 JSON';
-// 配置路径**不在这里定义**(原来这里有两行 CLIENT_SETTINGS / CLIENT_CODEX,已删):
-// 它们与两个环境变量名一起搬进了 lib/backup/targets.js 的**唯一**一张目标表。
-// 留在这里的副本就是那处已经发生过的分叉(两份路径、两种目录推导),别再长回来。
+// 用法串在 lib/cli/usage.js(与 EXPLAIN_USAGE、顶层总览同处维护;顶层那段必须收录这一段)
 const backupsError = (code, message) => Object.assign(new Error(message), { code });
 
 // 备份池目标表:**唯一**一份在 lib/backup/targets.js,/api/backups 也从那里取。
@@ -440,54 +432,6 @@ const backupsError = (code, message) => Object.assign(new Error(message), { code
 //   一条**默认路径**(不设 MIXR_DATA_DIR、只有 CLI 自身进程)的用例钉住。
 function backupLocations() {
   return backupTargets({ root: ROOT, home: os.homedir(), env: process.env });
-}
-
-// 前缀过滤按**基名**比(与清点模块的 base 归一一致):用户敲 `settings.json` 与敲一个完整路径,
-// 应当落到同一处。空串视为"没给",不是"匹配所有"。
-function matchesBase(loc, prefix) {
-  if (!prefix) return true;
-  return path.basename(loc.file).startsWith(prefix);
-}
-
-// 一个位置的清点。目录不在时**不抛**:~/.codex 在没装 codex 的机器上根本不存在,那是常态,
-// 不是错误 —— 但也不是静默跳过,状态会带着 ENOENT 进结果,调用方看得见"这里查过、没有"。
-//
-// 返回**摊平**的形状,而不是把 listBackups 的结果整份塞进一个 listing 字段:JSON 输出与
-// `GET /api/backups` 服务于同一件事,两边给出两套套法(shell 里 `.dirs[0].listing.total`、
-// 端点上 `.dirs[0].total`)是白送给调用方的坑。
-//
-// 两边**共有字段**(id/dir/ok/total/legacy/backups/unparsable/next_delete/next_delete_count)
-// 同名同义;命令行另有几个只服务于文本输出的字段(label 是给人看的名字、unreadable 是
-// 读不到的条目、retention_rule / retention_assumption 是那条删除规则的原文),端点不带。
-// 备份条目里命令行多给一个**全长** sha256:端点是只读接口,少给一点是一点;而命令行就在本机,
-// 给全长才有"核对这份备份完整没坏"这个用法(打印时仍只用前 12 位)。
-function scanLocation(loc, keep) {
-  let listing;
-  try { listing = listBackups({ dir: loc.dir, base: loc.file, keep }); }
-  catch (e) {
-    return { id: loc.id, label: loc.label, file: loc.file, dir: loc.dir, ok: false,
-      error: { code: e.code || 'list_failed', message: e.message }, backups: [], unparsable: [], unreadable: [], next_delete: [] };
-  }
-  return {
-    id: loc.id, label: loc.label, file: loc.file, dir: loc.dir, ok: true,
-    total: listing.total, legacy: listing.legacyCount,
-    backups: listing.entries.map(e => ({
-      name: e.name, size: e.size,
-      // 时间统一用 entries 现成的 `iso`(= ts 的 ISO 写法),不在这里另造一个。
-      // 三个出口都只认这一个字段名,免得同一份数据出现 iso / ts / mtime 三种写法;
-      // 要跟磁盘 mtime 对照的地方用 inventory 的 mtimeMs,那是它唯一的用途。
-      iso: e.iso,
-      mode: e.mode.toString(8).padStart(3, '0'), sha256: e.sha256, sha256_12: e.sha256 ? e.sha256.slice(0, 12) : null,
-      legacy: e.legacy,
-    })),
-    unparsable: listing.unparsable.map(u => ({ name: u.name, reason: u.reason, message: u.message })),
-    unreadable: listing.unreadable.map(u => ({ name: u.name, reason: u.reason, code: u.code || null, type: u.type || null })),
-    next_delete: listing.retention.wouldDeleteOnNextBackup,
-    next_delete_count: listing.retention.wouldDeleteCount,
-    future_dated: listing.retention.futureDated,
-    retention_rule: 'backupFile 原规则:startsWith 捞池 -> .sort() 字典序 -> 删前 max(0, len - keep) 个',
-    retention_assumption: listing.retention.assumption,
-  };
 }
 
 // --diff:与**一份指定备份**做差异预览。位置参数就是备份名(基名,或一个带路径的完整路径)。
@@ -533,9 +477,9 @@ async function backupsCmd(args) {
   if (opts.help) return console.log(BACKUPS_USAGE);
   // --diff 走另一条路:它要的是**一份指定的备份**,不是"某个前缀下的所有备份池"。
   if (opts.diff) return diffCmd(opts);
-  const locations = backupLocations().filter(loc => matchesBase(loc, opts.base));
+  const locations = backupLocations().filter(loc => backupView.matchesBase(loc, opts.base));
   if (!locations.length) throw backupsError('invalid_arguments', `没有配置匹配前缀 ${JSON.stringify(opts.base)} 的备份池(可用:${backupLocations().map(l => path.basename(l.file)).join(' / ')})`);
-  const scanned = locations.map(loc => scanLocation(loc, BACKUPS_KEEP));
+  const scanned = locations.map(loc => backupView.scanLocation(loc, BACKUPS_KEEP));
   return { ok: true, keep: BACKUPS_KEEP, dirs: scanned, diff: null };
 }
 
@@ -609,64 +553,12 @@ function diffCmd(opts) {
   };
 }
 
-// 短摘要。这里刻意**不**用 mixrouter.js 的 maskKey(掐头 6 位 + 去尾 4 位):那是给 api key 用的,
-// sha256 不是凭据,但"掐头去尾"的写法套在摘要上会造出一个看着像摘要、实际核对不了完整性的片段。
-// 前 12 位是十六进制摘要的常规短写,想核对就自己比全长。
-const shortSha = sha => (sha ? sha.slice(0, 12) : '-');
-const sizeOf = n => (n < 1024 ? `${n} B` : n < 1024 * 1024 ? `${(n / 1024).toFixed(1)} KiB` : `${(n / 1024 / 1024).toFixed(1)} MiB`);
-
-// 差异条目里的 from/to 是 compare.js 的**单元格**形状 `{value, redacted, reason,...}`,
-// 不是裸值。直接 JSON.stringify 会把 `{"value":"x","redacted":false,...}` 打出来 ——
-// 人读的是值,不是那个信封;而把它整个打出来还会让人以为"reason 也是给你看的正文"。
-const cellText = cell => JSON.stringify(cell && typeof cell === 'object' && 'value' in cell ? cell.value : cell);
-
-function printBackups(result) {
-  console.log(`备份保留上限: ${result.keep} 份(规则见 lib/backup/inventory.js computeRetention;本命令只清点,不删任何东西)`);
-  for (const loc of result.dirs) {
-    console.log(`\n[${loc.id}] ${loc.label}  ${loc.file}`);
-    if (!loc.ok) {
-      console.log(`  无法清点 [${loc.error.code}]: ${loc.error.message}`);
-      continue;
-    }
-    console.log(`  共 ${loc.total} 份(历史秒级格式 ${loc.legacy} 份)`);
-    for (const e of loc.backups) {
-      const t = e.iso.replace('T', ' ').slice(0, 19);
-      console.log(`  ${e.name}\n    ${sizeOf(e.size)}  ${t}Z  权限 ${e.mode}  sha256 ${shortSha(e.sha256)}${e.legacy ? '  [历史格式:无毫秒,不保证唯一]' : ''}`);
-    }
-    for (const u of loc.unparsable) console.log(`  ${u.name}\n    前缀命中但解析不出时间: ${u.message}(它照样占保留池名额)`);
-    for (const u of loc.unreadable) console.log(`  ${u.name}\n    读不到: ${u.reason}${u.code ? ' ' + u.code : ''}${u.type ? ' ' + u.type : ''}`);
-    const w = loc.next_delete;
-    console.log(`  下一次备份会删: ${w.length ? w.join(', ') : '(无)'}${w.length ? '' : ' —— 池子还没到上限'}`);
-    if (loc.future_dated.length) console.log(`  注意: 池子里有时间戳晚于当前时刻的名字(${loc.future_dated.join(', ')}),上面的删除集合是按"时钟不倒走"推的`);
-    console.log(`  ${loc.retention_assumption}`);
-  }
-  if (result.diff) printDiff(result.diff);
-}
-
-function printDiff(diff) {
-  const r = diff.result;
-  console.log(`\n差异预览 ${diff.backup}`);
-  console.log(`  备份:   ${diff.backupPath}`);
-  // 推出来的现役文件必须自报来源。少这一行,用户会以为 file 是自己指定的,而它其实是猜的。
-  console.log(`  现役:   ${diff.file}${diff.fileInferred ? '   ⚠ 由备份名推出,未经确认' : '   (--file 显式指定)'}`);
-  console.log(`  ${diff.fileSource}`);
-  console.log(`  (added=备份之后新增 / removed=备份之后被删 / changed=两边都有但值不同)`);
-  // 已知值层缺席:这条提示是"结果可能没盖全"的唯一出口,不能省。
-  console.log(`  脱敏:   形状层已生效(${r.redaction.masked} 处) — ${diff.redaction.note}`);
-  if (!r.ok) return console.log(`  预览失败:${JSON.stringify(r.errors)}`);
-  console.log(`  ${r.identical ? '与现役文件完全一致' : `新增 ${r.added.length} / 删除 ${r.removed.length} / 变化 ${r.changed.length}`}  格式 ${r.format}`);
-  for (const a of r.added) console.log(`    + ${a.key} = ${cellText(a)}`);
-  for (const rem of r.removed) console.log(`    - ${rem.key} = ${cellText(rem)}`);
-  for (const c of r.changed) console.log(`    ~ ${c.key}: ${cellText(c.from)} -> ${cellText(c.to)}`);
-  for (const n of r.notes || []) console.log(`    · [${n.id}] ${n.message}`);
-}
-
 async function runBackupsCmd(args) {
   const json = args.includes('--json');
   try {
     const result = await backupsCmd(args);
     if (result === undefined) return;             // --help 已经自己打印过用法
-    if (json) console.log(JSON.stringify(result, null, 2)); else printBackups(result);
+    if (json) console.log(JSON.stringify(result, null, 2)); else backupView.printBackups(result);
   } catch (e) {
     if (json) console.log(JSON.stringify({ ok: false, error: { code: e.code || 'backups_failed', message: e.message } }, null, 2));
     else { console.log(`清点失败 [${e.code || 'backups_failed'}]: ${e.message}`); console.log(BACKUPS_USAGE); }
@@ -688,4 +580,4 @@ else if (cmd === 'split') splitCmd(process.argv.slice(3));
 else if (cmd === 'logs') logs(process.argv[3]);
 else if (cmd === 'route') route(process.argv[3], process.argv[4] && !process.argv[4].startsWith('--') ? process.argv[4] : 'anthropic', process.argv.includes('--slots'));
 else if (cmd === 'open') execSync(`open http://127.0.0.1:${UI_PORT}`);
-else console.log(`用法: mixctl <start|stop|restart|status|ls|sessions|slots|split <主渠道ID> <主模型> <子代理渠道ID> <子代理模型> [--apply]|split subagent <渠道ID> <模型> [--apply]|backups|logs [n]|route <claude|codex|zcode> [anthropic|responses|chat] [--slots]|open>\n${EXPLAIN_USAGE}\n${BACKUPS_USAGE}`);
+else console.log(MAIN_USAGE);
