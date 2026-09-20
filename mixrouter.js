@@ -25,6 +25,8 @@ const zcodeConfig = require('./lib/zcode-config');
 // (同一个仓库不留两份逐字相同的实现),这里只把名字接过来,
 // 下面的调用点与注入 createSessionStore 的 deps 一字不用改。
 const { writeFileAtomic, writeJsonAtomic: saveJson } = require('./lib/atomic-write');
+// claude 客户端 + chat/responses 上游两条翻译线共用的收尾(原来各写一遍,见该模块头注释)
+const { createAnthropicTranslator } = require('./lib/wire-anthropic-translator');
 const wireResponses = require('./lib/wire-responses');
 const wireChat = require('./lib/wire-chat');
 const { upstreamAgent } = require('./lib/upstream-proxy');
@@ -1104,6 +1106,10 @@ function proxyHandler(req, res) {
           return;
         }
         // claude 客户端 + chat 上游 = 现场翻译(响应/SSE 翻回 Anthropic,错误也翻成 Anthropic 形状)
+        const chatTranslator = createAnthropicTranslator({
+          convertError: wireChat.chatErrorOf,
+          convertMessage: wireChat.chatToAnthropic,
+        });
         if (wire === 'chat' && ep.kind === 'messages') {
           if (cres.statusCode >= 400) {
             collect.bufferText(cres, text => {
@@ -1137,77 +1143,27 @@ function proxyHandler(req, res) {
                 clearAttemptTimers(); // 这一发上游已经交给别人的 res,别让它 240s 后再来改这条日志
                 return tryCandidate(i);
               }
-              // 终态已定,响应体和空闲看门狗都不该再判这一笔(否则夭折会被二次记成连接中断)
-              responseDone = true; disarmIdle();
-              // 客户端自己断的不算渠道的账(那是取消);上游真夭折才记这一笔
-              if (r && r.aborted && !clientClosed) {
-                entry.err = entry.err || r.detail || '上游流中断';
-                entry.err_class = entry.err_class || 'stream_aborted';
-              }
-              const u = (r && r.usage) || {};
-              let msg = null, parseError = null;
-              if (sink && r && !r.aborted) {
-                try { msg = wireResponses.collectAnthropicMessage(sink.text()); }
-                catch (e) { parseError = e; }
-              }
-              // 非流客户端:攒下的流只有在完整终态可重建时才回 200;断流、错误事件或损坏的
-              // 工具参数统一回 502,不能把残缺 SSE 伪装成成功 JSON。
-              // 客户端最终拿到的状态码必须**先**算进 entry 再写日志:以前 finishEntry() 在前、
-              // res.writeHead(502) 在后,requests.jsonl 里记着 200 而客户端手里是 502。
-              // requests.jsonl 是渠道健康与用量审计的唯一依据,这种倒置会让一整类客户端可见的
-              // 故障在日志里直接消失。(chat 转换分支与本分支同构,改动要同步。)
-              const willFail = !!(sink && !res.headersSent && !clientClosed && !msg);
-              if (willFail || (sink && (parseError || (r && r.aborted)))) {
-                entry.status = 502;
-                entry.err = entry.err || (parseError && parseError.message) || (r && r.detail) || '上游流中断';
-                entry.err_class = entry.err_class || 'stream_aborted';
-              }
-              finishEntry({
-                in: u.input_tokens || 0, out: u.output_tokens || 0,
-                cache_read: u.cache_read_input_tokens || 0,
+              // 收尾那一整段抽到 lib/wire-anthropic-translator.js:它与下面的 responses
+              // 转换分支逐字节同构,原来各写一遍、靠注释提醒"改动要同步"。此处只传本线
+              // 的两个转换函数,收尾逻辑两条线共用一份。
+              return chatTranslator.endBufferedStream({
+                entry, res, headers: outHeaders, model, clientClosed, sink, r,
+                finishEntry, disarmIdle, setResponseDone: () => { responseDone = true; }, collect,
               });
-              if (sink && !res.headersSent && !clientClosed) {
-                if (!willFail) {
-                  res.writeHead(200, { ...outHeaders, 'Content-Type': 'application/json' });
-                  try { return res.end(JSON.stringify(msg)); } catch { return; }
-                }
-                try {
-                  res.writeHead(502, { ...outHeaders, 'Content-Type': 'application/json' });
-                  res.end(JSON.stringify({ type: 'error', error: { type: 'api_error', message: entry.err || '上游流中断' } }));
-                } catch {}
-              }
             });
             return;
           }
-          collect.bufferText(cres, text => {
-            let msg = null, rerr = null;
-            try {
-              const j = JSON.parse(text);
-              // HTTP 200 里包着 error / 工具参数残缺:回 Anthropic error,
-              // 不能翻成一条 content 为空的"正常消息"
-              rerr = wireChat.chatErrorOf(j);
-              if (!rerr) msg = wireChat.chatToAnthropic(j, model);
-            } catch { /* 非 JSON 原样透传 */ }
-            if (rerr) {
-              entry.status = 502; // 记客户端真正拿到的状态:200 里包着的失败不是成功
-              entry.err = rerr.message; entry.err_class = entry.err_class || 'upstream_server';
-              finishEntry();
-              if (res.headersSent) { try { res.end(); } catch {} return; }
-              res.writeHead(502, { ...outHeaders, 'Content-Type': 'application/json' });
-              return res.end(JSON.stringify({ type: 'error', error: rerr }));
-            }
-            const u = (msg && msg.usage) || {};
-            finishEntry({ in: u.input_tokens || 0, out: u.output_tokens || 0, cache_read: u.cache_read_input_tokens || 0 });
-            if (res.headersSent) return;
-            try {
-              // 客户端要流、上游却整包回 JSON:摊成 Anthropic SSE,别让 Claude Code 干等
-              if (msg && body.stream) wireResponses.emitAnthropicSse(res, msg, outHeaders, startKeepAlive);
-              else { res.writeHead(200, { ...outHeaders, 'Content-Type': 'application/json' }); res.end(msg ? JSON.stringify(msg) : text); }
-            } catch {}
-          });
+          collect.bufferText(cres, text => chatTranslator.endWholeJson({
+            entry, res, headers: outHeaders, model, text,
+            bodyStream: body.stream, finishEntry, startKeepAlive,
+          }));
           return;
         }
         // claude 客户端 + responses 上游 = 现场翻译(响应/SSE 翻回 Anthropic,错误也翻成 Anthropic 形状)
+        const responsesTranslator = createAnthropicTranslator({
+          convertError: wireResponses.responsesErrorOf,
+          convertMessage: wireResponses.responsesToAnthropic,
+        });
         if (conv) {
           if (cres.statusCode >= 400) {
             collect.bufferText(cres, text => {
@@ -1241,74 +1197,18 @@ function proxyHandler(req, res) {
                 clearAttemptTimers(); // 这一发上游已经交给别人的 res,别让它 240s 后再来改这条日志
                 return tryCandidate(i);
               }
-              // 终态已定,响应体和空闲看门狗都不该再判这一笔(否则夭折会被二次记成连接中断)
-              responseDone = true; disarmIdle();
-              // 客户端自己断的不算渠道的账(那是取消);上游真夭折才记这一笔
-              if (r && r.aborted && !clientClosed) {
-                entry.err = entry.err || r.detail || '上游流中断';
-                entry.err_class = entry.err_class || 'stream_aborted';
-              }
-              const u = (r && r.usage) || {};
-              let msg = null, parseError = null;
-              if (sink && r && !r.aborted) {
-                try { msg = wireResponses.collectAnthropicMessage(sink.text()); }
-                catch (e) { parseError = e; }
-              }
-              // 非流客户端:攒下的流只有在完整终态可重建时才回 200;断流、错误事件或损坏的
-              // 工具参数统一回 502,不能把残缺 SSE 伪装成成功 JSON。
-              // 客户端最终拿到的状态码必须**先**算进 entry 再写日志:以前 finishEntry() 在前、
-              // res.writeHead(502) 在后,requests.jsonl 里记着 200 而客户端手里是 502。
-              // requests.jsonl 是渠道健康与用量审计的唯一依据,这种倒置会让一整类客户端可见的
-              // 故障在日志里直接消失。(chat 转换分支与本分支同构,改动要同步。)
-              const willFail = !!(sink && !res.headersSent && !clientClosed && !msg);
-              if (willFail || (sink && (parseError || (r && r.aborted)))) {
-                entry.status = 502;
-                entry.err = entry.err || (parseError && parseError.message) || (r && r.detail) || '上游流中断';
-                entry.err_class = entry.err_class || 'stream_aborted';
-              }
-              finishEntry({
-                in: u.input_tokens || 0, out: u.output_tokens || 0,
-                cache_read: u.cache_read_input_tokens || 0,
+              // 与上面的 chat 转换分支共用同一份收尾(见 lib/wire-anthropic-translator.js)
+              return responsesTranslator.endBufferedStream({
+                entry, res, headers: outHeaders, model, clientClosed, sink, r,
+                finishEntry, disarmIdle, setResponseDone: () => { responseDone = true; }, collect,
               });
-              if (sink && !res.headersSent && !clientClosed) {
-                if (!willFail) {
-                  res.writeHead(200, { ...outHeaders, 'Content-Type': 'application/json' });
-                  try { return res.end(JSON.stringify(msg)); } catch { return; }
-                }
-                try {
-                  res.writeHead(502, { ...outHeaders, 'Content-Type': 'application/json' });
-                  res.end(JSON.stringify({ type: 'error', error: { type: 'api_error', message: entry.err || '上游流中断' } }));
-                } catch {}
-              }
             });
             return;
           }
-          collect.bufferText(cres, text => {
-            let msg = null, rerr = null;
-            try {
-              const j = JSON.parse(text);
-              // HTTP 200 里包着 error / status=failed / 工具参数残缺:回 Anthropic error,
-              // 不能翻成一条 content 为空的"正常消息"
-              rerr = wireResponses.responsesErrorOf(j);
-              if (!rerr) msg = wireResponses.responsesToAnthropic(j, model);
-            } catch { /* 非 JSON 原样透传 */ }
-            if (rerr) {
-              entry.status = 502; // 记客户端真正拿到的状态:200 里包着的失败不是成功
-              entry.err = rerr.message; entry.err_class = entry.err_class || 'upstream_server';
-              finishEntry();
-              if (res.headersSent) { try { res.end(); } catch {} return; }
-              res.writeHead(502, { ...outHeaders, 'Content-Type': 'application/json' });
-              return res.end(JSON.stringify({ type: 'error', error: rerr }));
-            }
-            const u = (msg && msg.usage) || {};
-            finishEntry({ in: u.input_tokens || 0, out: u.output_tokens || 0, cache_read: u.cache_read_input_tokens || 0 });
-            if (res.headersSent) return;
-            try {
-              // 客户端要流、上游却整包回 JSON:摊成 Anthropic SSE,别让 Claude Code 干等
-              if (msg && body.stream) wireResponses.emitAnthropicSse(res, msg, outHeaders, startKeepAlive);
-              else { res.writeHead(200, { ...outHeaders, 'Content-Type': 'application/json' }); res.end(msg ? JSON.stringify(msg) : text); }
-            } catch {}
-          });
+          collect.bufferText(cres, text => responsesTranslator.endWholeJson({
+            entry, res, headers: outHeaders, model, text,
+            bodyStream: body.stream, finishEntry, startKeepAlive,
+          }));
           return;
         }
         // 同协议直通:Anthropic→Anthropic / responses→responses / chat→chat
