@@ -1345,13 +1345,21 @@ function readClientConfig(file) {
 
 // backupFile 已迁到 lib/config-backup.js(名字模板与保留池规则是三处共读的契约,注释随它搬走)
 
+// 备份前的保留池预警(见 lib/backup/pool-watch.js)。三个调用点都走它,免得各写一遍措辞。
+// 只在真要删东西时才出声:池没满时是静默的,否则每切一次渠道就喊一句,真出事那次会被淹掉。
+function backupWithWatch(file) {
+  return backupFile(file, {
+    onWarn: msg => console.warn(`[mixrouter] ${msg}`),
+  });
+}
+
 function switchClaude(p) {
   // 标了 wire_api:'responses'/'chat' 的渠道只挂 Codex/OpenAI 型通道,上游根本没有 /v1/messages:
   // 直连写进去等于把客户端写坏(而且界面上还显示切换成功)。拒绝,让它走路由模式。
   if (wireOf(p, 'claude') !== 'anthropic')
     throw Object.assign(new Error(`该渠道标了 wire_api: ${wireOf(p, 'claude')}(模型只挂在 Codex/OpenAI 型通道上),直连后 Claude Code 的 /v1/messages 必然失败;请改用控制台的「路由模式」经本机代理转发`), { statusCode: 400 });
   let cfg = readClientConfig(CLAUDE_SETTINGS).cfg;
-  backupFile(CLAUDE_SETTINGS);
+  backupWithWatch(CLAUDE_SETTINGS);
   cfg.env = cfg.env || {};
   cfg.env.ANTHROPIC_BASE_URL = p.base_url;
   cfg.env.ANTHROPIC_AUTH_TOKEN = p.api_key;
@@ -1374,7 +1382,7 @@ function switchClaude(p) {
 function writeCodexConfig({ section, name, base_url, api_key, wire_api, model, keepModel }) {
   let text = '';
   try { text = fs.readFileSync(CODEX_CONFIG, 'utf8'); } catch {}
-  backupFile(CODEX_CONFIG);
+  backupWithWatch(CODEX_CONFIG);
   const kept = codexToml.removeOwnSections(text);
   const { lines } = codexToml.setTopLevel(kept, { section, model, keepModel });
   const out = lines.concat(codexToml.providerSection({ section, name, base_url, api_key, wire_api }));
@@ -1395,7 +1403,7 @@ function switchCodex(p) {
 //   已配置的槽写别名(mixr-…),没配置的槽只清理以前写入过的别名残留,用户手设的真实模型名不动
 function switchClaudeRouter(options = {}) {
   let cfg = readClientConfig(CLAUDE_SETTINGS).cfg;
-  backupFile(CLAUDE_SETTINGS);
+  backupWithWatch(CLAUDE_SETTINGS);
   cfg.env = cfg.env || {};
   cfg.env.ANTHROPIC_BASE_URL = ROUTER_URL;
   cfg.env.ANTHROPIC_AUTH_TOKEN = ROUTER_TOKEN;
