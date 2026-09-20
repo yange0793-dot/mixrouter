@@ -61,6 +61,8 @@ const httpBody = require('./lib/http/body');
 const httpRespond = require('./lib/http/respond');
 const protoErrorLib = require('./lib/http/proto-error');
 const collect = require('./lib/upstream/collect');
+// 上游错误体 → 人话原因(三条线共用;但**怎么写日志、回什么形状**各线有意不同)
+const { upstreamErrorText } = require('./lib/upstream-error-text');
 // 上游原因落进日志的写法(6 处 slice(0,400)。空体 → '(空响应体)')
 const { clip, errBodyText, errLine, errLineOrPlaceholder } = require('./lib/observability/err-text');
 // [1M] 后缀 → 剥后缀 + 追加 anthropic-beta(见模块头:headers 必须真传进来)
@@ -1112,21 +1114,9 @@ function proxyHandler(req, res) {
         });
         if (wire === 'chat' && ep.kind === 'messages') {
           if (cres.statusCode >= 400) {
-            collect.bufferText(cres, text => {
-              let msg = text;
-              try {
-                const j = JSON.parse(text);
-                const e = j.error;
-                msg = (e && (e.message || (typeof e === 'string' ? e : JSON.stringify(e)))) || j.message || text;
-              } catch {}
-              // 上游给的原因要落进日志,否则事后只剩一个光秃秃的状态码。
-              // 必须在 finishEntry() **之前**赋值:它负责把这一条写进 requests.jsonl
-              entry.err = errLine(cres.statusCode, msg);
-              finishEntry();
-              if (res.headersSent) { try { res.end(); } catch {} return; }
-              res.writeHead(cres.statusCode, { ...outHeaders, 'Content-Type': 'application/json' });
-              res.end(JSON.stringify({ type: 'error', error: { type: 'api_error', message: clip(msg) } }));
-            });
+            collect.bufferText(cres, text => chatTranslator.replyUpstreamError({
+              entry, res, headers: outHeaders, text, status: cres.statusCode, finishEntry, errLine, clip,
+            }));
             return;
           }
           if (isSse) {
@@ -1166,21 +1156,9 @@ function proxyHandler(req, res) {
         });
         if (conv) {
           if (cres.statusCode >= 400) {
-            collect.bufferText(cres, text => {
-              let msg = text;
-              try {
-                const j = JSON.parse(text);
-                const e = j.error;
-                msg = (e && (e.message || (typeof e === 'string' ? e : JSON.stringify(e)))) || j.message || text;
-              } catch {}
-              // 上游给的原因要落进日志,否则事后只剩一个光秃秃的状态码。
-              // 必须在 finishEntry() **之前**赋值:它负责把这一条写进 requests.jsonl
-              entry.err = errLine(cres.statusCode, msg);
-              finishEntry();
-              if (res.headersSent) { try { res.end(); } catch {} return; }
-              res.writeHead(cres.statusCode, { ...outHeaders, 'Content-Type': 'application/json' });
-              res.end(JSON.stringify({ type: 'error', error: { type: 'api_error', message: clip(msg) } }));
-            });
+            collect.bufferText(cres, text => responsesTranslator.replyUpstreamError({
+              entry, res, headers: outHeaders, text, status: cres.statusCode, finishEntry, errLine, clip,
+            }));
             return;
           }
           if (isSse) {
@@ -1220,12 +1198,9 @@ function proxyHandler(req, res) {
         // 而不是"额池没了"。这里照 responses 转换分支的做法,直翻成 Anthropic 错误原样说明。
         if (wire === 'anthropic' && cres.statusCode >= 400) {
           collect.bufferText(cres, text => {
-            let detail = text;
-            try {
-              const j = JSON.parse(text);
-              const e = j.error;
-              detail = (e && (e.message || (typeof e === 'string' ? e : JSON.stringify(e)))) || j.message || text;
-            } catch {}
+            // 取值这段与两条翻译线共用(见 lib/upstream-error-text.js);但**落日志用哪种写法、
+            // 回客户端走 sendErr 还是手写错误体,本线有意与那两条不同**(见 err-text.js 的说明)
+            const detail = upstreamErrorText(text);
             const why = errBodyText(detail);
             // 日志里也得留下上游给的原因。以前这里只发客户端、不写 entry.err,
             // 于是线上 649 条 5xx 里 613 条 err 是空串——事后翻日志只知道"某渠道 500"，
