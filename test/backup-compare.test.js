@@ -572,6 +572,16 @@ test('compare: 解析失败时的原始报错不许把原文带出来', () => {
   //   夹在 JSON 里当**引号内的值**时,只回显出错点附近的短窗口(实测最长只带出 2 个字符)。
   // 也就是说:回显长度是"出错点周围的短窗口",不是"整条输入"。
   // 所以哨兵在这里必须足够长,才能让"前 10 个字符"这一段本身成为可判定的泄漏。
+  //
+  // ⚠ 但**回显本身是按 V8 版本分档的**,实测三版:
+  //   V8 12.x / 13.x(Node 22.23.2 / 24.18.0,CI 矩阵的两条腿):
+  //     `Unexpected token 'S', "SENTINEL-S"... is not valid JSON`  —— 带原文片段;
+  //   V8 10.2(Node 18.20.8,engines 写着 >=18、CI 矩阵也跑这条腿):
+  //     `Unexpected token S in JSON at position 0`                  —— **一个字的原文都不带**。
+  //   于是"摘回显"这一步在 Node 18 上根本没有输入:message 与原文逐字相同,notes 也不该出现。
+  //   若把"V8 会回显"写成无条件前置,红的是**测试**而不是产物 —— 那一版上产物反而更安全。
+  //   所以下面分两档断言:**不漏**在任何版本都必须成立;**摘回显并点名**只在真有回显时成立,
+  //   没有回显的那一档反过来钉住"不许凭空点名、不许改动原文"(多出来的覆盖面,不是放宽)。
   const long = `SENTINEL-SECRET-err-${crypto.randomBytes(24).toString('hex')}`;
   const dir = tmpdir();
   const livePath = write(dir, BASE, long);                    // 整条输入就是哨兵本身
@@ -583,19 +593,31 @@ test('compare: 解析失败时的原始报错不许把原文带出来', () => {
   // 原始 V8 报错从 parseJsonText 直接拿 —— compareWithLive 的输出也走过剥回显那道,
   // 拿它当"未经处理的原文"是自欺。
   const rawMsg = parseJsonText(long).message;
-  assert.ok(rawMsg.includes('SENTINEL-S'), `前置:V8 原始报错里应能看到哨兵前缀,实得 ${JSON.stringify(rawMsg)}`);
-
-  // 反证:**不剥**回显的话同一条输入就真的漏 —— 拿原始 message 跑已知值层,漏点重现。
-  const unfixed = scrubSecrets(rawMsg, [long]);
-  assert.ok(unfixed.includes('SENTINEL-S'),
-    `前置:只上已知值层拦不住这个片段(它不是整把密钥),实得 ${JSON.stringify(unfixed)}`);
+  // 能力探测,不是断言:这一版 V8 到底回不回显原文?
+  const v8Echoes = rawMsg.includes('SENTINEL-S');
+  if (v8Echoes) {
+    // 反证:**不剥**回显的话同一条输入就真的漏 —— 拿原始 message 跑已知值层,漏点重现。
+    const unfixed = scrubSecrets(rawMsg, [long]);
+    assert.ok(unfixed.includes('SENTINEL-S'),
+      `前置:只上已知值层拦不住这个片段(它不是整把密钥),实得 ${JSON.stringify(unfixed)}`);
+  } else {
+    assert.equal(rawMsg.includes(long), false,
+      `这一版 V8 不带回显,却把整把密钥抄进了 message:${JSON.stringify(rawMsg)}`);
+  }
 
   const r = compareWithLive({ file: livePath, backupPath, secrets: [long] });
   assert.equal(r.ok, false);
   assert.equal(r.errors.live.reason, 'parse-error');
-  assertNoLeak(r, [long], '解析报错');
-  assert.ok(r.notes.some(n => n.id === 'live-error-trimmed'),
-    `摘掉回显就要点名,实得 ${JSON.stringify(r.notes)}`);
+  assertNoLeak(r, [long], '解析报错');          // 任何 V8 版本都必须成立
+  const trimNotes = r.notes.filter(n => n.id === 'live-error-trimmed');
+  if (v8Echoes) {
+    assert.equal(trimNotes.length, 1, `摘掉回显就要点名,实得 ${JSON.stringify(r.notes)}`);
+  } else {
+    // 没有回显可摘:既不该有摘除痕迹,也不该改动原始报错
+    assert.equal(trimNotes.length, 0,
+      `这一版 V8 没有回显可摘,却报了点名 ${JSON.stringify(trimNotes)}`);
+    assert.equal(r.errors.live.message, rawMsg, '没有回显可摘时不许改动原始报错');
+  }
   // 摘掉的只有回显:错因描述与位置信息必须还在,否则这条报错就不可用了
   assert.match(r.errors.live.message, /Unexpected token/);
   assert.equal(r.errors.live.message, stripErrorEcho(rawMsg));

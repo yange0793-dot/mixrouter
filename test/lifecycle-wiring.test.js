@@ -17,9 +17,10 @@
 // 前置里逐个用例核对。涉及「停止」的用例只对**自己 spawn 的子进程**发信号,
 // 绝不对任何现役 pid 发信号。
 //
-// ⚠ 反证时**不要**用 `--test-name-pattern` 在本文件上单跑某几条:node:test 仍会执行被
-// 过滤掉的用例注册的 t.after,而它们的 server 从没 start 过,收尾会让进程挂住不退
-// (看起来像实现有死锁)。要验某条断言的鉴别力,改用**子进程副本**单跑那一条并给足超时。
+// ⚠ 反证时在本文件上单跑某几条断言是可行的,但**必须给足超时**:本文件曾在 Node 22 上
+// 单跑任何一条都被判 `--test-timeout` 超时(文件级 cancelled,用例全 ok)。真因不是筛选
+// ——本文件一个 t.after 都没有——而是 spawnShim 的超时看门狗用了 ref 状态的 setTimeout,
+// 见下面 raceExit 的注释。修掉之后筛选矩阵全绿(连零匹配的 pattern 也是 exit 0)。
 const { test } = require('node:test');
 const assert = require('node:assert/strict');
 const http = require('node:http');
@@ -63,6 +64,24 @@ function guard(t) {
 }
 
 const sleep = ms => new Promise(r => setTimeout(r, ms));
+
+// 「等子进程退出,超时就判负」的看门狗。
+//
+// ⚠ 这里的定时器**必须 unref**,否则它会在孩子早已退出之后继续把事件循环吊住:
+//   Promise.race 不会取消输的那一支,`sleep(40000)` 的定时器仍是 ref 状态,
+//   于是**每个用到这条路径的用例都凭空多出最多 40s 的进程尾巴**。
+//   CI 入口 scripts/run-tests.js 传的是 `--test-timeout=30000`,Node 22 把这截尾巴
+//   算进**文件级**时长 → 文件被判 test timed out / cancelled(用例本身全绿)。
+//   实测:本文件十条用例体合计 5.4s,进程却活 44.9s,差额正是这个定时器。
+//
+// unref 不会削弱看门狗:等待期间孩子的句柄本就在撑着事件循环,到点照常触发
+//   (已独立实测:/tmp/unref-mech.js —— 活孩子在场时 unref 定时器照响)。
+// 在 finally 里 clearTimeout,双保险。
+function raceExit(exited, ms) {
+  let wd;
+  const timeout = new Promise(r => { wd = setTimeout(() => r(null), ms); if (wd.unref) wd.unref(); });
+  return Promise.race([exited, timeout]).finally(() => clearTimeout(wd));
+}
 
 // 真发一次 HTTP(不是只看端口在不在):探针的 server 必须真能答。
 function get(port, p) {
@@ -163,7 +182,7 @@ function spawnShim(inject, { holdMs = 0, drainMs = wiredDrainMs(), timeoutMs = 2
     // 的真实红因盖掉。所以等得比实现该用的时间更长,让停止能跑完、好量出真实耗时。
     async stop() {
       child.kill('SIGTERM');
-      const e = await Promise.race([exited, sleep(40000).then(() => null)]);
+      const e = await raceExit(exited, 40000);
       if (!e) { try { child.kill('SIGKILL'); } catch {} throw new Error('探针 40s 内没退出'); }
       return e;
     },
@@ -368,7 +387,7 @@ test('W5 真入口端到端:真 SIGTERM → 收尾落盘被执行 + exit 0(退 0
     await sleep(30);
     const tStop = Date.now();
     child.kill('SIGTERM');                          // 只对这个自己 spawn 的 pid 发
-    const e = await Promise.race([exited, sleep(20000).then(() => null)]);
+    const e = await raceExit(exited, 20000);
     const elapsedMs = Date.now() - tStop;
     assert.ok(e, `发了 SIGTERM 但进程 20s 内没退出\n${out}\n${err}`);
     // 关键:退 0 且不是被信号打死。被打死 = launchd 立刻重新拉起 = 「停止」失效。
