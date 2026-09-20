@@ -184,7 +184,17 @@ test('GET /api/backups: 响应里不含配置正文的哨兵密钥(现役与备�
   // 先证明这个端点确实在工作(报出了那一份备份),否则"没漏"可能只是"什么都没返回"
   const claude = r.json.dirs.find(d => d.id === 'claude');
   assert.equal(claude.total, 1, '端点必须真的清点到了那份备份,否则这条断言会被空响应骗过');
-  assertNoLeak(r.text, [liveSecret, backupSecret, sk], 'GET /api/backups');
+  // ⚠ 扫描前先摘掉 `dir` 字段:`/api/backups` 会在 `dir` 里回本机备份目录的**绝对路径**,
+  // 而本用例的临时目录名是 `mixr-bak-api-XXXX` —— 它含 `k-api-`。
+  // `assertNoLeak` 会枚举哨兵的**所有** ≥6 字符子串,而 `sk-api` + base64url 随机段
+  // 在随机段以 `-` 开头时正好含 `k-api-`(base64url 字母表里有 `-`,实测约 1.49%),
+  // 于是响应里的**目录名**被报成"密钥泄漏"。
+  // 实测:818 字节的响应里出现的 `k-api-` 全部来自 `mixr-bak-api-ICTvve`,与哨兵无关。
+  // 这正是本文件开头那条规矩警告过的形态(哨兵本体不许带会撞上别处的结构),
+  // 只是这次撞上的是**路径**而不是别的字典词。路径不是配置正文,摘掉它再扫,
+  // 这条断言才真的在查它声称要查的东西 —— 其余字段一个不落,仍全扫。
+  const scan = r.text.replace(/"dir":"[^"]*"/g, '"dir":"<path>"');
+  assertNoLeak(scan, [liveSecret, backupSecret, sk], 'GET /api/backups');
   // 连键名也不行:ANTHROPIC_AUTH_TOKEN 是配置里的字段名,它不该跟着正文一起过来
   assert.ok(!r.text.includes('ANTHROPIC_AUTH_TOKEN'), '配置正文的键名同样不许出现');
   assert.ok(!r.text.includes('OPENAI_API_KEY'), '配置正文的键名同样不许出现');
