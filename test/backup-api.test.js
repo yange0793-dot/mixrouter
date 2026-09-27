@@ -570,3 +570,49 @@ test('DELETE /api/providers 失败时,槽位与路由的引用要跟着渠道一
   assert.equal((routesOnDisk.rules || []).find(r => r.id === 'r1').provider, id,
     'routes.json 同理');
 });
+
+// ---------------------------------------------------------------- 删渠道:第一段落盘就失败
+// 这条与上面那条"删渠道回滚"是**同一条路径上的不同触发点**,所以要各有一条用例。
+// 上面那条让**最后**一步(saveStore)失败;这条让**第一步**(saveSlots)失败 —— 而第一步
+// 此前是裸调、没有 try:它抛错时四处内存(store/current/slotMap/routes)已经全改完,
+// 接口却冒泡出一句裸的 `simulated`,用户以为删除失败、什么都没变。
+// 实测(探针,让 slots.json 的原子替换抛 EIO):HTTP 500 `{"error":"simulated"}`,
+// 内存里渠道 1→0、槽位已摘掉、current 已置空,而盘上 providers.json 原封不动。
+test('删渠道:第一段落盘(槽位)就失败时,四处内存与盘上都不许变', async t => {
+  wipeData();
+  t.after(wipeData);
+  const created = await post('/api/providers', { ...CHANNEL, name: 'DEL-FIRST', api_key: `sk-DF-${'f'.repeat(12)}` });
+  assert.equal(created.status, 200);
+  const id = created.json.id;
+  const slotPut = await post('/api/slots', { claude: { subagent: { provider: id, model: 'slot-model' } } }, 'PUT');
+  assert.equal(slotPut.status, 200, `夹具:槽位绑定失败 ${slotPut.text}`);
+  const routePut = await post('/api/routes', { rules: [{ id: 'r1', provider: id, enabled: true }] }, 'PUT');
+  assert.equal(routePut.status, 200, `夹具:路由绑定失败 ${routePut.text}`);
+
+  const slotsBefore = fs.readFileSync(path.join(DATA, 'slots.json'), 'utf8');
+  const providersBefore = fs.readFileSync(path.join(DATA, 'providers.json'), 'utf8');
+
+  // 只让**第一次** slots.json 落盘失败(前向那一次),好让回滚那次能成功 ——
+  // 两次都失败是"回滚也失败"那条分支,不在这里验。
+  const realRename = fs.renameSync;
+  let seen = 0;
+  fs.renameSync = (from, to) => {
+    if (String(to).endsWith('slots.json') && ++seen === 1) throw Object.assign(new Error('simulated'), { code: 'EIO' });
+    return realRename(from, to);
+  };
+  let res;
+  try { res = await del(`/api/providers/${id}`); } finally { fs.renameSync = realRename; }
+
+  assert.equal(res.status, 500, `夹具:这次删除必须失败(实得 ${res.status} ${res.text})`);
+  assert.ok(seen >= 2, `夹具:回滚那次落盘必须真的被尝试过(实得 ${seen} 次)`);
+  // 报错要说清是哪一步,不能是裸的 e.message
+  assert.match(res.json.error, /删除渠道失败/, `错误文案要能看出是哪一步;实得 ${res.text}`);
+  assert.equal(fs.readFileSync(path.join(DATA, 'slots.json'), 'utf8'), slotsBefore, '槽位必须写回原样');
+  assert.equal(fs.readFileSync(path.join(DATA, 'providers.json'), 'utf8'), providersBefore, '这一步没碰过渠道库,渠道库自然不该变');
+
+  const after = (await get('/api/state')).json;
+  assert.equal(after.providers.claude.some(p => p.id === id), true,
+    '内存里渠道要还在 —— 否则控制台显示它没了、盘上却还在');
+  assert.equal(after.slots.claude.find(s => s.name === 'subagent').provider, id, '内存槽位要回到原样');
+  assert.equal((after.routes.rules || []).find(r => r.id === 'r1').provider, id, '内存路由引用也要回到原样');
+});

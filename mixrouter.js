@@ -2032,19 +2032,31 @@ function apiHandler(req, res) {
         store[app] = store[app].filter(x => x.id !== prov.id);
         if (current[app] === prov.id) current[app] = null;
         if (current.zcode === prov.id) current.zcode = null;
-        // 引用该渠道的槽位一并摘除,免得别名路由到不存在的渠道
+        // 两处"改过没有"的标记**声明在 try 之外**:回滚分支要用它们决定写不写回盘,
+        // 而那个分支在 catch 里 —— 声明在 try 内部会变成 TDZ 引用错误(实测踩到:
+        // 回滚时抛 `routeChanged is not defined`,于是"回滚也失败"被误报)。
         let slotChanged = false;
+        let routeChanged = false;
+        // 引用该渠道的槽位一并摘除,免得别名路由到不存在的渠道
         for (const g of ['claude', 'codex']) {
           for (const [name, s] of Object.entries(slotMap[g])) {
             if (s && s.provider === prov.id) { delete slotMap[g][name]; slotChanged = true; }
           }
         }
+        // ⚠ 从这里开始**每一步落盘都可能在中间失败**,所以三段写在同一个 try 里。
+        // 此前只有最后那段 saveStore() 有 try —— 而 saveSlots()/saveRoutes() 是裸调,
+        // 它们抛错时 store/current/slotMap/routes **四处内存已经全改完**,函数却直接冒泡到
+        // 最外层那个 `send(e.statusCode || 500, { error: e.message })`,回一句裸的 `simulated`。
+        // 实测(探针,让 slots.json 的原子替换抛 EIO):HTTP 500 `{"error":"simulated"}`,
+        // 内存里渠道 1→0、槽位已摘掉、current 已置空,而盘上 providers.json 原封不动 ——
+        // 重启后渠道回来、槽位却没了。这与上面注释里描述的那条老缺陷是同一形状,只是触发点
+        // 从"最后一落盘"前移到了"第一落盘"。
+        try {
         if (slotChanged) saveSlots();
         // 引用该渠道的路由也要一并解开。以前只清槽位和 current,规则里留着已删渠道的 id:
         // 控制台照旧显示"已绑定",请求打上去却得到 503「没有匹配的路由,或路由未绑定渠道」——
         // 报错说没绑定、界面说有绑定,用户只能自己一个个去翻规则找僵尸引用。
         // 单选目标直接清空;池里的引用逐个摘掉(池空则该规则等同未绑定)。
-        let routeChanged = false;
         for (const rule of [...(routes.rules || []), routes.default]) {
           if (!rule) continue;
           if (rule.provider === prov.id) { rule.provider = ''; routeChanged = true; }
@@ -2054,10 +2066,14 @@ function apiHandler(req, res) {
           }
         }
         if (routeChanged) saveRoutes();
-        try { saveStore(); }
-        catch (e) {
+        saveStore();
+        } catch (e) {
           // 三处一起回滚(包括把槽位与路由重新落盘)。回滚本身若也失败,就只能如实报出去:
           // 那时盘上是不一致的,不能回一句"删除失败"让人以为什么都没变。
+          //
+          // 回滚里那两次落盘**要不要做**只看 slotChanged/routeChanged,不看"失败在哪一步":
+          // 盘上可能已经被前两步写过(比如 saveRoutes 抛错时 slots.json 已经落了新的),
+          // 所以只要这一轮改过就得写回旧值。多写一次的代价是零(写的是原内容)。
           store[app].push(removed);
           current = { ...current, ...snapshot.current };
           slotMap = snapshot.slotMap;
@@ -2066,9 +2082,9 @@ function apiHandler(req, res) {
             if (slotChanged) saveSlots();
             if (routeChanged) saveRoutes();
           } catch (rb) {
-            return sendErr(500, `写入渠道库失败: ${e.message};回滚槽位/路由也失败: ${rb.message} —— 盘上已不一致,请检查 slots.json 与 routes.json`);
+            return sendErr(500, `删除渠道失败: ${e.message};回滚槽位/路由也失败: ${rb.message} —— 盘上已不一致,请检查 slots.json 与 routes.json`);
           }
-          return sendErr(500, '写入渠道库失败: ' + e.message);
+          return sendErr(500, '删除渠道失败: ' + e.message);
         }
         const w = drainStoreWarnings();
         return send(200, { ok: true, ...(w ? { warnings: w } : {}) });
