@@ -49,6 +49,14 @@ const server = http.createServer((req, res) => {
     if (mode === 'drip') {
       // 一直有字节,但永远不结束:空闲看门狗被每次字节重置,只有总 deadline 收得住它
       res.writeHead(200, { 'content-type': 'text/event-stream' });
+      // 头必须在**第一次 write 之前**就上路。原来这里靠 setInterval(150) 的第一次回调去 flush
+      // 头部:那一刻距 writeHead 已经过了 150ms 上下,而这套夹具的流式首字节预算只有 400ms ——
+      // 剩下的余量在共享 CI runner 上会被一次调度推迟吃干净。
+      // CI 实测(run 36308749561,Node 18):`运输层等不到响应头 → 首字节超时(400ms)`,
+      // 断言里却写着"这一条只可能是总 deadline 干的"。本机把桩上游 flush 头的那一跳
+      // 人为推迟到 400ms 之后也能复现同一条失败(见 docs/changes/2026-09-27.md)。
+      // 现在先 write 一个字节,头**同步**就上路,150ms 的心跳只用来产生"字节在流动"这件事。
+      res.write(': 起流\n\n');
       const t = setInterval(() => { try { res.write('data: 滴\n\n'); } catch {} }, 150);
       res.on('close', () => clearInterval(t));
       return;
@@ -180,8 +188,13 @@ test('流式:上游一直不发响应头,按流式首字节预算收,不等非�
   const log = lastRequestLog();
   assert.strictEqual(log.err_class, 'timeout');
   assert.ok(log.err.includes('首字节超时'), `实际:${log.err}`);
-  // 非流式那一档是 4000ms:必须按流式的 400ms 收,而不是陪着等到非流式的预算
-  assert.ok(r.ms < 700, `要在流式首字节预算(400ms)附近收,实际 ${r.ms}ms`);
+  // 非流式那一档是 4000ms:必须按流式的 400ms 收,而不是陪着等到非流式的预算。
+  // 上界**不能贴着 400ms 写**:本夹具在共享 CI runner 上实测到 782ms(预算 400ms,
+  // 定时器回调被调度推迟),于是原来是 `r.ms < 700` 的断言报出"要在流式首字节预算附近收,
+  // 实际 782ms"—— 判据没错,但余量不够,红的时候看起来像实现选错了档位。
+  // 这里的目的是"选的是 400ms 那一档,不是 4000ms 那一档",2000ms 足以分开两者
+  // (真退回非流式档会得到 ~4000ms,仍然红),而给调度留了 4 倍余量。
+  assert.ok(r.ms < 2000, `要在流式首字节预算(400ms)附近收,而不是非流式的 4000ms;实际 ${r.ms}ms`);
 });
 
 test('非流式:上游给了头却永远不结束 body,到点就收并如实记 timeout', async () => {

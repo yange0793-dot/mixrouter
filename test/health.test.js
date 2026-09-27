@@ -27,6 +27,7 @@ process.env.MIXR_BREAKER_FAILURE_THRESHOLD = '3';
 const { createHealth } = require('../lib/upstream-health.js');
 const mod = require('../mixrouter.js');
 const { sessionIdentity, errorClass, normalizeRule, _state } = mod;
+const { waitFor } = require('./wait-for.js');
 
 // ---------------------------------------------------------------- 熔断器单元(假时钟)
 test('熔断器:连败到阈值开路,期满后半开,探测成功闭合', () => {
@@ -335,13 +336,24 @@ test('default 路由也吃配置的策略:priority 不再退回轮转', async ()
   assert.strictEqual(c.headers['x-mixrouter-provider'], 'provB', '首选进冷却后降级到下一个');
 });
 
-test('加权池:冷却中的成员退出轮转,恢复后能重新进轮转', async () => {
+test('加权池:冷却中的成员退出轮转,恢复后能重新进轮转', async t => {
   setRoutes([{ id: 'rw', match: 'opus', pool: [{ provider: 'pa', weight: 3 }, { provider: 'pb', weight: 1 }], strategy: 'weighted', enabled: true }]);
-  _state.cooldowns = { pa: Date.now() + 60 }; // 短冷却,很快过期
+  // 冷却**按需续期**,不写成一个固定的小毫秒数。
+  // 以前是 `Date.now() + 60`:4 次串行 HTTP 请求在共享 runner 上耗过 60ms 是常事,
+  // 冷却自己就过期了,断言报出"冷却期内全部落到 pb"—— 一句听起来像**路由策略坏了**的话,
+  // 而策略是对的(实测 Node 18 并发跑全集复现)。
+  // 现在每次请求前重下一次冷却:只要 for 循环还在跑,pa 就一定是冷的,
+  // 断言说的就真是"冷却中的成员退出了轮转"。
+  const keepCold = () => { _state.cooldowns = { pa: Date.now() + 60000 }; };
   const during = [];
-  for (let i = 0; i < 4; i++) during.push((await callWithSession(`w-c-${i}`)).headers['x-mixrouter-provider']);
+  for (let i = 0; i < 4; i++) {
+    keepCold();
+    during.push((await callWithSession(`w-c-${i}`)).headers['x-mixrouter-provider']);
+  }
   assert.ok(during.every(x => x === 'provB'), '冷却期内全部落到 pb');
-  await new Promise(ok => setTimeout(ok, 120));
+  // 等冷却**真的**过期(而不是等一个"应该够了"的毫秒数),再让 pa 重新参与轮转
+  _state.cooldowns = { pa: Date.now() + 60 };
+  await waitFor(() => !mod.inCooldown('pa'), { label: '短冷却已过期' });
   const after = [];
   for (let i = 0; i < 8; i++) after.push((await callWithSession(`w-r-${i}`)).headers['x-mixrouter-provider']);
   const nA = after.filter(x => x === 'provA').length;

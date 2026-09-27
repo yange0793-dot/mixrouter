@@ -43,6 +43,7 @@ const os = require('node:os');
 const path = require('node:path');
 const { spawnSync } = require('node:child_process');
 const { createLifecycle, WARN, DEFAULT_DRAIN_TIMEOUT_MS } = require('../lib/server/lifecycle.js');
+const { waitFor } = require('./wait-for.js');
 
 const RESERVED_PORTS = [8787, 8788];
 const HOST = '127.0.0.1';
@@ -228,9 +229,15 @@ test('M4 短在途请求被等完:不掐断、forced=false', async t => {
   used(report.proxy.port); used(report.ui.port);
 
   const inflight = get(report.proxy.port);
-  await sleep(60);
+  // 等"处理函数真的被调用了",不是等一个乐观的毫秒数。
+  // 以前这里写 `await sleep(60); const stopping = lc.stop(); await sleep(30); release();` ——
+  // 共享 CI runner 上这 90ms 总预算会被调度延迟吃掉,release 还是 null,
+  // 于是报 `release is not a function`(实测 Node 18 并发跑全集复现),
+  // 一句指向**夹具自己**的 TypeError,读的人却会先去查 lifecycle 实现。
+  // 等句柄到位之后,再留 20ms 让 stop 真的进入排空状态(那一段是在等实现做事,不是在等调度)。
+  await waitFor(() => release, { label: '在途请求已被处理(处理函数已赋值)' });
   const stopping = lc.stop();
-  await sleep(30);
+  await sleep(20);
   release();                                    // 排空窗口内答完
   const result = await stopping;
   assert.equal(result.forced, false, '不该走到强清');
@@ -260,7 +267,7 @@ test('M4b 排空期间**周期**扫空闲连接:stop 远快于 keepAliveTimeout'
   assert.ok(countFree(agent) >= 1, '夹具应当留下一条空闲 keepalive 连接');
 
   const inflight = getKeepAlive(agent, report.proxy.port, '/slow');
-  await sleep(60);
+  await waitFor(() => release, { label: '在途请求已被处理(处理函数已赋值)' });
   const t0 = Date.now();
   const stopping = lc.stop();
   await sleep(20);
@@ -295,7 +302,7 @@ test('M4c 反证:扫描间隔调大,stop 确实变慢(且不是被超时强清�
     const agent = agentFor();
     await getKeepAlive(agent, report.proxy.port, '/fast');
     const inflight = getKeepAlive(agent, report.proxy.port, '/slow');
-    await sleep(60);
+    await waitFor(() => release, { label: '在途请求已被处理(处理函数已赋值)' });
     const t0 = Date.now();
     const stopping = lc.stop();
     await sleep(20);
