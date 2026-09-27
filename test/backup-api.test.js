@@ -519,3 +519,54 @@ test('写渠道库失败时,上一次的轮换预警不许漏进下一次成功�
   assert.deepEqual(ok.json.warnings, undefined,
     '上一次失败留下的预警不许跟到这一次 —— 它说的是上一次那份备份,与这次操作无关');
 });
+
+test('DELETE /api/providers 失败时,槽位与路由的引用要跟着渠道一起回滚(只回滚一处比不做更坏)', async t => {
+  // 这一条不在"备份"的题目里,但它是同一次改动撞出来的:`DELETE` 会动**三处**状态
+  // (渠道库 / 槽位表 / 路由规则),而旧代码只回滚了渠道数组 —— 槽位与路由的引用在
+  // saveStore 之前就已经摘掉并各自落盘了。于是 HTTP 回 500「删除失败」,用户以为什么都
+  // 没发生,而盘上槽位已经空了:下一次重启,渠道回来了、绑它的槽位是空的。
+  // 实测(探针):槽位从 {provider: id, model: 'm'} 变成 {provider: '', model: ''},规则里的
+  // provider 也被清空。回滚只做一处比不做更坏 —— 它让人以为已经回滚过了。
+  wipeData();
+  t.after(wipeData);
+  const created = await post('/api/providers', { ...CHANNEL, name: 'RB', api_key: `sk-RB-${'q'.repeat(12)}` });
+  assert.equal(created.status, 200);
+  const id = created.json.id;
+  // 让这个渠道被一个槽位和一条路由引用着 —— 删除时这两处都会被改写
+  const slotPut = await post('/api/slots', { claude: { subagent: { provider: id, model: 'slot-model' } } }, 'PUT');
+  assert.equal(slotPut.status, 200, `夹具:槽位绑定失败 ${slotPut.text}`);
+  const routePut = await post('/api/routes', { rules: [{ id: 'r1', provider: id, enabled: true }] }, 'PUT');
+  assert.equal(routePut.status, 200, `夹具:路由绑定失败 ${routePut.text}`);
+
+  const before = (await get('/api/state')).json;
+  const slotBefore = before.slots.claude.find(s => s.name === 'subagent');
+  assert.equal(slotBefore.provider, id, '夹具:槽位确实绑在这个渠道上');
+
+  // 让落盘在**原子替换**那一步失败(备份照常发生,只有替换失败)。
+  const realRename = fs.renameSync;
+  fs.renameSync = (from, to) => {
+    if (String(to).endsWith(DATA_POOL_BASE)) throw Object.assign(new Error('simulated rename failure'), { code: 'EIO' });
+    return realRename(from, to);
+  };
+  let res;
+  try { res = await del(`/api/providers/${id}`); } finally { fs.renameSync = realRename; }
+  assert.equal(res.status, 500, `夹具:这次删除必须失败(实得 ${res.status} ${res.text})`);
+
+  const after = (await get('/api/state')).json;
+  assert.equal(after.providers.claude.some(p => p.id === id), true, '渠道要回来(旧代码这条已经对了)');
+  const slotAfter = after.slots.claude.find(s => s.name === 'subagent');
+  assert.equal(slotAfter.provider, id, '槽位对它的引用必须一起回来 —— 否则渠道在、槽位空,是另一种不一致');
+  assert.equal(slotAfter.model, 'slot-model', '槽位其余字段一个字都不该丢');
+  const ruleAfter = (after.routes.rules || []).find(r => r.id === 'r1');
+  assert.equal(ruleAfter.provider, id, '路由规则里的引用同样要回来');
+
+  // 内存对了还不够:**盘上**也得是对的。槽位与路由各自在删除过程中落过一次盘,
+  // 回滚若没把它们写回去,重启之后就是另一个样子。
+  // 盘上 slots.json 里那一组是**对象表**(名字 → 条目),不是数组 —— 与 /api/state 的公开视图不同形。
+  const slotsOnDisk = JSON.parse(fs.readFileSync(path.join(DATA, 'slots.json'), 'utf8'));
+  assert.equal(slotsOnDisk.claude.subagent.provider, id,
+    'slots.json 里也必须恢复 —— 只改内存的话重启后又变空');
+  const routesOnDisk = JSON.parse(fs.readFileSync(path.join(DATA, 'routes.json'), 'utf8'));
+  assert.equal((routesOnDisk.rules || []).find(r => r.id === 'r1').provider, id,
+    'routes.json 同理');
+});

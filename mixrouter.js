@@ -1916,6 +1916,27 @@ function apiHandler(req, res) {
       if (req.method === 'DELETE') {
         const app = providerApp(prov.id);
         const removed = prov;
+        // 这一次删除会动**三处**状态:渠道库、槽位表、路由规则。三处必须一起成功,或者
+        // 一起回到原样 —— 回滚只做一处比不做更坏。
+        //
+        // 以前只回滚了渠道数组:槽位与路由的引用在 `saveStore()` **之前**就已经被摘掉、
+        // 并且已经各自落盘了(saveSlots / saveRoutes)。于是"写入渠道库失败"这条路径实际
+        // 做的是:内存里把渠道放回去,而盘上槽位与路由里对它的引用已经没了。下一次重启,
+        // 渠道回来了、绑定它的槽位是空的 —— 而 HTTP 回的是 500「删除失败」,用户以为什么
+        // 都没发生。实测(2026-09-27 探针,让原子替换那一步抛 EIO):渠道确实还在,而槽位
+        // 从 `{provider: id, model: 'm'}` 变成 `{provider: '', model: ''}`,规则里的
+        // provider 也被清空 —— 两处都已写进盘。
+        //
+        // 快照必须**在 mutate 之前**取,而且必须**深拷贝**。两处都不显然:
+        //   · 槽位的摘除是 `delete slotMap[g][name]` —— **原地改嵌套对象**。存引用的话,
+        //     回滚时拿到的是那个已经被改过的对象(实测踩过:渠道与路由都回来了,唯独槽位
+        //     还是空的)。routes 同理,它在上面也是原地改 `rule.provider`。
+        //   · store 的恢复是 `push` 回去,数组本身没被替换,所以不需要快照。
+        const snapshot = {
+          current: { ...current },
+          slotMap: structuredClone(slotMap),
+          routes: structuredClone(routes),
+        };
         store[app] = store[app].filter(x => x.id !== prov.id);
         if (current[app] === prov.id) current[app] = null;
         if (current.zcode === prov.id) current.zcode = null;
@@ -1943,8 +1964,18 @@ function apiHandler(req, res) {
         if (routeChanged) saveRoutes();
         try { saveStore(); }
         catch (e) {
-          // 没删干净:把渠道放回去,免得"接口报错、渠道却已经从内存里没了"
+          // 三处一起回滚(包括把槽位与路由重新落盘)。回滚本身若也失败,就只能如实报出去:
+          // 那时盘上是不一致的,不能回一句"删除失败"让人以为什么都没变。
           store[app].push(removed);
+          current = { ...current, ...snapshot.current };
+          slotMap = snapshot.slotMap;
+          routes = snapshot.routes;
+          try {
+            if (slotChanged) saveSlots();
+            if (routeChanged) saveRoutes();
+          } catch (rb) {
+            return sendErr(500, `写入渠道库失败: ${e.message};回滚槽位/路由也失败: ${rb.message} —— 盘上已不一致,请检查 slots.json 与 routes.json`);
+          }
           return sendErr(500, '写入渠道库失败: ' + e.message);
         }
         const w = drainStoreWarnings();
