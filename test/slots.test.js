@@ -284,3 +284,87 @@ test('PUT /api/routes 落盘失败:接口回 500,且内存与盘都不许变(此
   assert.equal(live(), 'ORIGINAL', '内存必须回滚 —— 转发读的是内存,不然"保存失败"的新规则已经在路由了');
   assert.equal(onDisk(), 'ORIGINAL', '盘上当然也不能变');
 });
+
+// 把"在走路由"这件事退回直连态(内存与盘上 providers.json 一起改)。
+// 本文件里别的用例可能已经切过路由,而"失败后 current 要回到原值"在**原值就是 @router**
+// 时恒真 —— 这个坑在 claude-split 那边实测踩到过,这里显式把起点摆正。
+function resetCurrentToDirect() {
+  const pf = path.join(TMP, 'providers.json');
+  if (fs.existsSync(pf)) {
+    const raw = JSON.parse(fs.readFileSync(pf, 'utf8'));
+    raw.current = { ...raw.current, claude: null };
+    fs.writeFileSync(pf, JSON.stringify(raw, null, 2) + '\n');
+  }
+  mod._state.current = { ...mod._state.current, claude: null };
+  assert.notEqual(mod._state.current.claude, mod.ROUTER_ID, '夹具:起点必须是"没在走路由"');
+}
+
+// ---------------------------------------------------------------- 切换客户端失败时必须整体回退
+// 这条与 claude-split / 删渠道 / PUT /api/slots 是**同一个形状**,只是位置不同:
+// 写路径的先后顺序与它自己那句注释正好相反(注释写"切换失败不该写渠道库",代码是
+// 先写客户端、后 saveStore)。于是一旦渠道库落盘失败,接口回 500,而**用户的
+// ~/.claude/settings.json 已经被改成路由模式了** —— 他以为没切成。
+//
+// 这两扇门(直连与路由)是控制台的两个主按钮,所以两扇都要有一条,不能只验一扇。
+// 断言的是"客户端配置一个字节都没变",不是"接口回了 500":后者在缺陷存在时也是 500。
+function blockProvidersWrite() {
+  const real = fs.renameSync;
+  fs.renameSync = (from, to) => {
+    if (String(to).endsWith('providers.json')) throw Object.assign(new Error('simulated'), { code: 'EIO' });
+    return real(from, to);
+  };
+  return () => { fs.renameSync = real; };
+}
+// 反过来:让**客户端配置**那一步失败(渠道库那一步已经成功落盘)。
+function blockClientWrite() {
+  const real = fs.renameSync;
+  fs.renameSync = (from, to) => {
+    if (String(to).endsWith('settings.json')) throw Object.assign(new Error('simulated'), { code: 'EIO' });
+    return real(from, to);
+  };
+  return () => { fs.renameSync = real; };
+}
+
+test('切路由模式:渠道库落盘失败时,客户端配置一个字节都不许变', async () => {
+  const before = fs.readFileSync(process.env.MIXR_CLAUDE_SETTINGS, 'utf8');
+  resetCurrentToDirect();                       // 起点必须是"没在走路由",否则断言恒真
+  const currentBefore = mod._state.current.claude;
+  const restore = blockProvidersWrite();
+  let r;
+  try { r = await api('/api/router/claude', {}); } finally { restore(); }
+  assert.equal(r.status, 500, `夹具:这次切换必须失败(实得 ${r.status} ${r.text})`);
+  assert.match(r.data.error, /写入渠道库失败/, `要能看出是哪一步没成;实得 ${r.text}`);
+  assert.equal(fs.readFileSync(process.env.MIXR_CLAUDE_SETTINGS, 'utf8'), before,
+    '渠道库都没写进去,客户端就不该被指到本机代理上');
+  assert.equal(mod._state.current.claude, currentBefore, '内存 current 要回到原样(它根本没被改成 @router)');
+});
+
+test('直连切换:渠道库落盘失败时,客户端配置同样一个字节都不许变', async () => {
+  const before = fs.readFileSync(process.env.MIXR_CLAUDE_SETTINGS, 'utf8');
+  resetCurrentToDirect();
+  const restore = blockProvidersWrite();
+  let r;
+  try { r = await api('/api/switch/pa', { app: 'claude' }); } finally { restore(); }
+  assert.equal(r.status, 500, `夹具:这次切换必须失败(实得 ${r.status} ${r.text})`);
+  assert.match(r.data.error, /写入渠道库失败/, `要能看出是哪一步没成;实得 ${r.text}`);
+  assert.equal(fs.readFileSync(process.env.MIXR_CLAUDE_SETTINGS, 'utf8'), before,
+    '直连切换失败时,客户端的 BASE_URL/AUTH_TOKEN 不该被换成这个渠道的');
+  assert.equal(mod._state.current.claude, null);
+});
+
+test('切路由模式:客户端配置写不进去时,渠道库的 current 必须退回原样', async () => {
+  resetCurrentToDirect();
+  const currentBefore = mod._state.current.claude;
+  const liveBefore = fs.readFileSync(process.env.MIXR_CLAUDE_SETTINGS, 'utf8');
+  const restore = blockClientWrite();
+  let r;
+  try { r = await api('/api/router/claude', {}); } finally { restore(); }
+  assert.equal(r.status, 500, `夹具:这次切换必须失败(实得 ${r.status} ${r.text})`);
+  assert.match(r.data.error, /写入客户端配置失败/, `要能看出是哪一步没成;实得 ${r.text}`);
+  assert.equal(fs.readFileSync(process.env.MIXR_CLAUDE_SETTINGS, 'utf8'), liveBefore, '客户端没写成就该保持原样');
+  // 这一步最容易漏:客户端没切过去,而渠道库已经把 current 记成 @router 了 ——
+  // 那时控制台显示"走路由"、实际客户端直连,重启后两边也不会自己收敛。
+  assert.equal(mod._state.current.claude, currentBefore, '内存 current 要退回去');
+  const onDisk = JSON.parse(fs.readFileSync(path.join(TMP, 'providers.json'), 'utf8'));
+  assert.equal(onDisk.current.claude, currentBefore, 'current 是落过盘的,回退也必须写回盘上');
+});

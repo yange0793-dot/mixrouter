@@ -275,6 +275,52 @@ function withStoreRollback(mutate) {
     throw e;
   }
 }
+// 切换客户端配置的**唯一编排**(/api/switch 与 /api/router 两扇门共用)。
+// 这两扇门此前都犯了同一个错:先改客户端、后 saveStore —— 而渠道库落盘失败时接口回 500,
+// 用户的 ~/.claude/settings.json / ~/.codex/config.toml 已经改完了(`withStoreRollback`
+// 回滚的是**内存**里的 current,回不到客户端那一边)。实测:HTTP 500
+// `{"error":"写入渠道库失败: simulated"}`,而 settings.json 里 BASE_URL/AUTH_TOKEN
+// 与全部混进来的槽位别名都在。
+//
+// 顺序必须是"渠道库落盘 → 客户端写入":前者失败时什么副作用都还没发生,直接返回即可;
+// 后者失败时把渠道库退回去。客户端那一步**失败即原子未生效**(writeFileAtomic 要么整份换新、
+// 要么原样不动),所以不需要"写回旧内容"。
+//
+//   write  —— 真正改客户端配置的那一步,返回 { warnings }(备份池轮换预警)
+//   value —— 渠道库 current 要记的值(渠道 id 或 ROUTER_ID)
+function applyClientSwitch(app, write, value) {
+  const before = { ...current };
+  current[app] = value;
+  try { saveStore(); }
+  catch (e) {
+    current = before;
+    throw Object.assign(new Error('写入渠道库失败: ' + e.message), { statusCode: 500 });
+  }
+  try { return write() || {}; }
+  catch (e) {
+    // 客户端没改成就把 current 退回去,免得"控制台说在走路由、客户端却还直连"。
+    current = before;
+    try { saveStore(); }
+    catch (rb) {
+      throw Object.assign(new Error(`写入客户端配置失败: ${e.message};回退渠道库也失败: ${rb.message} —— 盘上已不一致,请检查 providers.json`), { statusCode: 500 });
+    }
+    // **原样透传 4xx**(校验类的拒绝:settings.json 解析不了、ZCode 的 wire_api 不认识……)。
+    // 那不是"写客户端配置失败",是"你给的参数不对",回 500 会把用户引到错误的方向;
+    // 而且这条路上的 4xx 一定是**在改客户端之前**抛的,所以连"可能已经写了一半"都不成立。
+    const code = e.statusCode || 500;
+    throw Object.assign(new Error(code < 500 ? e.message : '写入客户端配置失败: ' + e.message), { statusCode: code });
+  }
+}
+
+// 切换失败时给用户的那句话。zcode 那条是自己的配置格式问题(与渠道库无关),措辞单列。
+function clientSwitchMessage(app, e) {
+  if (app === 'zcode' && !e.statusCode) return '写入 ZCode 配置失败，请检查配置格式、权限及自有 provider 冲突';
+  // 两步各自点名了就不用再套一层;其余仍保持原来的"写入配置失败: <原文>",
+  // 免得为这次改动顺手动了一批用户看得见的文案。
+  if (/^写入(渠道库|客户端配置)失败/.test(e.message)) return e.message;
+  return '写入配置失败: ' + e.message;
+}
+
 const storeOf = app => (app === 'codex' ? store.codex : store.claude);
 const findProvider = id => store.claude.find(p => p.id === id) || store.codex.find(p => p.id === id) || null;
 const providerApp = id => store.claude.some(p => p.id === id) ? 'claude' : (store.codex.some(p => p.id === id) ? 'codex' : null);
@@ -398,30 +444,17 @@ function configureClaudeSplit(body) {
   // 两步都可能失败,所以两步各自带回滚 —— 回滚本身若也失败,如实说出去,不回一句
   // "应用失败"让人以为什么都没变。
   if (body.apply) {
-    // 只需要快照 current:客户端配置的修正在**它自己的写入成功之后**没有任何可能抛出的语句
-    // (writeFileAtomic 要么整份换成新的、要么原样不动),所以那一步不需要"回滚旧内容"。
-    const before = { current: { ...current } };
-    current.claude = ROUTER_ID;
-    try { saveStore(); }
-    catch (e) {
-      current = before.current;
-      slotMap = previous;
-      try { saveSlots(); } catch { /* 尽力而为;下面那两处已回到原样,盘上 slots 也只是"多了一次等价写入" */ }
-      throw Object.assign(new Error('写入渠道库失败: ' + e.message), { statusCode: 500 });
-    }
     try {
-      // 客户端配置的备份池轮换预警**也要带出去**(这条路径此前把它整个丢了:
-      // switchClaudeRouter 返回 { warnings },这里没接)。与渠道库那条同一个道理 ——
-      // 池满时最老那份已经被清掉了,点按钮的人得当场知道。
-      clientWarnings = switchClaudeRouter({ slots: true });
+      // 与另外两扇切换门走**同一条编排**(见 applyClientSwitch):先落盘 current、再改客户端。
+      // 客户端配置的备份池轮换预警也由它带出来 —— 这条路径此前把它整个丢了
+      // (switchClaudeRouter 返回 { warnings },这里没接)。
+      clientWarnings = applyClientSwitch('claude', () => switchClaudeRouter({ slots: true }), ROUTER_ID);
     } catch (e) {
-      // 客户端没改成就把 current 退回去,免得"控制台说在走路由、客户端却还直连"。
-      current = before.current;
-      try { saveStore(); }
-      catch (rb) {
-        throw Object.assign(new Error(`写入客户端配置失败: ${e.message};回退渠道库也失败: ${rb.message} —— 盘上已不一致,请检查 providers.json`), { statusCode: 500 });
-      }
-      throw Object.assign(new Error('写入客户端配置失败: ' + e.message), { statusCode: 500 });
+      // 槽位那一步已经落盘了(它排在最前),所以要跟着退回去 ——
+      // 否则"应用失败"之后槽位表里已经多了一套指向新渠道的槽,而渠道库那边什么都没变。
+      slotMap = previous;
+      try { saveSlots(); } catch { /* 尽力而为;内存与盘上至多多了一次等价写入 */ }
+      throw e;
     }
   }
   // 这一条不是 HTTP 路径(configureClaudeSplit 被拆分配置与 CLI 两处调用),所以这里取走
@@ -2045,15 +2078,17 @@ function apiHandler(req, res) {
       const app = b.app === undefined ? group : b.app;
       if (app !== 'zcode' && app !== group) return sendErr(400, '客户端与渠道协议组不兼容');
       if (!prov.api_key) return sendErr(400, '渠道未配置 API Key,无法切换');
+      // ⚠ 顺序是语义:先落盘渠道库,成功了再改客户端 —— 与下面那条注释反过来做过的代价,
+      // 实测是"接口回 500、而用户的 ~/.claude/settings.json 已经被指向本机代理"。
+      // 那时他以为没切成,重启后从盘上读回的 current 还是旧的,两边不会自己收敛。
+      // 所以走同一条编排(见 applyClientSwitch),别在这里再写一遍先后顺序。
       let warnings;
-      try {
+      try { ({ warnings } = applyClientSwitch(app, () => {
         if (app === 'zcode') switchZcode(prov);
-        else if (app === 'claude') ({ warnings } = switchClaude(prov));
-        else ({ warnings } = switchCodex(prov));
-      } catch (e) { return send(e.statusCode || 500, { error: app === 'zcode' && !e.statusCode ? '写入 ZCode 配置失败，请检查配置格式、权限及自有 provider 冲突' : '写入配置失败: ' + e.message }); }
-      try {
-        withStoreRollback(() => { current[app] = prov.id; });
-      } catch (e) { return sendErr(500, '写入渠道库失败: ' + e.message); }
+        else if (app === 'claude') return switchClaude(prov);
+        else return switchCodex(prov);
+      }, prov.id)); }
+      catch (e) { return send(e.statusCode || 500, { error: clientSwitchMessage(app, e) }); }
       // 备份池轮换如实带出去(见 backupWithWatch):池满时最老那份在本次写入过程中已被清出,
       // 只进 console.warn 的话,点按钮的人当场看不见,事后也不会想起去看日志。
       return send(200, { ok: true, app, live: liveState()[app], ...(warnings && warnings.length ? { warnings } : {}) });
@@ -2076,10 +2111,8 @@ function apiHandler(req, res) {
       if (app === 'codex' && store.codex.every(p => !String(p.model || '').trim()))
         return sendErr(400, 'Codex 组渠道都没有填模型名,先补上模型名再切路由模式(否则会写出空 model)');
       let warnings;
-      try { ({ warnings } = switchRouter(app, b) || {}); } catch (e) { return send(e.statusCode || 500, { error: app === 'zcode' && !e.statusCode ? '写入 ZCode 配置失败，请检查配置格式、权限及自有 provider 冲突' : '写入配置失败: ' + e.message }); }
-      try {
-        withStoreRollback(() => { current[app] = ROUTER_ID; });
-      } catch (e) { return sendErr(500, '写入渠道库失败: ' + e.message); }
+      try { ({ warnings } = applyClientSwitch(app, () => switchRouter(app, b) || {}, ROUTER_ID)); }
+      catch (e) { return send(e.statusCode || 500, { error: clientSwitchMessage(app, e) }); }
       return send(200, { ok: true, app, live: liveState()[app], ...(warnings && warnings.length ? { warnings } : {}), ...(app === 'claude' && b.slots ? { slots: slotsPublic().claude } : {}) });
     }
 
