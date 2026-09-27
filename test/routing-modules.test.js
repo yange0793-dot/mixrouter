@@ -668,3 +668,66 @@ test('require 主模块不会自启服务:进程立即退出且不写 stdout', t
   assert.equal(r.stdout.trim(), 'ok');
   assert.equal(r.signal, null, '不得挂住(挂住说明 require 时起了服务)');
 });
+
+// ---------------------------------------------------------------- 会话落盘的三个失败面
+// 这三条都是**库层**的行为,所以在这里用 stub 的 saveJson 直接验,不走 HTTP。
+// 起因:并发跑全集时 audit-fixes 因为 `sessions.json...tmp` 的 EACCES 炸过一次
+// (那个 EACCES 是**测试夹具自己**造的,不是产品缺陷),但顺着查下去发现落盘这条路上
+// 有三个真的缺陷 —— 下面每条钉一个。
+
+test('落盘失败后这份改动必须还能重试(dirty 不许在写成功之前被清)', () => {
+  // 以前是 `dirty = false; saveJson(...)`:写失败时这份改动已经被记成"落过盘"了。
+  // 后果不是"这次没写进去",而是"**以后也不会再写**"——内存里那份改动还在,
+  // 于是控制台看着改了、重启就变回去,而且没有任何提示。
+  let fail = true;
+  const writes = [];
+  const { store } = mkStore({
+    deps: {
+      saveJson: (f, d) => {
+        writes.push(fail ? 'FAIL' : 'OK');
+        if (fail) throw Object.assign(new Error('EACCES'), { code: 'EACCES' });
+      },
+    },
+  });
+  store.sessions.set('a', { app: 'claude', lastUsed: 1 });
+  store.saveSoon();
+  // 直接调 flush 模拟"下一次落盘"(去抖那次是异步的,这里要的是同一个判据)
+  assert.throws(() => store.flush(), /EACCES/, '第一次落盘该抛出去');
+  assert.deepEqual(writes, ['FAIL'], '夹具:第一次必须真的试过写');
+  fail = false;
+  store.flush();
+  assert.deepEqual(writes, ['FAIL', 'OK'], '写失败过的那份改动必须还会被重试');
+});
+
+test('去抖落盘失败不许抛成 uncaughtException:走 onSaveError,且进程继续', async () => {
+  // saveSoon 的定时器回调没人接得住它抛的错。实测(探针让原子替换抛 EACCES):
+  // 异常从 Timeout._onTimeout 冒到顶层 —— 常驻进程里这是个 uncaughtException,
+  // 而这次改动还永远不会落盘(见上一条),两件事叠在一起最难查。
+  const seen = [];
+  const { store } = mkStore({
+    deps: {
+      saveJson: () => { throw Object.assign(new Error('磁盘满了'), { code: 'ENOSPC' }); },
+      onSaveError: e => seen.push(e.message),
+    },
+  });
+  store.sessions.set('a', { app: 'claude', lastUsed: 1 });
+  store.saveSoon();
+  await new Promise(ok => setTimeout(ok, 1300));   // 过掉 1s 去抖窗口
+  assert.deepEqual(seen, ['磁盘满了'], '失败要如实报给 onSaveError,而不是抛出去');
+});
+
+test('flush(force):内存刚被改过时,不靠 dirty 标记也必须真写一次', () => {
+  // 控制台的会话三扇门(清空/钉定/解绑)是**直接改内存**再落盘的,没有经过 saveSoon,
+  // 所以 dirty 还是 false。以前 flush 只看 dirty,于是它直接早退:
+  // 接口回 200「已清空」、内存空了、盘上一条不少。
+  // 实测(探针让原子替换抛 EACCES 之前的那次正常路径):`DELETE /api/sessions`
+  // → 200 `{"ok":true,"cleared":true}`,内存 2→0,盘上仍是 2 条。
+  const saved = [];
+  const { store } = mkStore({ deps: { saveJson: (f, d) => saved.push(d) } });
+  store.sessions.set('a', { app: 'claude', lastUsed: 1 });
+  store.flush();
+  assert.equal(saved.length, 0, '夹具:没改过也没 saveSoon 过,普通 flush 就该是空操作');
+  store.flush(true);
+  assert.equal(saved.length, 1, 'force 必须绕过 dirty,真写一次');
+  assert.ok(saved[0].bindings.a, '写进去的必须是内存里现在这份');
+});

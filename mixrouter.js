@@ -502,6 +502,10 @@ const sess = createSessionStore({
   sessionsFile: SESSIONS_FILE, ttlMs: SESSION_TTL_MS, max: SESSION_MAX,
   cooldownMs: COOLDOWN_MS, loadJson, saveJson,
   storeOf: app => storeOf(app), providerEligible: id => providerEligible(id),
+  // 去抖落盘失败时的出口。库不自己写日志(它不该决定日志长什么样),这里接上本进程的格式,
+  // 并且**接住**它 —— 不接就是一个 uncaughtException(实测过,见 mutateSessions 的注释)。
+  // 这条日志本身也是必要的:本次改动没落盘,而它要等到下一次落盘才有机会补上。
+  onSaveError: e => console.error(`[sessions] 会话绑定落盘失败(本次改动会在下次落盘时重试): ${(e && e.message) || e}`),
 });
 
 // 渠道可用性:冷却表 + 上游健康。冷却表由 lib/routing/sessions.js 持有
@@ -512,8 +516,33 @@ const pruneSessions = () => sess.prune();
 
 // 立即落盘(退出路径)
 function flushSessions() { sess.flush(); }
+// 控制台的会话三扇门专用:确知内存刚被改过,绕过去抖标记强制写一次(见 sessions.js 的 flush)
+function flushSessionsNow() { sess.flush(true); }
 function saveSessionsSoon() { sess.saveSoon(); }
 function loadSessions() { sess.load(); }
+
+// 会话绑定改动的**立即落盘 + 失败即回滚**。清空/钉定/解绑这三扇门都要走它。
+//
+// 为什么不能像以前那样只调 saveSoon():它是 1s 去抖 + 后台定时器,接口当场回 200
+// "已清空",盘上却要等一秒;而那一秒里的落盘失败**没有人接得住**(库那边是裸 timer 抛错,
+// 实测就是一个 uncaughtException)。于是内存里会话没了、盘上还在,重启全部复活。
+// 实测(探针让 sessions.json 的原子替换抛 EACCES):`DELETE /api/sessions` → 200
+// `{"ok":true,"cleared":true}`,内存 2→0 条,盘上仍是 2 条。
+//
+// mutate 里改的是内存(先取 snapshot 供回滚),返回后立刻同步落盘:
+//   · 成功 —— 顺带 downgrade 掉那个可能还挂着的去抖定时器(flush 自己会清)
+//   · 失败 —— 把内存**整份**退回改动前的绑定表,再如实抛 5xx
+// 绑定表在内存里就是个 Map,整份快照的代价可以忽略;这样回滚是精确的,不需要逐项逆操作。
+function mutateSessions(mutate) {
+  const before = new Map(sess.sessions);
+  mutate();
+  try { flushSessionsNow(); }
+  catch (e) {
+    sess.sessions.clear();
+    for (const [k, v] of before) sess.sessions.set(k, v);
+    throw Object.assign(new Error('写入会话绑定失败: ' + ((e && e.message) || e)), { statusCode: 500 });
+  }
+}
 
 // 渠道级、与本次载荷无关的失败:换一条候选渠道重打可能就好了。
 // 429 限流、5xx 上游故障是老面孔;402 是「这家池子的额度跑干了」
@@ -2153,7 +2182,8 @@ function apiHandler(req, res) {
       return send(200, { sessions: sessionList() });
     }
     if (req.method === 'DELETE' && p === '/api/sessions') {
-      sess.sessions.clear(); saveSessionsSoon();
+      try { mutateSessions(() => sess.sessions.clear()); }
+      catch (e) { return sendErr(e.statusCode || 500, e.message); }
       return send(200, { ok: true, cleared: true });
     }
     let ms = p.match(/^\/api\/sessions\/([^/]+)\/pin$/);
@@ -2168,22 +2198,38 @@ function apiHandler(req, res) {
         const prov = group.find(x => x.id === id);
         if (!prov) return sendErr(404, `渠道不存在(该对话属于 ${s.app === 'codex' ? 'Codex' : 'Claude'} 组,只能绑本组渠道)`);
         if (prov.enabled === false) return sendErr(400, `渠道 "${prov.name}" 已停用,不能绑定`);
-        s.providerId = id;
-        s.pinned = true;
-        if (b.model !== undefined) s.model = String(b.model || '');
-        delete sess.cooldowns[id]; // 手动指定即视为"这个渠道我要用",清掉冷却
-      } else {
-        s.pinned = false; // 置空 = 解除钉定,下次请求重新按策略分配
-        s.providerId = '';
       }
-      saveSessionsSoon();
+      // 改与落盘一起做(见 mutateSessions):落盘失败时这次钉定要整体退回,
+      // 不能让接口回 500 而内存里已经钉好了。
+      //
+      // ⚠ 改的必须是**副本**再整条换回去,不能原地改 `s`:
+      // mutateSessions 回滚的是"绑定表里每一条的引用",原地改的话回滚后那条还是被改过的对象。
+      // 会话记录里那些字段(app/providerId/model/pinned/lastUsed)都是标量,
+      // 浅拷贝一份就够,不需要深拷贝。
+      try {
+        mutateSessions(() => {
+          const next = { ...s };
+          if (id) {
+            next.providerId = id;
+            next.pinned = true;
+            if (b.model !== undefined) next.model = String(b.model || '');
+            delete sess.cooldowns[id]; // 手动指定即视为"这个渠道我要用",清掉冷却
+          } else {
+            next.pinned = false; // 置空 = 解除钉定,下次请求重新按策略分配
+            next.providerId = '';
+          }
+          sess.sessions.set(key, next);
+        });
+      }
+      catch (e) { return sendErr(e.statusCode || 500, e.message); }
       return send(200, { ok: true, session: sessionList().find(x => x.key === key) || null });
     }
     ms = p.match(/^\/api\/sessions\/([^/]+)$/);
     if (req.method === 'DELETE' && ms) {
       const key = decodeURIComponent(ms[1]);
       if (!sess.sessions.has(key)) return sendErr(404, '会话不存在(可能已过期)');
-      sess.sessions.delete(key); saveSessionsSoon();
+      try { mutateSessions(() => sess.sessions.delete(key)); }
+      catch (e) { return sendErr(e.statusCode || 500, e.message); }
       return send(200, { ok: true });
     }
 
