@@ -639,8 +639,8 @@ function removeKeyDraft(i) { keyDraft.splice(i, 1); renderKeyDraft(); }
 async function setActiveKey(id, keyId) {
   if (!online) return toast('控制台离线，未保存切换', 'err');
   try {
-    await api('/api/providers/' + encodeURIComponent(id), { method: 'PUT', body: JSON.stringify({ active_key: keyId }) });
-    toast('已切换生效 Key；槽位按渠道走，立刻跟着用新 Key', 'ok');
+    const res = await api('/api/providers/' + encodeURIComponent(id), { method: 'PUT', body: JSON.stringify({ active_key: keyId }) });
+    toastWithBackupWarnings('已切换生效 Key；槽位按渠道走，立刻跟着用新 Key', res);
     await refresh();
   } catch (e) { toast('切换失败：' + e.message, 'err'); await refresh(); }
 }
@@ -692,17 +692,24 @@ async function saveProvider() {
   if (editingGroup === 'codex' && !body.model) return toast('OpenAI 渠道必须填模型名', 'err');
   try { const url = new URL(body.base_url); if (!['http:', 'https:'].includes(url.protocol)) throw new Error(); } catch { $('m-base').focus(); return toast('请输入合法的 http(s) Base URL', 'err'); }
   savingProvider = true; $('save-provider').disabled = true;
+  // 写渠道库的接口会把**备份池轮换**一并带回来(mixrouter.js 的 drainStoreWarnings →
+  // 响应体 warnings)。渠道库默认只留 5 份备份,而每次保存渠道都写一次库 ——
+  // 池满之后**每一次保存都在顶掉最老的那一份**。不说出来的话,用户会以为"渠道库有备份",
+  // 而这句话只对最近 5 次成立。取最后一次写入的响应即可:轮换预警说的是"这一次写入顶掉了谁",
+  // 而面板要显示的正是他刚点的那一下(新建渠道时若还补了一次"停用"的 PUT,那句话也在此)。
+  let res = null;
   try {
-    if (editing) await api('/api/providers/' + encodeURIComponent(editing.id), { method: 'PUT', body: JSON.stringify(body) });
+    if (editing) res = await api('/api/providers/' + encodeURIComponent(editing.id), { method: 'PUT', body: JSON.stringify(body) });
     else {
       const created = await api('/api/providers', { method: 'POST', body: JSON.stringify(body) });
+      res = created;
       // Older backends create channels enabled regardless of the POST flag.
       if (!body.enabled && created.id) {
         editing = { id: created.id };
-        await api('/api/providers/' + encodeURIComponent(created.id), { method: 'PUT', body: JSON.stringify({ app: editingGroup, enabled: false }) });
+        res = await api('/api/providers/' + encodeURIComponent(created.id), { method: 'PUT', body: JSON.stringify({ app: editingGroup, enabled: false }) }) || res;
       }
     }
-    savingProvider = false; closeModal(); toast('渠道已保存；客户端配置未改动', 'ok'); await refresh();
+    savingProvider = false; closeModal(); toastWithBackupWarnings('渠道已保存；客户端配置未改动', res); await refresh();
   } catch (e) { toast('保存失败：' + e.message, 'err'); }
   finally { savingProvider = false; $('save-provider').disabled = false; }
 }
@@ -740,14 +747,14 @@ async function toggleProvider(id) {
   const p = providers().find(x => x.id === id), app = providerGroup();
   if (!p || !online) return;
   if (!await askConfirm(p.enabled ? '停用共享渠道' : '启用共享渠道', `「${p.name}」属于 ${GROUPS[app]} 渠道库；修改会影响该组路由及复用此渠道的客户端。停用不会撤销已写入客户端的直连配置。`, p.enabled ? '停用' : '启用')) return;
-  try { await api('/api/providers/' + encodeURIComponent(id), { method: 'PUT', body: JSON.stringify({ app, enabled: !p.enabled }) }); toast('渠道状态已更新', 'ok'); await refresh(); }
+  try { const res = await api('/api/providers/' + encodeURIComponent(id), { method: 'PUT', body: JSON.stringify({ app, enabled: !p.enabled }) }); toastWithBackupWarnings('渠道状态已更新', res); await refresh(); }
   catch (e) { toast('更新失败：' + e.message, 'err'); }
 }
 async function delProvider(id) {
   const p = providers().find(x => x.id === id);
   if (!p || !online) return;
   if (!await askConfirm('删除共享渠道', `删除「${p.name}」？这会从 ${GROUPS[providerGroup()]} 共享库移除渠道，影响所有复用方。客户端已写入的配置不会自动撤销，请同时检查关联路由。此操作不可撤销。`, '删除渠道')) return;
-  try { await api('/api/providers/' + encodeURIComponent(id), { method: 'DELETE' }); toast('渠道已删除', 'ok'); await refresh(); }
+  try { const res = await api('/api/providers/' + encodeURIComponent(id), { method: 'DELETE' }); toastWithBackupWarnings('渠道已删除', res); await refresh(); }
   catch (e) { toast('删除失败：' + e.message, 'err'); }
 }
 async function testProvider(id) {

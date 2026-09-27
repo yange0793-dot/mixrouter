@@ -41,14 +41,19 @@ test('planDeletion:池未超限时不删任何东西', () => {
   assert.equal(plan.poolSize, 3);
 });
 
-test('planDeletion:预演含新名字,删的是字典序最前的那几份', () => {
+test('planDeletion:预警在落盘之后调,池子已含新名字,删的是字典序最前的那几份', () => {
   const dir = mkdir();
   const base = 'settings.json';
   const names = [];
   for (let i = 0; i < 5; i++) names.push(touch(dir, bakName(base, i)));
-  // 盘上已满 5 份,再写第 6 份 ⇒ 应删最旧的 1 份
-  const fresh = bakName(base, 9);
+  // backupFile 的真实形状:先 copyFileSync 把新名字落到盘上,**再**调预警。
+  // 所以这里 newName 也必须先 touch —— 盘上没有它就是在验一个不存在的调用形状,
+  // 而那正是旧版把一个真缺陷(新名字被数两遍)供起来的原因(见 planDeletion 的文件注释)。
+  const fresh = touch(dir, bakName(base, 9));
   const plan = planDeletion({ dir, base, newName: fresh, keep: 5 });
+  assert.equal(plan.poolSize, 6, '池子份数就是此刻磁盘上的份数');
+  assert.equal(plan.newNameVisible, true, '新名字已在池中');
+  // 盘上连新名字共 6 份,上限 5 ⇒ 删最旧的 1 份
   assert.equal(plan.wouldDelete.length, 1);
   assert.deepEqual(plan.wouldDelete, [names[0]]);   // 字典序最前 = 最旧
   assert.equal(plan.deletesTheNewOne, false);
@@ -57,7 +62,7 @@ test('planDeletion:预演含新名字,删的是字典序最前的那几份', () 
 test('planDeletion:keep=0 时新写入的那一份自己就在删除集合里(退化情形要说出来)', () => {
   const dir = mkdir();
   const base = 'settings.json';
-  const fresh = bakName(base, 3);
+  const fresh = touch(dir, bakName(base, 3));
   const plan = planDeletion({ dir, base, newName: fresh, keep: 0 });
   assert.deepEqual(plan.wouldDelete, [fresh]);
   assert.equal(plan.deletesTheNewOne, true, 'keep=0 意味着写完就删,这一条必须能被调用方看见');
@@ -70,11 +75,12 @@ test('planDeletion:贴着前缀但不合法的时间戳同样占池位(与 backu
   // 同样可能被删。这里"顺手修好"(过滤掉非法名)就会算出一个与实际删除不同的集合。
   const junk = touch(dir, `${base}.bak-mixui-不可能-是-时间`);
   const old = touch(dir, bakName(base, 1));
-  const plan = planDeletion({ dir, base, newName: bakName(base, 2), keep: 2 });
+  const fresh = touch(dir, bakName(base, 2));
+  const plan = planDeletion({ dir, base, newName: fresh, keep: 2 });
 
-  // 占位:池里 2 份(含乱名),加新名字共 3 份,上限 2 ⇒ 必须删掉 1 份。
+  // 占位:池里 3 份(乱名 + 旧备份 + 刚落盘的新名字),上限 2 ⇒ 必须删掉 1 份。
   // 若模块"顺手"把乱名滤掉,这里会算出 0 份要删 —— 而 backupFile 实际仍会删 1 份。
-  assert.equal(plan.poolSize, 2, '乱名必须被算进池位');
+  assert.equal(plan.poolSize, 3, '乱名必须被算进池位');
   assert.equal(plan.wouldDelete.length, 1);
 
   // 删谁由默认字符串序决定(UTF-16 码元):'2'(U+0032) < '不'(U+4E0D),
@@ -103,8 +109,8 @@ test('planDeletion:排序键必须是字典序而不是 mtime —— 两者冲�
   const fresh = bakName(base, 9);
   touch(dir, newer); fs.utimesSync(path.join(dir, newer), new Date(2026, 0, 1), new Date(2026, 0, 1));
   touch(dir, older); fs.utimesSync(path.join(dir, older), new Date(2026, 0, 2), new Date(2026, 0, 2));
-  // fresh **不落盘**:newName 的语义是"将要写入、盘上还没有"。先落盘再当 newName 传会把它
-  // 数两遍(池里一次、newName 一次),算出的删除集合多一份 —— 这正是本次踩到的坑。
+  // fresh 也要落盘 —— 预警恒在 copyFileSync 之后调,此刻它已经在池子里(见 planDeletion 注释)。
+  touch(dir, fresh);
 
   const plan = planDeletion({ dir, base, newName: fresh, keep: 2 });
   // 池 3 份、上限 2 ⇒ 删 1 份
@@ -116,9 +122,9 @@ test('planDeletion:排序键必须是字典序而不是 mtime —— 两者冲�
 test('planDeletion:不传 newName 时("只报现状")仍按字典序,不按 mtime', () => {
   const dir = mkdir();
   const base = 'settings.json';
-  // 这条分支与"预演"分支的实现路径不同:预演会把 pool 与 newName 拼起来**重排一遍**,
-  // 而现状分支直接用 pool 的次序。所以池层那个 sort 是不是字典序,只有本用例能证明 ——
-  // 注入"poolOf 改按 mtime 排"时,其余 15 条全绿,只有这里会红。
+  // 这条分支与上面那条的实现路径不同:带 newName 时新名字已经在池子里(它是落盘之后才调的),
+  // 而这条完全不看 newName。所以池层那个 sort 是不是字典序,只有本用例能证明 ——
+  // 注入"poolOf 改按 mtime 排"时,其余用例全绿,只有这里会红。
   const older = bakName(base, 1);   // 字典序最小,但 mtime 最新
   const newer = bakName(base, 5);
   touch(dir, newer); fs.utimesSync(path.join(dir, newer), new Date(2026, 0, 1), new Date(2026, 0, 1));
@@ -141,7 +147,9 @@ test('planDeletion:参数非法抛错,而不是静默返回空集合', () => {
 test('warnBeforeBackup:没东西要删就不出声', () => {
   const dir = mkdir();
   const said = [];
-  const r = warnBeforeBackup({ dir, base: 'settings.json', newName: bakName('settings.json', 0), keep: 5, onWarn: m => said.push(m) });
+  // 新名字先落盘(backupFile 的真实形状),池子 1 份、上限 5 —— 没有任何东西要被顶掉。
+  const fresh = touch(dir, bakName('settings.json', 0));
+  const r = warnBeforeBackup({ dir, base: 'settings.json', newName: fresh, keep: 5, onWarn: m => said.push(m) });
   assert.equal(r.ok, true);
   assert.equal(r.warned, false);
   assert.deepEqual(said, []);
@@ -152,12 +160,54 @@ test('warnBeforeBackup:要删就报出被删的名字,且措辞点明是"本次�
   const base = 'settings.json';
   const names = [];
   for (let i = 0; i < 5; i++) names.push(touch(dir, bakName(base, i)));
+  // 新名字必须**已经在盘上** —— 这是 backupFile 的真实调用形状:它先 copyFileSync 落盘,
+  // 再调预警。旧用例传了一个盘上没有的名字,无意中复现的是"预警发生在 copy 之前"这种
+  // 不存在的形状,于是把一个真缺陷(新名字被数两遍)供了起来。
+  const fresh = touch(dir, bakName(base, 9));
   const said = [];
-  const r = warnBeforeBackup({ dir, base, newName: bakName(base, 9), keep: 5, onWarn: m => said.push(m) });
+  const r = warnBeforeBackup({ dir, base, newName: fresh, keep: 5, onWarn: m => said.push(m) });
+  assert.equal(r.ok, true);
   assert.equal(r.warned, true);
-  assert.equal(said.length, 1);
+  assert.equal(said.length, 1, '一次预警只该有一次 onWarn,不是一句一次');
   assert.ok(said[0].includes(names[0]), '被删的那一份名字必须出现在提示里');
   assert.ok(said[0].includes('顶掉'), '要说清是"顶掉",不能让用户以为是已发生的事');
+  // 报出来的份数必须等于随后真会删的份数。池子 6 份(5 份旧的 + 刚落盘的新名字)、上限 5,
+  // 删除循环拿到的是同一份 readdir —— 就是删 1 份。旧实现把新名字又并了一次,报 2 份。
+  assert.equal(r.plan.wouldDelete.length, 1, '池子 6 份、上限 5 —— 要删的是 1 份,不是 2 份');
+  assert.ok(said[0].includes('顶掉 1 份'), `提示里的份数要与实际一致;实得 ${JSON.stringify(said[0])}`);
+  assert.ok(!said[0].includes('已满'), '池子 6/5 只是刚过上限,不该说"已满"(那是把份数当成"满没满"的判据)');
+});
+
+test('warnBeforeBackup:池子恰好等于上限时是沉默的(刚过上限与"已满"是两件事)', () => {
+  // 判据必须是"有没有东西真的要被删",不是"份数到没到上限"。池子正好 5 份、上限 5 ——
+  // 这一次备份会把它顶到 6 份、删掉 1 份。所以这里**会**出声,但说的是"将顶掉 1 份",
+  // 而不是"已满";而在备份**之前**(poolOf 已含新名字之前的那个状态)没有任何东西要删。
+  const dir = mkdir();
+  const base = 'settings.json';
+  for (let i = 0; i < 5; i++) touch(dir, bakName(base, i));
+  const said = [];
+  // 不传 newName = 只报现状:池子 5 份、上限 5,一份都不该删,也不该喊"已满"。
+  const r = warnBeforeBackup({ dir, base, keep: 5, onWarn: m => said.push(m) });
+  assert.equal(r.plan.wouldDelete.length, 0);
+  assert.equal(r.warned, false, '恰好等于上限、且没有东西要被删 —— 这时候出声就是狼来了');
+  assert.deepEqual(said, []);
+});
+
+test('warnBeforeBackup:报出来的删除份数随池子大小单调变化(多报一份是最容易蒙混过去的错)', () => {
+  // 池子每多一份,该删的就多一份。这条钉的是**数字本身**,不是措辞 ——
+  // 只验"有没有 warn / 名字在不在"的话,份数报错一倍也照样绿。
+  const base = 'settings.json';
+  for (const extra of [0, 1, 2]) {
+    const dir = mkdir();
+    const names = [];
+    for (let i = 0; i < 5 + extra; i++) names.push(touch(dir, bakName(base, i)));
+    const fresh = touch(dir, bakName(base, 20 + extra));
+    const r = warnBeforeBackup({ dir, base, newName: fresh, keep: 5, onWarn: () => {} });
+    const pool = poolOf(dir, base).length;
+    assert.equal(pool, 6 + extra);
+    assert.equal(r.plan.poolSize, pool, '报出的池子份数必须就是磁盘上的份数');
+    assert.deepEqual(r.plan.wouldDelete, names.slice(0, 1 + extra), '删除集合必须是字典序最前的那几份');
+  }
 });
 
 test('warnBeforeBackup:目录不存在时返回 ok:false 而不是抛 —— 预警的失败绝不能挡住备份', () => {
@@ -173,6 +223,7 @@ test('warnBeforeBackup:没传 onWarn 也算算过了(warned 仍反映真实结�
   const dir = mkdir();
   const base = 'settings.json';
   for (let i = 0; i < 5; i++) touch(dir, bakName(base, i));
+  touch(dir, bakName(base, 9));                  // 同前:新名字先落盘,再算预警
   const r = warnBeforeBackup({ dir, base, newName: bakName(base, 9), keep: 5 });
   assert.equal(r.ok, true);
   assert.equal(r.warned, true, 'onWarn 缺失不该把 warned 变成 false');

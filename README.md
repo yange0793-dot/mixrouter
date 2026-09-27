@@ -41,6 +41,10 @@
 │   ├── smoke-offline.js      # 离线端到端验收:零 Key、不碰真配置、不占 8787/8788
 │   ├── launchd-run.sh        # LaunchAgent 入口(可选外壳,仅 macOS)
 │   └── build-app.sh          # 打包桌面应用(可选外壳,仅 macOS + CommandLineTools)
+├── lib/                      # 拆分出来的模块(路由/协议翻译/备份/会话/HTTP/日志……),主文件只留编排
+│   ├── backup/               # 备份池:命名模板、清点、写前预警、目标表
+│   ├── routing/  session/  wire-*.js
+│   └── ...
 ├── test/                     # node --test 套件:纯函数单测 + 切换夹具 + 代理/会话/翻译全链路集成
 ├── docs/                     # 开发文档(离线运行与验收）+ changes/ 改动记录
 └── .github/workflows/        # CI(Node 18/22/24 矩阵)与 tag 发版(测试不过不发版)
@@ -420,7 +424,7 @@ AgentRouter copy 默认停用)。providers.json 含明文 key,权限 0600,已被
 ## 已验证
 
 - **自动化测试**（`npm test` → `scripts/run-tests.js`，Node ≥ 18）：
-  本地 2026-09-26 在 Node v18.20.8 / v22.23.2 / v24.18.0 三版各跑 823 项全部通过，离线验收 18/18 通过。
+  本地 2026-09-27 在 Node v18.20.8 / v22.23.2 / v24.18.0 三版各跑 843 项全部通过，离线验收 18/18 通过。
   CI 配置 Node 18/22/24 矩阵，Release 也先跑测试与离线验收。
   - 纯函数:模型改写与 `[1M]` beta 头合并、header 消洗、SSE/JSON usage 抽取(三种协议)、key 脱敏、
     TOML 转义、路由解析(优先级/停用/默认兜底/分组)、会话身份识别(Claude 三级 + Codex 四级)、
@@ -584,6 +588,12 @@ require 之后再改不生效。
   `console.warn`(服务端日志),2026-09-26 补上控制台这条通道:`/api/switch/:id` 与
   `/api/router/:app` 把预警随响应体带回去,面板并进同一条提示、用 warn 样式显示。
   仍**不做**的:在删除之前停下来等你另存(见下面「计划中」)
+- [x] **渠道库(providers.json)自己也有备份** —— 在此之前,它是全仓唯一"会被改写、
+  却没有任何备份"的活文件,而它是唯一装**全部渠道明文 key** 的那一个。客户端配置每次改写前
+  都留一份,`lib/backup/targets.js` 也早就把它列成一个备份池,可那个池子从建成起恒为 0 份
+  ——面板上看着"这里有备份在管",实际一份都不会有。2026-09-27 起落盘前先备份
+  (`writeJsonAtomic` 的 `backup` 选项),保留池同样默认 5 份,轮换预警走上面那条通道
+  (`/api/providers` 的 POST/PUT/DELETE 三个出口都带 `warnings`)。
 
 ### 计划中(还没做)
 

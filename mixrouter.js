@@ -213,7 +213,53 @@ let store = loadStore();
 let current = { claude: null, codex: null, zcode: null };
 { const raw = loadJson(PROVIDERS_FILE, null); if (raw && raw.current) current = { ...current, ...raw.current }; }
 
-const saveStore = () => saveJson(PROVIDERS_FILE, { version: 2, current, claude: store.claude, codex: store.codex });
+// 落盘渠道库。**这是全仓唯一会覆盖 providers.json 的地方**,所以备份也收到这里一处,而不是
+// 散到四个调用点各写一遍(withStoreRollback、拆分配置、删渠道时的清引用、退出前的收尾落盘)。
+//
+// 为什么这个文件非备份不可:它是唯一装**全部渠道明文 api_key** 的文件,而它此前是全仓
+// 唯一"会被改写、却没有任何备份"的活文件 —— 客户端配置(settings.json / config.toml /
+// zcode config)每次改写前都留一份,连 lib/backup/targets.js 都早把 providers.json 列成一个
+// 备份池(`[data]`),可那个池子从建成起就恒为 0 份:清点报的是"这里查过、没有",看着像
+// "目前还没有备份",实际是**永远不会有**。一次写坏的渠道库 = 全部渠道与 key 一起没了。
+//
+// 两个附带结果,都是这条路径本来就该有的:
+//   1) backupFile 会把保留池收敛到 keep 份。存满了之后每次保存渠道都轮换,所以预警必须能
+//      走出去 —— onWarn 收到 console.warn,同时挂到 storeWarnings 上,由这次保存所属的
+//      HTTP 路径取走并带进响应体(与 backupWithWatch 同一条通道,见其说明)。
+//   2) 落盘前先清掉本目标自己的临时残留(lib/atomic-write 的 purgeTmpSiblings 一并在
+//      backup 选项里做)。那些残留的名字会占备份池名额,且内容是上一次没写完的半截 JSON。
+const saveStore = () => {
+  // 先清空:这是全仓唯一的落盘点,把"清掉上一次的预警"放在这里,就不必指望四个调用点
+  // 各自记得在写之前清一次。写失败的那两条路径(withStoreRollback 抛错 → sendErr、
+  // 删渠道时 saveStore 抛错 → 把渠道放回去再 sendErr)都是**不 drain 就返回**的 ——
+  // 留着的话,上一次那句"顶掉了谁"会漏进下一次成功写入的提示里,而那次操作根本没轮换过。
+  // 挂在落盘点上的清空让这种漏法结构性不可能,而不是靠每个调用点自觉。
+  storeWarnings = [];
+  saveJson(PROVIDERS_FILE, { version: 2, current, claude: store.claude, codex: store.codex }, {
+    backup: true,
+    onWarn: msg => { console.warn(`[mixrouter] ${msg}`); storeWarnings.push(msg); },
+  });
+};
+// 渠道库备份的轮换预警,暂存在这里等这次保存所属的 HTTP 路径来取。
+//
+// 为什么不用返回值传:唯一的落盘点 saveStore 被四种形状的调用方围着 —— withStoreRollback
+// 的契约是"失败即回滚并抛出"(返回值会被四个接口的 `catch (e)` 吞掉)、configureClaudeSplit
+// 有它自己的返回体、退出前的收尾落盘更是连 HTTP 都没有。挂一个模块级的暂存,取走即清,
+// 四个调用点各加一行 `drainStoreWarnings()`,不必为此改任何一处的返回契约。
+//
+// 只挂**最近一次** saveStore 的结果,不累积:预警说的是"这一次写入顶掉了谁",而面板要显示的
+// 也正是用户刚点的那一下。攒着会把上一次操作的话带到下一次的提示里,那是编造。
+// 于是两个方向各清一次:saveStore 落盘前清(见上,挡住"写失败却没 drain 就返回"的两条路径),
+// 取走时清(见下)。两处都必要,少一处就会漏。
+let storeWarnings = [];
+// 取走并清空。必须在**每次**写渠道库的响应构造前调一次(无论这次有没有轮换),
+// 否则上一次的预警会漏到下一次请求上。返回 undefined 表示这次什么也没发生。
+function drainStoreWarnings() {
+  if (storeWarnings.length === 0) return undefined;
+  const out = storeWarnings;
+  storeWarnings = [];
+  return out;
+}
 // 落盘失败就把内存回滚到改动之前。以前是"先改内存、再写磁盘":磁盘写不动(只读目录、
 // 磁盘满、权限不对)时接口回 500,可渠道**已经**进了 store —— /api/state 看得见它、
 // /api/switch 能切到它,唯独 providers.json 里没有。重启后它凭空消失,而中途这一段
@@ -337,7 +383,10 @@ function configureClaudeSplit(body) {
     current.claude = ROUTER_ID;
     saveStore();
   }
-  return { ok: true, applied: !!body.apply, slots: slotsPublic().claude };
+  // 这一条不是 HTTP 路径(configureClaudeSplit 被拆分配置与 CLI 两处调用),所以这里取走
+  // 渠道库的轮换预警,挂在自己的返回体上给调用方 —— 不取就会漏到**下一次**写渠道库的
+  // 那个请求的提示里,而那次操作根本没动过渠道库。见 drainStoreWarnings。
+  return { ok: true, applied: !!body.apply, slots: slotsPublic().claude, warnings: drainStoreWarnings() };
 }
 
 // 从控制台存进来的规则一律过一遍 rulesLib.normalizeRule(见 lib/routing/rules.js):
@@ -1777,7 +1826,12 @@ function apiHandler(req, res) {
       try {
         withStoreRollback(() => store[app].push(prov));
       } catch (e) { return sendErr(500, '写入渠道库失败: ' + e.message); }
-      return send(200, { ok: true, id });
+      // 备份池轮换如实带出去(见 drainStoreWarnings):渠道库默认只留 5 份备份,
+      // 而每建/改一次渠道就写一次库,池满之后**每次保存都在轮换**。用户的"渠道库有备份"
+      // 这句话在这一次保存之后就只对最近 5 次成立了 —— 他得当场知道,不能只写进服务端日志。
+      // 取一次存进变量:它顺带清空暂存,连调两次第二次就什么也拿不到了。
+      const w = drainStoreWarnings();
+      return send(200, { ok: true, id, ...(w ? { warnings: w } : {}) });
     }
     let m = p.match(/^\/api\/providers\/([^/]+)$/);
     if (m) {
@@ -1856,7 +1910,8 @@ function apiHandler(req, res) {
             Object.assign(prov, next);
           });
         } catch (e) { return sendErr(500, '写入渠道库失败: ' + e.message); }
-        return send(200, { ok: true });
+        const w = drainStoreWarnings();
+        return send(200, { ok: true, ...(w ? { warnings: w } : {}) });
       }
       if (req.method === 'DELETE') {
         const app = providerApp(prov.id);
@@ -1892,7 +1947,8 @@ function apiHandler(req, res) {
           store[app].push(removed);
           return sendErr(500, '写入渠道库失败: ' + e.message);
         }
-        return send(200, { ok: true });
+        const w = drainStoreWarnings();
+        return send(200, { ok: true, ...(w ? { warnings: w } : {}) });
       }
     }
     // ---- 连通性测试

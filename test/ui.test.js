@@ -471,3 +471,63 @@ test('没有备份池轮换时保持原样:ok 基调,提示里不出现"顶掉"�
   assert.equal(t.className, 'ok', '没有轮换就是普通成功');
   assert.ok(!t.textContent.includes('顶掉'), '不许无中生有一条轮换提示');
 });
+
+// ---------------------------------------------------------------- 渠道库备份轮换的出口
+// 渠道库(providers.json)只留 5 份备份,而**每次保存渠道都写一次库** —— 池满之后每一次
+// 保存都在顶掉最老的那一份。服务端把这件事放进响应体的 warnings(mixrouter.js 的
+// drainStoreWarnings),前端要做的是**把它显示出来**并保持成功基调。
+// 这四条钉的是四扇不同的门:保存、切换生效 Key、启停、删除。少接一扇,用户在那扇门上
+// 就还是"看着一切正常,备份却在悄悄少"。
+
+const ROTATION_WARN = '本次备份将顶掉 1 份 —— providers.json.bak-mixui-20260101-000000-000-abcd。';
+
+test('保存渠道带回备份轮换:并进同一条提示、warn 基调,且不报"失败"', async () => {
+  const h = await harness();
+  // 覆写 fetch:只要打到写渠道库的接口,就把轮换预警放进响应体(与真实服务端同形)。
+  h.run(`__realFetch = fetch; fetch = async (url, options = {}) => {
+    const res = await __realFetch(url, options);
+    if (String(url).startsWith('/api/providers')) {
+      const body = await res.json();
+      return { ok: true, json: async () => ({ ...body, warnings: [${JSON.stringify(ROTATION_WARN)}] }) };
+    }
+    return res;
+  }`);
+  h.run("openProvider('a1')");
+  await h.run('saveProvider()');
+  const t = h.get('toast');
+  assert.equal(t.className, 'warn', '保存成功但有轮换 —— 既不是 err(会以为失败)也不是 ok(会盖掉那句话)');
+  assert.ok(t.textContent.includes(ROTATION_WARN), `轮换那句必须露面;实得 ${JSON.stringify(t.textContent)}`);
+  assert.ok(t.textContent.includes('渠道已保存'), '成功那句不能被顶掉');
+});
+
+test('切换生效 Key / 启停 / 删除:三扇门都要带出备份轮换', async () => {
+  for (const [code, okWord] of [
+    ["setActiveKey('a1','k1')", '已切换生效 Key'],
+    ["toggleProvider('a1')", '渠道状态已更新'],
+    ["delProvider('a1')", '渠道已删除'],
+  ]) {
+    const h = await harness();
+    h.run(`__realFetch = fetch; fetch = async (url, options = {}) => {
+      const res = await __realFetch(url, options);
+      if (String(url).startsWith('/api/providers')) {
+        const body = await res.json();
+        return { ok: true, json: async () => ({ ...body, warnings: [${JSON.stringify(ROTATION_WARN)}] }) };
+      }
+      return res;
+    }`);
+    await h.confirm(code);
+    const t = h.get('toast');
+    assert.equal(t.className, 'warn', `${code}: 基调必须是 warn`);
+    assert.ok(t.textContent.includes(ROTATION_WARN), `${code}: 轮换那句必须露面;实得 ${JSON.stringify(t.textContent)}`);
+    assert.ok(t.textContent.includes(okWord), `${code}: 成功那句不能被顶掉`);
+  }
+});
+
+test('渠道接口不带 warnings 时保持 ok 基调(不能变成每次保存都喊一句)', async () => {
+  const h = await harness();
+  h.run("openProvider('a1')");
+  await h.run('saveProvider()');
+  const t = h.get('toast');
+  assert.equal(t.className, 'ok');
+  assert.ok(!t.textContent.includes('顶掉'), '不许无中生有一条轮换提示');
+});

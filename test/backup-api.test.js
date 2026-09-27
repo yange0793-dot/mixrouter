@@ -291,11 +291,11 @@ test('GET /api/backups: 只接受 GET,且不影响别的端点', async () => {
 
 const CHANNEL = { app: 'claude', name: '池预警渠道', base_url: 'http://127.0.0.1:8999', api_key: 'sk-test-not-real', models: ['claude-opus-5'] };
 
-async function post(pathname, body) {
+async function post(pathname, body, method = 'POST') {
   const data = JSON.stringify(body);
   return new Promise((resolve, reject) => {
     const req = http.request({
-      hostname: '127.0.0.1', port: server.address().port, path: pathname, method: 'POST',
+      hostname: '127.0.0.1', port: server.address().port, path: pathname, method,
       headers: { 'Content-Type': 'application/json', 'Content-Length': Buffer.byteLength(data) },
     }, res => {
       const chunks = [];
@@ -309,6 +309,23 @@ async function post(pathname, body) {
     });
     req.on('error', reject);
     req.write(data); req.end();
+  });
+}
+
+async function del(pathname) {
+  return new Promise((resolve, reject) => {
+    const req = http.request({ hostname: '127.0.0.1', port: server.address().port, path: pathname, method: 'DELETE' }, res => {
+      const chunks = [];
+      res.on('data', c => chunks.push(c));
+      res.on('end', () => {
+        const text = Buffer.concat(chunks).toString('utf8');
+        let json = null;
+        try { json = JSON.parse(text); } catch {}
+        resolve({ status: res.statusCode, text, json });
+      });
+    });
+    req.on('error', reject);
+    req.end();
   });
 }
 
@@ -356,4 +373,149 @@ test('POST /api/switch/:id:池子没满时响应里不带 warnings 字段(不能
   assert.equal(r.status, 200);
   assert.deepEqual(r.json.warnings, undefined, '池没满就不该有这个字段');
   assert.ok(fs.readdirSync(dir).filter(n => n.startsWith('settings.json.bak-mixui-')).length >= 1, '但备份本身照做');
+});
+
+// ---------------------------------------------------------------- 渠道库的备份(providers.json)
+// providers.json 是全仓唯一装**全部渠道明文 key**的活文件,而它此前是这个仓库里唯一
+// "会被改写、却没有任何备份"的活文件 —— lib/backup/targets.js 早把它列成 [data] 备份池,
+// 那个池子却从建成起恒为 0 份:面板上看着"这里有备份在管",实际一份都不会有。
+// 这一节钉住它现在真的会备,且备份走的是与客户端配置同一条预警通道。
+
+const DATA_POOL_BASE = 'providers.json';
+const dataBaks = () => fs.readdirSync(DATA).filter(n => n.startsWith(`${DATA_POOL_BASE}.bak-mixui-`)).sort();
+const wipeData = () => {
+  fs.mkdirSync(DATA, { recursive: true });
+  clearPool(DATA, DATA_POOL_BASE);
+  fs.rmSync(path.join(DATA, DATA_POOL_BASE), { force: true });
+};
+
+test('POST /api/providers:保存渠道前先备份渠道库,且备份的是**写入前**的内容', async t => {
+  wipeData();
+  t.after(wipeData);
+
+  const first = await post('/api/providers', { ...CHANNEL, name: 'ONE', api_key: `sk-ONE-${'a'.repeat(12)}` });
+  assert.equal(first.status, 200);
+  assert.deepEqual(dataBaks(), [], '首次保存时活文件还不存在,没有"旧内容"可备份(backupFile 的既有约定)');
+
+  const second = await post('/api/providers', { ...CHANNEL, name: 'TWO', api_key: `sk-TWO-${'b'.repeat(12)}` });
+  assert.equal(second.status, 200);
+  const baks = dataBaks();
+  assert.equal(baks.length, 1, '第二次保存必须留下备份 —— 此前这里恒为 0 份');
+  const saved = fs.readFileSync(path.join(DATA, baks[0]), 'utf8');
+  assert.ok(saved.includes(`sk-ONE-${'a'.repeat(12)}`), '备份里要有写入前那个渠道');
+  assert.ok(!saved.includes(`sk-TWO-${'b'.repeat(12)}`), '不许把刚写进去的内容也备份进去 —— 那不是"可捡回来的旧版本"');
+  assert.equal(fs.statSync(path.join(DATA, baks[0])).mode & 0o777, 0o600, '装着明文 key 的备份必须 0600');
+});
+
+test('POST /api/providers:渠道库备份池满时,被顶掉的那份随响应回来(与 /api/switch 同一条通道)', async t => {
+  wipeData();
+  t.after(wipeData);
+  put(path.join(DATA, DATA_POOL_BASE), JSON.stringify({ version: 2, current: {}, claude: [], codex: [] }));
+  const filled = [];
+  for (let i = 0; i < 5; i++) {
+    const n = bakName(DATA_POOL_BASE, `2026010${i + 1}-000000`);
+    filled.push(path.join(DATA, n));
+    put(path.join(DATA, n), '{}');
+  }
+
+  const r = await post('/api/providers', { ...CHANNEL, name: 'ROT', api_key: `sk-ROT-${'c'.repeat(12)}` });
+  assert.equal(r.status, 200);
+  assert.ok(Array.isArray(r.json.warnings), '池满时渠道库的轮换也要随响应回来,不能只写进服务端日志');
+  assert.ok(r.json.warnings.join('\n').includes(path.basename(filled[0])),
+    `要点名被顶掉的那一份;实得 ${JSON.stringify(r.json.warnings)}`);
+  assert.ok(!fs.existsSync(filled[0]), '它确实已被清出池,预警说的是已发生的事');
+  assert.equal(dataBaks().length, 5, '保留池收敛到 keep 份');
+});
+
+test('POST /api/providers:池子没满时响应里不带 warnings(不能变成每存一次渠道就喊一句)', async t => {
+  wipeData();
+  t.after(wipeData);
+  const r = await post('/api/providers', { ...CHANNEL, name: 'QUIET', api_key: `sk-Q-${'d'.repeat(12)}` });
+  assert.equal(r.status, 200);
+  assert.deepEqual(r.json.warnings, undefined, '没轮换就不该有这个字段');
+});
+
+test('GET /api/backups:data 池不再是结构性恒空 —— 清点得到刚存渠道留下的那一份', async t => {
+  wipeData();
+  t.after(wipeData);
+  await post('/api/providers', { ...CHANNEL, name: 'P1', api_key: `sk-P1-${'e'.repeat(12)}` });
+  await post('/api/providers', { ...CHANNEL, name: 'P2', api_key: `sk-P2-${'f'.repeat(12)}` });
+
+  const r = await get('/api/backups');
+  assert.equal(r.status, 200);
+  const data = r.json.dirs.find(d => d.id === 'data');
+  assert.equal(data.ok, true);
+  assert.equal(data.dir, DATA, 'data 池的目录就是管线真正写 providers.json 的那个目录');
+  assert.equal(data.total, 1, '面板上"数据目录"这一格此前永远显示 0 份,现在要能真的清点到');
+  assert.match(data.backups[0].name, /^providers\.json\.bak-mixui-/);
+});
+
+test('写渠道库的三扇门(POST/PUT/DELETE)各自都要把轮换带出来 —— 少接一扇就少一处告知', async t => {
+  // 逐扇门单独验,不是"随便打一个写接口看看有没有 warnings":三处是三条独立的返回语句
+  // (POST 建渠道 / PUT 改渠道或启停 / DELETE 删渠道),改错一扇另外两扇照样绿。
+  // 用一个接口代表三处,等于没验后两处。
+  //
+  // 顺序要紧:每扇门都要**先建好渠道、再垫满池子、最后只打那一次写入**。先建渠道是为了
+  // 拿到服务端生成的 id,而它自己也会写一次库、也会轮换 —— 夹在垫池子之后就等于把
+  // 断言用的那份备份提前顶掉了(实测踩过:PUT 那扇门报"要点名被顶掉的那一份"失败)。
+  const doors = [
+    { label: 'POST', key: 'j', run: () => post('/api/providers', { ...CHANNEL, name: 'DOOR-POST', api_key: `sk-D1-${'j'.repeat(12)}` }) },
+    { label: 'PUT', key: 'k', run: id => post(`/api/providers/${id}`, { app: 'claude', enabled: false }, 'PUT') },
+    { label: 'DELETE', key: 'l', run: id => del(`/api/providers/${id}`) },
+  ];
+  for (const door of doors) {
+    wipeData();
+    const created = await post('/api/providers', { ...CHANNEL, name: `DOOR-${door.label}`, api_key: `sk-${door.key.repeat(12)}` });
+    assert.equal(created.status, 200, `${door.label}: 夹具建渠道失败 ${created.text}`);
+    assert.ok(fs.existsSync(path.join(DATA, DATA_POOL_BASE)), '夹具:活文件已在盘上');
+
+    // 垫满保留池(5 份)。字典序最小的那份就是这一次必然被顶掉的。
+    const doomed = bakName(DATA_POOL_BASE, '20260101-000000');
+    for (let i = 1; i <= 5; i++) put(path.join(DATA, bakName(DATA_POOL_BASE, `2026010${i}-000000`)), '{}');
+
+    const r = await door.run(created.json.id);
+    assert.equal(r.status, 200, `${door.label}: 这一次写入必须成功(实得 ${r.status} ${r.text})`);
+    assert.ok(Array.isArray(r.json.warnings), `${door.label}: 轮换必须随响应回来`);
+    assert.ok(r.json.warnings.join('\n').includes(doomed),
+      `${door.label}: 要点名被顶掉的那一份 ${doomed};实得 ${JSON.stringify(r.json.warnings)}`);
+  }
+  wipeData();
+});
+
+test('写渠道库失败时,上一次的轮换预警不许漏进下一次成功的提示里', async t => {
+  // 真正的窗口很窄,但确实存在:备份与**轮换预警**都已经发生过(备份文件已落盘、池子里
+  // 最老那份已被顶掉),紧接着的**原子替换**那一步失败。此时 saveStore 抛错,调用方
+  // (withStoreRollback / 删渠道)直接 sendErr(500) 返回 —— 走不到那四个 drainStoreWarnings,
+  // 预警就留在暂存里,漏进下一次**成功**写入的提示。而那次操作根本没轮换过,提示是编造的。
+  // 清空因此挂在唯一的落盘点(saveStore)上,而不是指望每个调用点自觉。
+  //
+  // 造法:把 fs.renameSync 打桩 —— backup-api 与 lib/atomic-write 拿到的是同一个 fs 单例,
+  // 所以这里挡住 providers.json 的替换,就能只让"替换"这一步失败,前面的备份照常发生。
+  wipeData();
+  t.after(wipeData);
+  const first = await post('/api/providers', { ...CHANNEL, name: 'LEAK-A', api_key: `sk-L1-${'m'.repeat(12)}` });
+  assert.equal(first.status, 200, '夹具:先有一个可用的渠道库');
+
+  // 垫满池子 —— 下一次备份必然轮换,也就是必然会暂存一句预警。
+  for (let i = 1; i <= 5; i++) put(path.join(DATA, bakName(DATA_POOL_BASE, `2026010${i}-000000`)), '{}');
+
+  const realRename = fs.renameSync;
+  fs.renameSync = (from, to) => {
+    if (String(to).endsWith(DATA_POOL_BASE)) throw Object.assign(new Error('simulated rename failure'), { code: 'EIO' });
+    return realRename(from, to);
+  };
+  let failed;
+  try {
+    failed = await post('/api/providers', { ...CHANNEL, name: 'LEAK-B', api_key: `sk-L2-${'n'.repeat(12)}` });
+  } finally { fs.renameSync = realRename; }
+  assert.equal(failed.status, 500, `夹具:这一次写入必须在替换那一步失败(实得 ${failed.status} ${failed.text})`);
+  // 夹具自证:备份确实发生了 —— 池子里已经有一份更早的被顶掉(5 份手工垫的 + 这次新备的 - keep)
+  assert.equal(dataBaks().length, 5, '夹具:备份这一步必须成功过,否则根本没暂存预警,后面那条断言就是空的');
+
+  // 把池子清到不超限,再成功写一次:这一次没有轮换,响应里就不该有 warnings。
+  for (const n of dataBaks().slice(0, 4)) fs.rmSync(path.join(DATA, n));
+  const ok = await post('/api/providers', { ...CHANNEL, name: 'LEAK-C', api_key: `sk-L3-${'o'.repeat(12)}` });
+  assert.equal(ok.status, 200);
+  assert.deepEqual(ok.json.warnings, undefined,
+    '上一次失败留下的预警不许跟到这一次 —— 它说的是上一次那份备份,与这次操作无关');
 });
