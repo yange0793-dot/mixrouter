@@ -368,3 +368,55 @@ test('切路由模式:客户端配置写不进去时,渠道库的 current 必须
   const onDisk = JSON.parse(fs.readFileSync(path.join(TMP, 'providers.json'), 'utf8'));
   assert.equal(onDisk.current.claude, currentBefore, 'current 是落过盘的,回退也必须写回盘上');
 });
+
+// ---------------------------------------------------------------- 切换门上的备份池轮换预警
+// /api/switch 与 /api/router 都会写渠道库(saveStore),池满时都会轮换掉最老那份备份。
+// 但两扇门都**没取走**暂存里的那句预警:用户点完"切换"只看到成功,而被清掉的那份备份
+// 不再有人提。控制台那两扇门本来就在用 toastWithBackupWarnings —— 是服务端没把话说出来。
+// 三扇门都要各验一次,不能只验一扇:它们是三条独立的返回语句(同一批里已经栽过一次)。
+function fillBackupPool() {
+  // 把 providers.json 的备份池垫满。两件事都要做,少一件这次切换就不会轮换、断言就是空的:
+  //   · 活文件本身要存在 —— `backupFile` 在源文件不存在时返回 null 直接不做(它的既有约定),
+  //     而本文件的 beforeEach 每次都把 TMP 整个删掉,所以每个用例的 providers.json 都是新的;
+  //   · 备份要够 keep 份以上,写这一次才会顶掉东西。
+  const dir = TMP;
+  const base = 'providers.json';
+  fs.writeFileSync(path.join(dir, base), JSON.stringify({ version: 2, current: { claude: null, codex: null, zcode: null }, claude: [], codex: [] }, null, 2) + '\n');
+  for (let i = 0; i < 6; i++) {
+    fs.writeFileSync(path.join(dir, `${base}.bak-mixui-2026010100000${i}-000-abcd`), 'x');
+  }
+  return () => fs.readdirSync(dir).filter(f => f.startsWith(base + '.bak-mixui-'));
+}
+// 一次写入会真删掉哪几份:写前写后各列一次目录,取差集 —— 不靠猜名字,靠盘上的事实。
+function rotationOf(write) {
+  const before = fs.readdirSync(TMP).filter(f => f.startsWith('providers.json.bak-mixui-')).sort();
+  return write().then(res => {
+    const after = fs.readdirSync(TMP).filter(f => f.startsWith('providers.json.bak-mixui-')).sort();
+    return { res, deleted: before.filter(n => !after.includes(n)) };
+  });
+}
+
+test('两扇切换门带回的备份轮换预警:要出现在响应体里,且说的就是真被删掉的那一份', async () => {
+  for (const [route, label] of [['/api/router/claude', '切路由模式'], ['/api/switch/pa', '直连切换']]) {
+    resetCurrentToDirect();
+    const cleanup = fillBackupPool();
+    const { res, deleted } = await rotationOf(() => api(route, route.startsWith('/api/switch') ? { app: 'claude' } : {}));
+    assert.equal(res.status, 200, `${label}: 切换本身要成功(实得 ${res.status} ${res.text})`);
+    assert.ok(deleted.length, `${label}: 夹具 —— 这次切换必须真的轮换掉一份备份(否则断言是空的)`);
+    const w = res.data.warnings;
+    assert.ok(Array.isArray(w) && w.length, `${label}: 响应体里必须带上轮换预警;实得 ${JSON.stringify(w)}`);
+    assert.ok(deleted.every(d => w.some(line => line.includes(d))),
+      `${label}: 预警里点名的必须就是真被删的那份(实删 ${deleted.join('、')},报 ${JSON.stringify(w)})`);
+    cleanup();
+  }
+});
+
+test('切换门不轮换时不出声(不能变成每次切换都喊一句)', async () => {
+  resetCurrentToDirect();
+  const before = fs.readdirSync(TMP).filter(f => f.startsWith('providers.json.bak-mixui-'));
+  const r = await api('/api/router/claude', {});
+  assert.equal(r.status, 200);
+  const after = fs.readdirSync(TMP).filter(f => f.startsWith('providers.json.bak-mixui-'));
+  assert.equal(after.length, before.length, '夹具:这次没有轮换');
+  assert.equal(r.data.warnings, undefined, '没有轮换就不该报 —— 否则每次切换都在喊,真出事那次会被淹掉');
+});

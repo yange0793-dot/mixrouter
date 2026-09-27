@@ -344,6 +344,9 @@ async function route(app, wire = 'anthropic', withSlots = false) {
   try {
     const r = await apiPost('/api/router/' + app, app === 'zcode' ? { wire_api: wire } : (withSlots ? { slots: true } : {}));
     const label = { claude: 'Claude Code', codex: 'Codex', zcode: 'ZCode' }[app];
+    // 备份池轮换预警(/api/router 自带 warnings,渠道库那份也在里面)。
+    // 池满时最老那份备份在本次写入过程中已经被清掉,只留给服务端日志等于没提示。
+    for (const w of r.warnings || []) console.log(`提醒: ${w}`);
     console.log(`${app === 'zcode' ? '已注册路由接入' : '已切到路由模式'}:${label} → ${r.live.base_url}`);
     if (withSlots && Array.isArray(r.slots)) {
       const on = r.slots.filter(s => s.provider);

@@ -227,3 +227,35 @@ test('claude/split apply:客户端配置写不进去时,渠道库的 current 必
   const onDisk = JSON.parse(fs.readFileSync(path.join(process.env.MIXR_DATA_DIR, 'providers.json'), 'utf8'));
   assert.equal(onDisk.current.claude, currentBefore, 'current 是落过盘的,回退也必须写回盘上,不能只改内存');
 });
+
+test('claude/split apply:备份池轮换预警要带进响应体(这条路径也会写渠道库)', async t => {
+  const SETTINGS = process.env.MIXR_CLAUDE_SETTINGS;
+  fs.writeFileSync(SETTINGS, JSON.stringify({ env: { KEEP: 'me' } }, null, 2));
+  const DATA = process.env.MIXR_DATA_DIR;
+  // 垫满 providers.json 的备份池:活文件必须存在(backupFile 在源文件缺失时直接不做),
+  // 备份要超过保留上限,这一次 apply 才真的会顶掉一份。
+  fs.writeFileSync(path.join(DATA, 'providers.json'),
+    JSON.stringify({ version: 2, current: { claude: null, codex: null, zcode: null }, claude: [], codex: [] }, null, 2) + '\n');
+  for (let i = 0; i < 6; i++) fs.writeFileSync(path.join(DATA, `providers.json.bak-mixui-2026010100000${i}-000-abcd`), 'x');
+
+  const server = await mod.listen(0, mod.apiHandler);
+  t.after(() => new Promise(r => server.close(r)));
+  const port = server.address().port;
+  const ch = await call(port, '/api/providers', { app: 'claude', name: 'SPLIT-W', base_url: 'http://127.0.0.1:8999', api_key: 'sk-x', models: ['m'] });
+  assert.equal(ch.status, 200, ch.text);
+  const id = JSON.parse(ch.text).id;
+
+  // 垫池子之后 create 那次已经自己轮换过一轮,重新量一次基线
+  const before = fs.readdirSync(DATA).filter(f => f.startsWith('providers.json.bak-mixui-')).sort();
+  const r = await call(port, '/api/claude/split', {
+    apply: true, main: { provider: id, model: 'm' }, subagent: { provider: id, model: 'm' },
+  });
+  const after = fs.readdirSync(DATA).filter(f => f.startsWith('providers.json.bak-mixui-')).sort();
+  const deleted = before.filter(n => !after.includes(n));
+  assert.equal(r.status, 200, r.text);
+  assert.ok(deleted.length, '夹具:这次 apply 必须真的轮换掉一份备份(否则断言是空的)');
+  const w = JSON.parse(r.text).warnings;
+  assert.ok(Array.isArray(w) && w.length, `响应体里必须带上轮换预警;实得 ${JSON.stringify(w)}`);
+  assert.ok(deleted.every(d => w.some(line => line.includes(d))),
+    `预警里点名的必须就是真被删的那份(实删 ${deleted.join('、')},报 ${JSON.stringify(w)})`);
+});

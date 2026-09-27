@@ -111,3 +111,24 @@ test('mixctl split --apply:服务端带回的备份轮换预警要打在终端�
     body: { main: { provider: 'p1', model: 'm' }, subagent: { provider: 'p2', model: 'm2' }, apply: true },
   });
 });
+
+test('mixctl route:服务端带回的备份轮换预警要打在终端上(切换也会写渠道库)', async t => {
+  // /api/router 写渠道库(saveStore),池满时会轮换掉最老那份备份 —— 它带的 warnings
+  // 里既有客户端配置那份、也有渠道库那份。命令行不打印出来,用户就只看到"已切到路由模式"。
+  const WARN = '本次备份将顶掉 1 份 —— providers.json.bak-mixui-20260101-000000-000-abcd。';
+  const server = http.createServer((req, res) => {
+    let body = '';
+    req.on('data', chunk => { body += chunk; });
+    req.on('end', () => {
+      res.setHeader('Content-Type', 'application/json');
+      res.end(JSON.stringify({ ok: true, live: { base_url: 'http://127.0.0.1:8787' }, warnings: [WARN] }));
+    });
+  });
+  await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
+  t.after(() => new Promise(resolve => server.close(resolve)));
+  const port = server.address().port;
+  const r = await run(['route', 'claude'], port);
+  assert.equal(r.code, 0);
+  assert.ok(r.output.includes(WARN), `预警必须露面;实得 ${JSON.stringify(r.output)}`);
+  assert.match(r.output, /已切到路由模式/, '成功那句不能被顶掉');
+});

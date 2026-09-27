@@ -296,7 +296,18 @@ function applyClientSwitch(app, write, value) {
     current = before;
     throw Object.assign(new Error('写入渠道库失败: ' + e.message), { statusCode: 500 });
   }
-  try { return write() || {}; }
+  // 这一步也会写渠道库,**也会轮换备份池**(池满时最老那份当场被清掉)。预警此前在这两扇门上
+  // 整个丢了:响应体里没有 warnings,用户点完"切换"只看到成功。控制台那两扇门本来就在用
+  // toastWithBackupWarnings,是服务端没把话说出来。取走即清,与其余出口同一套。
+  // (失败那条路上 saveStore 已抛,暂存是空的;回滚那次 saveStore 的预警则留在暂存里,
+  //  由下一次落盘的清空兜掉,不会漏进错误响应。)
+  const storeWarnings = drainStoreWarnings();
+  try {
+    const client = write() || {};
+    // 两份预警合成一个 warnings 字段:调用方(两扇切换门的 HTTP 出口)本来就在读这个字段,
+    // 分成两个字段就要把每个调用点都改一遍,而"哪一份是谁的"对用户没有意义。
+    return { ...client, warnings: [...(storeWarnings || []), ...(client.warnings || [])] };
+  }
   catch (e) {
     // 客户端没改成就把 current 退回去,免得"控制台说在走路由、客户端却还直连"。
     current = before;
@@ -457,10 +468,15 @@ function configureClaudeSplit(body) {
       throw e;
     }
   }
-  // 这一条不是 HTTP 路径(configureClaudeSplit 被拆分配置与 CLI 两处调用),所以这里取走
-  // 渠道库与客户端配置两处的轮换预警,挂在自己的返回体上给调用方 —— 不取就会漏到**下一次**
-  // 写渠道库的那个请求的提示里,而那次操作根本没动过渠道库。见 drainStoreWarnings。
-  const warnings = [...(drainStoreWarnings() || []), ...((clientWarnings && clientWarnings.warnings) || [])];
+  // 这一条不是 HTTP 路径(configureClaudeSplit 被拆分配置与 CLI 两处调用),所以这里把预警
+  // 挂在自己的返回体上给调用方 —— 不取就会漏到**下一次**写渠道库的那个请求的提示里,
+  // 而那次操作根本没动过渠道库。见 drainStoreWarnings。
+  //
+  // 本函数**不自己 drain**:这条路径上唯一写渠道库的地方是 applyClientSwitch,它已经取走了
+  // 那一份并并进自己返回的 warnings(客户端配置那份也在里面)。这里原来还留着一句
+  // `...(drainStoreWarnings() || [])`,注入实测证明它是死代码(删掉全绿)—— 因为本函数里
+  // 那次 saveSlots 走的是不带 backup 的 saveJson,根本不产生预警。
+  const warnings = [...((clientWarnings && clientWarnings.warnings) || [])];
   clientWarnings = null;
   return { ok: true, applied: !!body.apply, slots: slotsPublic().claude, warnings: warnings.length ? warnings : undefined };
 }
