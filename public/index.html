@@ -918,8 +918,8 @@ async function applySlotsClaude() {
   const message = `将 Claude Code 指向 ${routerBase('claude') || '本地路由'}，并按当前槽位表同步槽位 env：\n${lines}\n未配置槽位的既有 mixr- 别名会被清掉；你手设的其他 env 值一律保留。\n写入 ${APPS.claude.cfg}（原文件自动备份），Claude Code 需重启会话生效。`;
   if (!await askConfirm('应用子代理槽位', message, '应用并切路由')) return;
   try {
-    await api('/api/router/claude', { method: 'POST', body: JSON.stringify({ slots: true }) });
-    toast('槽位 env 已写入；请重启 Claude Code 会话生效', 'ok'); await refresh();
+    const res = await api('/api/router/claude', { method: 'POST', body: JSON.stringify({ slots: true }) });
+    toastWithBackupWarnings('槽位 env 已写入；请重启 Claude Code 会话生效', res); await refresh();
   } catch (e) { toast('应用失败：' + e.message, 'err'); }
 }
 

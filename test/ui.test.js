@@ -531,3 +531,23 @@ test('渠道接口不带 warnings 时保持 ok 基调(不能变成每次保存�
   assert.equal(t.className, 'ok');
   assert.ok(!t.textContent.includes('顶掉'), '不许无中生有一条轮换提示');
 });
+
+test('「应用槽位到客户端」带回备份轮换:并进同一条提示,且不报"失败"', async () => {
+  // 这一扇门走的是 POST /api/router/claude,而那条路径的 warnings 里除了客户端配置那份,
+  // 还并着**渠道库**那份(configureClaudeSplit 的 drainStoreWarnings)。此前这里用的是裸
+  // toast(),服务端辛苦带回来的轮换提示到这一扇门就断了 —— 而它恰好是最常点的那一个按钮。
+  const h = await harness();
+  h.run(`__realFetch = fetch; fetch = async (url, options = {}) => {
+    const res = await __realFetch(url, options);
+    if (String(url).startsWith('/api/router/')) {
+      const body = await res.json();
+      return { ok: true, json: async () => ({ ...body, warnings: [${JSON.stringify(ROTATION_WARN)}] }) };
+    }
+    return res;
+  }`);
+  await h.confirm('applySlotsClaude()');
+  const t = h.get('toast');
+  assert.equal(t.className, 'warn', '应用成功但有轮换 —— 既不是 err(会以为失败)也不是 ok(会盖掉那句话)');
+  assert.ok(t.textContent.includes(ROTATION_WARN), `轮换那句必须露面;实得 ${JSON.stringify(t.textContent)}`);
+  assert.ok(t.textContent.includes('槽位 env 已写入'), '成功那句不能被顶掉');
+});

@@ -424,7 +424,7 @@ AgentRouter copy 默认停用)。providers.json 含明文 key,权限 0600,已被
 ## 已验证
 
 - **自动化测试**（`npm test` → `scripts/run-tests.js`，Node ≥ 18）：
-  本地 2026-09-27 在 Node v18.20.8 / v22.23.2 / v24.18.0 三版各跑 851 项全部通过，离线验收 18/18 通过。
+  本地 2026-09-27 在 Node v18.20.8 / v22.23.2 / v24.18.0 三版各跑 853 项全部通过，离线验收 18/18 通过。
   CI 配置 Node 18/22/24 矩阵，Release 也先跑测试与离线验收。
   - 纯函数:模型改写与 `[1M]` beta 头合并、header 消洗、SSE/JSON usage 抽取(三种协议)、key 脱敏、
     TOML 转义、路由解析(优先级/停用/默认兜底/分组)、会话身份识别(Claude 三级 + Codex 四级)、

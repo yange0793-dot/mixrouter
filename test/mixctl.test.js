@@ -79,3 +79,35 @@ test('mixctl route zcode sends protocol and describes registration rather than a
   assert.match(invalid.output, /协议必须/);
   assert.equal(requests.length, 0);
 });
+
+test('mixctl split --apply:服务端带回的备份轮换预警要打在终端上', async t => {
+  // /api/claude/split 的 warnings 里并着两份:渠道库那份(drainStoreWarnings)与客户端配置那份
+  // (switchClaudeRouter → backupWithWatch)。池满时最老那份在本次写入过程中已经被清掉,
+  // 只留在服务端日志里的话,命令行用户看不见 —— 而这条命令恰好就是"改客户端配置"的那条。
+  const WARN = '本次备份将顶掉 1 份 —— providers.json.bak-mixui-20260101-000000-000-abcd。';
+  const requests = [];
+  const server = http.createServer((req, res) => {
+    let body = '';
+    req.on('data', chunk => { body += chunk; });
+    req.on('end', () => {
+      requests.push({ path: req.url, body: JSON.parse(body) });
+      res.setHeader('Content-Type', 'application/json');
+      res.end(JSON.stringify({
+        ok: true, applied: true, warnings: [WARN],
+        slots: [{ name: 'main', provider_name: 'Alpha', model: 'm' }, { name: 'subagent', provider_name: 'Beta', model: 'm2' }],
+      }));
+    });
+  });
+  await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
+  t.after(() => new Promise(resolve => server.close(resolve)));
+  const port = server.address().port;
+
+  const applied = await run(['split', 'p1', 'm', 'p2', 'm2', '--apply'], port);
+  assert.equal(applied.code, 0);
+  assert.ok(applied.output.includes(WARN), `预警必须露面;实得 ${JSON.stringify(applied.output)}`);
+  assert.match(applied.output, /已写入 Claude Code 路由别名/, '成功那句不能被顶掉');
+  assert.deepEqual(requests.pop(), {
+    path: '/api/claude/split',
+    body: { main: { provider: 'p1', model: 'm' }, subagent: { provider: 'p2', model: 'm2' }, apply: true },
+  });
+});

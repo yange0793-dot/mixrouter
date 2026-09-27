@@ -391,6 +391,9 @@ async function splitCmd(args) {
       const s = r.slots.find(x => x.name === name);
       console.log(`${name}: ${s.provider_name} @ ${s.model}`);
     }
+    // 备份池轮换预警(/api/router 那条路径带回来的 warnings)也要打出来:
+    // 池满时最老那份在本次写入过程中已经被清掉了,只留给服务端日志等于没提示。
+    for (const w of r.warnings || []) console.log(`提醒: ${w}`);
     console.log(r.applied ? '已写入 Claude Code 路由别名，请新开会话生效。' : '已保存槽位；未改客户端配置。首次接入用 mixctl route claude --slots。');
   } catch (e) { console.log('双路配置失败:' + e.message); process.exitCode = 1; }
 }
