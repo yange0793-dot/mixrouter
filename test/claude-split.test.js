@@ -119,3 +119,111 @@ test('双路配置:两协议完整 SSE、独立密钥、子代理热切换、重
   assert.equal(fs.readFileSync(process.env.MIXR_CLAUDE_SETTINGS, 'utf8'), liveBefore);
   assert.ok(fs.readdirSync(tmp).some(f => f.includes('.bak-mixui-')));
 });
+
+// 把"路由模式"这件事**退回原样**:内存 current 与盘上 providers.json 的 current 都设成 null。
+// 必须显式做这一步 —— 本文件前一条用例 apply 成功过,`current.claude` 早就是 `@router` 了,
+// 而这两条断言("失败后 current 要回到原值")在**原值本来就等于 @router** 时恒真。
+// 注入实测过:不回退 current / 回滚只改内存不写盘 这两个缺陷,当时都全绿。
+function resetCurrentToDirect() {
+  const pf = path.join(process.env.MIXR_DATA_DIR, 'providers.json');
+  const raw = JSON.parse(fs.readFileSync(pf, 'utf8'));
+  raw.current = { ...raw.current, claude: null };
+  fs.writeFileSync(pf, JSON.stringify(raw, null, 2) + '\n');
+  mod._state.current = { ...mod._state.current, claude: null };
+  assert.notEqual(mod._state.current.claude, mod.ROUTER_ID, '夹具:起点必须是"没在走路由"');
+}
+
+// ---------------------------------------------------------------- apply 失败时必须整体回退
+// configureClaudeSplit 的 apply 会动三处:渠道库的 current、用户的 ~/.claude/settings.json、
+// 内存 current。它此前的顺序与自己的注释**正好相反**(注释写"路由先持久化,再改客户端",
+// 代码是先改客户端、再 saveStore),于是渠道库落盘失败时:接口回 500,
+// 而 settings.json 已经被改成路由模式(BASE_URL / AUTH_TOKEN / 全部 mixr-* 槽位别名都写进去了),
+// 内存 current 也已是 @router —— providers.json 上却什么都没变。
+// 用户看到"应用失败",实际他的 Claude Code 已经被指到本机代理上,而渠道库不知道这件事。
+test('claude/split apply:渠道库落盘失败时,客户端配置、槽位、current 一个都不许变', async t => {
+  // 先把客户端的 settings.json 摆成一份已知内容(文件不存在时 readClientConfig 会造一份空壳,
+  // 那样"变没变"就没有对照物了)。
+  const SETTINGS = process.env.MIXR_CLAUDE_SETTINGS;
+  fs.mkdirSync(path.dirname(SETTINGS), { recursive: true });
+  fs.writeFileSync(SETTINGS, JSON.stringify({ env: { KEEP: 'me' } }, null, 2));
+  const settingsBefore = fs.readFileSync(SETTINGS, 'utf8');
+  assert.ok(!settingsBefore.includes('ANTHROPIC_BASE_URL'), '夹具:这份配置本来不是路由模式');
+
+  const server = await mod.listen(0, mod.apiHandler);
+  t.after(() => new Promise(r => server.close(r)));
+  const port = server.address().port;
+  const ch = await call(port, '/api/providers', { app: 'claude', name: 'SPLIT-RB', base_url: 'http://127.0.0.1:8999', api_key: 'sk-x', models: ['m'] });
+  assert.equal(ch.status, 200, ch.text);
+  const id = JSON.parse(ch.text).id;
+
+  resetCurrentToDirect();
+  const slotsBefore = JSON.stringify(mod._state.slotMap.claude);
+  const currentBefore = mod._state.current.claude;
+  const liveBefore = fs.readFileSync(SETTINGS, 'utf8');
+
+  const realRename = fs.renameSync;
+  fs.renameSync = (from, to) => {
+    if (String(to).endsWith('providers.json')) throw Object.assign(new Error('simulated'), { code: 'EIO' });
+    return realRename(from, to);
+  };
+  let r;
+  try {
+    // subagent 是必填的(`claudeSplitPatch` 无条件校验它),少给会在**进编排之前**就 400,
+    // 那样这条用例验的就不是回滚,而是一次参数校验。
+    r = await call(port, '/api/claude/split', {
+      apply: true,
+      main: { provider: id, model: 'm' },
+      subagent: { provider: id, model: 'm' },
+    });
+  } finally { fs.renameSync = realRename; }
+
+  assert.equal(r.status, 500, `夹具:这次 apply 必须失败(实得 ${r.status} ${r.text})`);
+  // 报错要说清是哪一步没成,不能是裸的 e.message
+  assert.match(r.text, /写入渠道库失败/, `错误文案要能看出是哪一步;实得 ${r.text}`);
+  assert.equal(fs.readFileSync(SETTINGS, 'utf8'), liveBefore,
+    '用户的客户端配置**一个字节都不许变** —— 这是这条路径最贵的那一步');
+  assert.equal(JSON.stringify(mod._state.slotMap.claude), slotsBefore, '槽位表要回到原样');
+  assert.equal(mod._state.current.claude, currentBefore, '内存 current 要回到原样');
+  const onDisk = JSON.parse(fs.readFileSync(path.join(process.env.MIXR_DATA_DIR, 'providers.json'), 'utf8'));
+  assert.equal(onDisk.current.claude, currentBefore, '盘上 current 当然也没变');
+});
+
+test('claude/split apply:客户端配置写不进去时,渠道库的 current 必须退回原样(不许"控制台说在走路由、客户端却直连")', async t => {
+  const SETTINGS = process.env.MIXR_CLAUDE_SETTINGS;
+  fs.writeFileSync(SETTINGS, JSON.stringify({ env: { KEEP: 'me' } }, null, 2));
+
+  const server = await mod.listen(0, mod.apiHandler);
+  t.after(() => new Promise(r => server.close(r)));
+  const port = server.address().port;
+  const ch = await call(port, '/api/providers', { app: 'claude', name: 'SPLIT-RB2', base_url: 'http://127.0.0.1:8999', api_key: 'sk-x', models: ['m'] });
+  assert.equal(ch.status, 200, ch.text);
+  const id = JSON.parse(ch.text).id;
+
+  resetCurrentToDirect();
+  const currentBefore = mod._state.current.claude;
+  const liveBefore = fs.readFileSync(SETTINGS, 'utf8');
+
+  // 让**客户端配置**的原子替换失败(渠道库那一步已经成功落盘)—— 这两步都要各自回滚。
+  const realRename = fs.renameSync;
+  fs.renameSync = (from, to) => {
+    if (String(to).endsWith('settings.json')) throw Object.assign(new Error('simulated'), { code: 'EIO' });
+    return realRename(from, to);
+  };
+  let r;
+  try {
+    r = await call(port, '/api/claude/split', {
+      apply: true,
+      main: { provider: id, model: 'm' },
+      subagent: { provider: id, model: 'm' },
+    });
+  } finally { fs.renameSync = realRename; }
+
+  assert.equal(r.status, 500, `夹具:这次 apply 必须失败(实得 ${r.status} ${r.text})`);
+  assert.match(r.text, /写入客户端配置失败/, `错误文案要能看出是哪一步;实得 ${r.text}`);
+  assert.equal(fs.readFileSync(SETTINGS, 'utf8'), liveBefore, '客户端配置没写成就该保持原样');
+  // 这一步是最容易漏的:客户端没切过去,而渠道库已经把 current 记成 @router 了 ——
+  // 那时控制台显示"走路由",实际客户端直连,重启后两边也不会自己收敛。
+  assert.equal(mod._state.current.claude, currentBefore, '内存 current 要退回去');
+  const onDisk = JSON.parse(fs.readFileSync(path.join(process.env.MIXR_DATA_DIR, 'providers.json'), 'utf8'));
+  assert.equal(onDisk.current.claude, currentBefore, 'current 是落过盘的,回退也必须写回盘上,不能只改内存');
+});

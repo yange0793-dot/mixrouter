@@ -374,21 +374,62 @@ const resolveSlot = (app, modelIn) => slotTable.resolveSlot(slotMap, app, modelI
 const slotsPublic = () => slotTable.slotsPublic(slotMap);
 const claudeSplitPatch = body => slotTable.claudeSplitPatch(slotMap, body);
 
+// switchClaudeRouter 的返回值(客户端配置的备份池轮换预警)在 configureClaudeSplit 里的暂存。
+// switchClaudeRouter 另有一个调用点直接把它转出去(switchRouter),那条路接得住返回值,
+// 不需要这里;只有 configureClaudeSplit 有自己的返回体,才要暂存一下再并进去。
+let clientWarnings = null;
+
 function configureClaudeSplit(body) {
   const patch = claudeSplitPatch(body);
   const previous = slotMap;
   slotMap = { ...slotMap, claude: { ...slotMap.claude, ...patch } };
   try { saveSlots(); } catch (e) { slotMap = previous; throw e; }
   // 路由先持久化,再改客户端;启动只读 slots.json,不自动回放客户端备份。
+  //
+  // ⚠ 这两步的**顺序是这段代码的语义**,不是风格问题 —— 而它此前与这句注释正好相反:
+  // 代码是"先改客户端、再 saveStore()"。于是渠道库落盘失败时,接口回 500,而用户的
+  // `~/.claude/settings.json` **已经被改成路由模式**(BASE_URL/AUTH_TOKEN 与全部 mixr-*
+  // 槽位别名都写进去了),内存里 current 也已经是 @router,只有 providers.json 上什么都没变。
+  // 实测(探针,让原子替换抛 EIO):HTTP 500,客户端配置已改写,槽位已落盘,内存 current=@router
+  // 而盘上仍是 null。用户看到的是"应用槽位失败",实际他的 Claude Code 已经被指到本机代理上,
+  // 而渠道库不知道这件事 —— 下一次重启,current 从盘上读回来是 null,客户端却还指着路由器。
+  //
+  // 现在按注释的顺序来:先落盘(current + providers.json),成功了才动客户端。
+  // 两步都可能失败,所以两步各自带回滚 —— 回滚本身若也失败,如实说出去,不回一句
+  // "应用失败"让人以为什么都没变。
   if (body.apply) {
-    switchClaudeRouter({ slots: true });
+    // 只需要快照 current:客户端配置的修正在**它自己的写入成功之后**没有任何可能抛出的语句
+    // (writeFileAtomic 要么整份换成新的、要么原样不动),所以那一步不需要"回滚旧内容"。
+    const before = { current: { ...current } };
     current.claude = ROUTER_ID;
-    saveStore();
+    try { saveStore(); }
+    catch (e) {
+      current = before.current;
+      slotMap = previous;
+      try { saveSlots(); } catch { /* 尽力而为;下面那两处已回到原样,盘上 slots 也只是"多了一次等价写入" */ }
+      throw Object.assign(new Error('写入渠道库失败: ' + e.message), { statusCode: 500 });
+    }
+    try {
+      // 客户端配置的备份池轮换预警**也要带出去**(这条路径此前把它整个丢了:
+      // switchClaudeRouter 返回 { warnings },这里没接)。与渠道库那条同一个道理 ——
+      // 池满时最老那份已经被清掉了,点按钮的人得当场知道。
+      clientWarnings = switchClaudeRouter({ slots: true });
+    } catch (e) {
+      // 客户端没改成就把 current 退回去,免得"控制台说在走路由、客户端却还直连"。
+      current = before.current;
+      try { saveStore(); }
+      catch (rb) {
+        throw Object.assign(new Error(`写入客户端配置失败: ${e.message};回退渠道库也失败: ${rb.message} —— 盘上已不一致,请检查 providers.json`), { statusCode: 500 });
+      }
+      throw Object.assign(new Error('写入客户端配置失败: ' + e.message), { statusCode: 500 });
+    }
   }
   // 这一条不是 HTTP 路径(configureClaudeSplit 被拆分配置与 CLI 两处调用),所以这里取走
-  // 渠道库的轮换预警,挂在自己的返回体上给调用方 —— 不取就会漏到**下一次**写渠道库的
-  // 那个请求的提示里,而那次操作根本没动过渠道库。见 drainStoreWarnings。
-  return { ok: true, applied: !!body.apply, slots: slotsPublic().claude, warnings: drainStoreWarnings() };
+  // 渠道库与客户端配置两处的轮换预警,挂在自己的返回体上给调用方 —— 不取就会漏到**下一次**
+  // 写渠道库的那个请求的提示里,而那次操作根本没动过渠道库。见 drainStoreWarnings。
+  const warnings = [...(drainStoreWarnings() || []), ...((clientWarnings && clientWarnings.warnings) || [])];
+  clientWarnings = null;
+  return { ok: true, applied: !!body.apply, slots: slotsPublic().claude, warnings: warnings.length ? warnings : undefined };
 }
 
 // 从控制台存进来的规则一律过一遍 rulesLib.normalizeRule(见 lib/routing/rules.js):
@@ -2120,7 +2161,12 @@ function apiHandler(req, res) {
     }
 
     if (req.method === 'POST' && p === '/api/claude/split') {
-      return send(200, configureClaudeSplit(await readObject()));
+      // 这一条会改写用户的 `~/.claude/settings.json`,所以失败必须回一个**带原因的 4xx/5xx**,
+      // 不能让它冒泡到最外层那个 `catch (e) { send(e.statusCode || 500, {error: e.message}) }`
+      // ——那条路只回一句裸的 e.message(实测是 `{"error":"simulated"}`),用户看不出是哪一步
+      // 没成,更看不出"客户端配置有没有被改"。手工构造的 Error 各自带 statusCode 与说明。
+      try { return send(200, configureClaudeSplit(await readObject())); }
+      catch (e) { return sendErr(e.statusCode || 500, e.message); }
     }
 
     // ---- 子代理槽位:查 / 改(值 null = 删除该槽;按组部分更新)
