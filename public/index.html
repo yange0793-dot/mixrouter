@@ -184,6 +184,7 @@
   #confirm-text { white-space: pre-line; overflow-wrap: anywhere; color: var(--dim); font-size: 13px; margin-top: 16px; }
   #toast { position: fixed; right: 24px; bottom: 24px; background: #233137; border: 1px solid #47606a; border-left: 3px solid var(--accent); border-radius: 9px; padding: 14px 18px; font-size: 12px; display: none; z-index: 99; max-width: min(450px, calc(100vw - 32px)); box-shadow: 0 10px 32px #0005; overflow-wrap: anywhere; }
   #toast.err { border-left-color: var(--err); }
+  #toast.warn { border-left-color: var(--warn); }
   body[data-connection=offline] .mode-card.selected { border-color: var(--border); background: #151d21; }
   body[data-connection=offline] .badge.on { color: #b3c0c6; background: #2b363c; }
   body[data-connection=offline] .card.cur { border-color: var(--border); }
@@ -388,6 +389,20 @@ async function api(path, opt = {}) {
 function toast(msg, cls = '') {
   const t = $('toast'); t.textContent = msg; t.className = cls; t.style.display = 'block';
   clearTimeout(t._h); t._h = setTimeout(() => t.style.display = 'none', msg.length > 65 ? 10000 : 4500);
+}
+// 备份保留池轮换这类"操作成功、但有东西被清出池了"的结果。既不能塞进 ok 里让人以为万事大吉,
+// 也不该用 err 吓人(配置确实写成功了)。停留时间放宽:池满时这条会带上好几个文件名。
+function warnToast(msg) {
+  const t = $('toast'); t.textContent = msg; t.className = 'warn'; t.style.display = 'block';
+  clearTimeout(t._h); t._h = setTimeout(() => t.style.display = 'none', 12000);
+}
+// 写入配置的接口会把备份池轮换一并带回来(mixrouter.js 的 backupWithWatch → 响应体 warnings)。
+// 有轮换就把那句话并进同一条提示再显示,而不是单独再弹一条——同一个 #toast 只能显示一条,
+// 后弹的会把"已写入配置"顶掉,用户看到的就是"操作失败了"。
+function toastWithBackupWarnings(okMsg, res) {
+  const w = res && Array.isArray(res.warnings) ? res.warnings : [];
+  if (w.length) warnToast(`${okMsg}\n${w.join('\n')}`);
+  else toast(okMsg, 'ok');
 }
 const fmtTok = n => n == null ? '—' : n >= 1000000 ? (n / 1000000).toFixed(1) + 'm' : n >= 1000 ? (n / 1000).toFixed(1) + 'k' : String(n);
 const fmtUp = s => s == null ? '—' : s >= 3600 ? (s/3600).toFixed(1) + 'h' : s >= 60 ? Math.floor(s/60) + 'm' + Math.floor(s%60) + 's' : s + 's';
@@ -704,8 +719,8 @@ async function switchProvider(id) {
     : `将 ${APPS[app].label} 配置写入为「${p.name}」直连。\n文件：${APPS[app].cfg}（原文件自动备份）。\n${app === 'claude' ? 'Claude Code 需重启会话生效。' : 'Codex 需重启生效。'}`;
   if (!await askConfirm(app === 'zcode' ? '接入 ZCode' : '写入直连配置', message, app === 'zcode' ? '接入 ZCode' : '写入配置') || !canConnect(app)) return;
   try {
-    await api('/api/switch/' + encodeURIComponent(id), { method: 'POST', ...(app === 'zcode' ? { body: JSON.stringify({ app: 'zcode' }) } : {}) });
-    toast(app === 'zcode' ? `已保存 ZCode 集成配置。${ZCODE_HELP}` : `已写入 ${APPS[app].label} 配置 → ${p.name}，请重启${app === 'claude' ? '会话' : '客户端'}生效`, 'ok'); await refresh();
+    const res = await api('/api/switch/' + encodeURIComponent(id), { method: 'POST', ...(app === 'zcode' ? { body: JSON.stringify({ app: 'zcode' }) } : {}) });
+    toastWithBackupWarnings(app === 'zcode' ? `已保存 ZCode 集成配置。${ZCODE_HELP}` : `已写入 ${APPS[app].label} 配置 → ${p.name}，请重启${app === 'claude' ? '会话' : '客户端'}生效`, res); await refresh();
   } catch (e) { toast('接入失败：' + e.message, 'err'); }
 }
 async function switchRouterMode() {
@@ -717,8 +732,8 @@ async function switchRouterMode() {
     : `将 ${APPS[app].label} 指向 ${base}，请求按路由规则分发，按会话保持渠道粘性。\n写入 ${APPS[app].cfg}（原文件自动备份）。${app === 'claude' ? 'Claude Code 需重启会话生效。' : 'Codex 需重启生效。'}\n可随时通过渠道卡片切回直连。`;
   if (!await askConfirm(app === 'zcode' ? '接入路由' : '写入路由配置', message, '接入路由') || !canConnect(app)) return;
   try {
-    await api('/api/router/' + app, { method: 'POST', ...(app === 'zcode' ? { body: JSON.stringify({ wire_api: wire }) } : {}) });
-    toast(app === 'zcode' ? `已保存路由集成配置。${ZCODE_HELP}` : `已写入 ${APPS[app].label} 路由配置，请重启${app === 'claude' ? '会话' : '客户端'}生效`, 'ok'); await refresh();
+    const res = await api('/api/router/' + app, { method: 'POST', ...(app === 'zcode' ? { body: JSON.stringify({ wire_api: wire }) } : {}) });
+    toastWithBackupWarnings(app === 'zcode' ? `已保存路由集成配置。${ZCODE_HELP}` : `已写入 ${APPS[app].label} 路由配置，请重启${app === 'claude' ? '会话' : '客户端'}生效`, res); await refresh();
   } catch (e) { toast('接入失败：' + e.message, 'err'); }
 }
 async function toggleProvider(id) {

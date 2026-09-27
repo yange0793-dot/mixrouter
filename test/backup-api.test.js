@@ -280,3 +280,80 @@ test('GET /api/backups: 只接受 GET,且不影响别的端点', async () => {
   assert.equal(metrics.status, 200);
   assert.match(metrics.text, /^# /m);
 });
+
+// ---------------------------------------------------------------- 备份池轮换的对外出口
+// lib/backup/pool-watch.js 从写下来那天起就能算"这一份会顶掉谁",但三个调用点只把它
+// console.warn 出去 —— 点在控制台里那个按钮的人当场看不见,面板上照样显示"已写入配置"。
+// 这一节钉的就是那条通道:轮换必须随 /api/switch 与 /api/router 的响应一起回来。
+//
+// 措辞断言只认会变的部分(被顶掉的文件名),不认整句:整句跟文案走,改一个字就红,
+// 而这里要证明的是"响应里说了哪几个文件被清出去",不是"文案长什么样"。
+
+const CHANNEL = { app: 'claude', name: '池预警渠道', base_url: 'http://127.0.0.1:8999', api_key: 'sk-test-not-real', models: ['claude-opus-5'] };
+
+async function post(pathname, body) {
+  const data = JSON.stringify(body);
+  return new Promise((resolve, reject) => {
+    const req = http.request({
+      hostname: '127.0.0.1', port: server.address().port, path: pathname, method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'Content-Length': Buffer.byteLength(data) },
+    }, res => {
+      const chunks = [];
+      res.on('data', c => chunks.push(c));
+      res.on('end', () => {
+        const text = Buffer.concat(chunks).toString('utf8');
+        let json = null;
+        try { json = JSON.parse(text); } catch {}
+        resolve({ status: res.statusCode, text, json });
+      });
+    });
+    req.on('error', reject);
+    req.write(data); req.end();
+  });
+}
+
+// 垫满保留池(默认 5 份),好让下一次备份必然触发轮换。名字按现行模板拼,字典序最小的
+// 就是最先被清出去的那一份 —— 断言用的正是它。
+function fillPool(t) {
+  const dir = path.dirname(SETTINGS);
+  fs.mkdirSync(dir, { recursive: true });
+  clearPool(dir, 'settings.json');
+  put(SETTINGS, JSON.stringify({ env: {} }, null, 2));
+  for (let i = 0; i < 5; i++) put(path.join(dir, bakName('settings.json', `2026010${i + 1}-000000`)), '{}');
+  const names = fs.readdirSync(dir).filter(n => n.startsWith('settings.json.bak-mixui-')).sort();
+  assert.equal(names.length, 5, '夹具:池子要正好垫满');
+  t.after(() => clearPool(dir, 'settings.json'));
+  return names[0];                       // 字典序最小 = 这次会被顶掉的那份
+}
+
+test('POST /api/switch/:id:备份池满时,被顶掉的那份随响应回来(不再只写进服务端日志)', async t => {
+  const doomed = fillPool(t);
+  // 渠道 id 由服务端生成,不认客户端传进来的 id —— 拿返回值里的那个。
+  const created = await post('/api/providers', CHANNEL);
+  assert.equal(created.status, 200, '夹具:先建一个可切换的渠道');
+  const id = created.json.id;
+
+  const r = await post(`/api/switch/${id}`, {});
+  assert.equal(r.status, 200);
+  assert.ok(Array.isArray(r.json.warnings), '池满时必须有 warnings 数组');
+  assert.equal(r.json.warnings.length, 1, '有且只有一条轮换预警');
+  assert.ok(r.json.warnings.join('\n').includes(doomed),
+    `预警必须点名被顶掉的那一份 ${doomed};实得 ${JSON.stringify(r.json.warnings)}`);
+  assert.ok(!fs.existsSync(path.join(path.dirname(SETTINGS), doomed)), '它确实已被清出池,预警说的是已发生的事');
+});
+
+test('POST /api/switch/:id:池子没满时响应里不带 warnings 字段(不能变成每次都喊)', async t => {
+  const dir = path.dirname(SETTINGS);
+  fs.mkdirSync(dir, { recursive: true });
+  clearPool(dir, 'settings.json');
+  put(SETTINGS, JSON.stringify({ env: {} }, null, 2));
+  t.after(() => clearPool(dir, 'settings.json'));
+  const created = await post('/api/providers', CHANNEL);
+  assert.equal(created.status, 200);
+  const id = created.json.id;
+
+  const r = await post(`/api/switch/${id}`, {});
+  assert.equal(r.status, 200);
+  assert.deepEqual(r.json.warnings, undefined, '池没满就不该有这个字段');
+  assert.ok(fs.readdirSync(dir).filter(n => n.startsWith('settings.json.bak-mixui-')).length >= 1, '但备份本身照做');
+});

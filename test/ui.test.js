@@ -449,3 +449,25 @@ test('路由绑了已删除的渠道时,控制台要把那个幽灵摆出来,而
   assert.match(box(), /目标渠道<select[^>]*><option value="">未绑定<\/option><option value="pmu48wblh75h6" selected>⚠ 渠道已删除/,
     '第 1 条规则的单选幽灵仍在(它本来就该在,等用户自己改选)');
 });
+
+test('写入配置带回的备份池轮换:并进同一条提示显示,且用 warn 样式(不是 ok,也不是 err)', async () => {
+  // 服务端在备份池满时会把"这一份顶掉了谁"塞进响应体(mixrouter.js 的 backupWithWatch)。
+  // 前端要做对两件事:把那句话**显示出来**,以及别把基调定错——配置确实写成功了,用 err 会
+  // 让人以为失败,用 ok 又会盖掉"有东西被清出池了"。同一个 #toast 只能显示一条,所以并进去。
+  const h = await harness();
+  const warn = '保留池已满(5/5):本次备份将顶掉 1 份 —— settings.json.bak-mixui-20260101-000000-000-abcd。';
+  h.run(`api = async () => ({ ok: true, app: 'claude', live: {}, warnings: [${JSON.stringify(warn)}] })`);
+  await h.confirm("switchProvider('a1')");
+  const t = h.get('toast');
+  assert.equal(t.className, 'warn', '基调必须是 warn:成功但有轮换');
+  assert.ok(t.textContent.includes(warn), `轮换那句必须露面;实得 ${JSON.stringify(t.textContent)}`);
+  assert.ok(t.textContent.includes('已写入'), '成功那句不能被顶掉(同一条提示里两句并存)');
+});
+
+test('没有备份池轮换时保持原样:ok 基调,提示里不出现"顶掉"字样', async () => {
+  const h = await harness();
+  await h.confirm("switchProvider('a1')");
+  const t = h.get('toast');
+  assert.equal(t.className, 'ok', '没有轮换就是普通成功');
+  assert.ok(!t.textContent.includes('顶掉'), '不许无中生有一条轮换提示');
+});

@@ -1347,10 +1347,18 @@ function readClientConfig(file) {
 
 // 备份前的保留池预警(见 lib/backup/pool-watch.js)。三个调用点都走它,免得各写一遍措辞。
 // 只在真要删东西时才出声:池没满时是静默的,否则每切一次渠道就喊一句,真出事那次会被淹掉。
+//
+// 两个出口都要给:
+//   · console.warn —— 服务端日志,事后排查用。
+//   · **返回值** —— 调用它的那条 HTTP 写路径要把 warnings 一路带进响应体;不给返回值,
+//     预警就只有服务端看得见,而"池满了、你那份最老的被清了"这件事,该看见的人正坐在
+//     控制台前点按钮。备份池默认只留 5 份,轮换是常态而不是异常。
 function backupWithWatch(file) {
-  return backupFile(file, {
-    onWarn: msg => console.warn(`[mixrouter] ${msg}`),
+  const warnings = [];
+  const bak = backupFile(file, {
+    onWarn: msg => { console.warn(`[mixrouter] ${msg}`); warnings.push(msg); },
   });
+  return { bak, warnings };
 }
 
 function switchClaude(p) {
@@ -1359,7 +1367,7 @@ function switchClaude(p) {
   if (wireOf(p, 'claude') !== 'anthropic')
     throw Object.assign(new Error(`该渠道标了 wire_api: ${wireOf(p, 'claude')}(模型只挂在 Codex/OpenAI 型通道上),直连后 Claude Code 的 /v1/messages 必然失败;请改用控制台的「路由模式」经本机代理转发`), { statusCode: 400 });
   let cfg = readClientConfig(CLAUDE_SETTINGS).cfg;
-  backupWithWatch(CLAUDE_SETTINGS);
+  const { warnings } = backupWithWatch(CLAUDE_SETTINGS);
   cfg.env = cfg.env || {};
   cfg.env.ANTHROPIC_BASE_URL = p.base_url;
   cfg.env.ANTHROPIC_AUTH_TOKEN = p.api_key;
@@ -1371,6 +1379,7 @@ function switchClaude(p) {
     else if (String(cfg.env[envKey] || '').startsWith('mixr-')) delete cfg.env[envKey];
   }
   writeFileAtomic(CLAUDE_SETTINGS, JSON.stringify(cfg, null, 2) + '\n');
+  return { warnings };
 }
 
 // TOML 基本字符串与顶层键读取已迁到 lib/toml.js(codexTopLevel 与 tomlStr 是一对,
@@ -1382,16 +1391,17 @@ function switchClaude(p) {
 function writeCodexConfig({ section, name, base_url, api_key, wire_api, model, keepModel }) {
   let text = '';
   try { text = fs.readFileSync(CODEX_CONFIG, 'utf8'); } catch {}
-  backupWithWatch(CODEX_CONFIG);
+  const { warnings } = backupWithWatch(CODEX_CONFIG);
   const kept = codexToml.removeOwnSections(text);
   const { lines } = codexToml.setTopLevel(kept, { section, model, keepModel });
   const out = lines.concat(codexToml.providerSection({ section, name, base_url, api_key, wire_api }));
   fs.mkdirSync(path.dirname(CODEX_CONFIG), { recursive: true });
   writeFileAtomic(CODEX_CONFIG, out.join('\n').replace(/\n{3,}$/, '\n\n'));
+  return { warnings };
 }
 
 function switchCodex(p) {
-  writeCodexConfig({ section: 'mixr-' + p.id, name: p.name, base_url: p.base_url,
+  return writeCodexConfig({ section: 'mixr-' + p.id, name: p.name, base_url: p.base_url,
     api_key: p.api_key, wire_api: p.wire_api || 'responses',
     model: p.model || (p.models && p.models[0]) || '' });
 }
@@ -1403,7 +1413,7 @@ function switchCodex(p) {
 //   已配置的槽写别名(mixr-…),没配置的槽只清理以前写入过的别名残留,用户手设的真实模型名不动
 function switchClaudeRouter(options = {}) {
   let cfg = readClientConfig(CLAUDE_SETTINGS).cfg;
-  backupWithWatch(CLAUDE_SETTINGS);
+  const { warnings } = backupWithWatch(CLAUDE_SETTINGS);
   cfg.env = cfg.env || {};
   cfg.env.ANTHROPIC_BASE_URL = ROUTER_URL;
   cfg.env.ANTHROPIC_AUTH_TOKEN = ROUTER_TOKEN;
@@ -1415,12 +1425,13 @@ function switchClaudeRouter(options = {}) {
     }
   }
   writeFileAtomic(CLAUDE_SETTINGS, JSON.stringify(cfg, null, 2) + '\n');
+  return { warnings };
 }
 function switchCodexRouter() {
   let text = ''; try { text = fs.readFileSync(CODEX_CONFIG, 'utf8'); } catch {}
   const cur = codexTopLevel(text, 'model');
   const fallback = (store.codex.find(p => p.enabled !== false && p.model) || {}).model || '';
-  writeCodexConfig({ section: ROUTER_SECTION, name: `mixrouter(经 :${PROXY_PORT} 路由)`,
+  return writeCodexConfig({ section: ROUTER_SECTION, name: `mixrouter(经 :${PROXY_PORT} 路由)`,
     base_url: ROUTER_URL + '/v1', api_key: ROUTER_TOKEN, wire_api: 'responses',
     model: cur || fallback, keepModel: true });
 }
@@ -1904,14 +1915,18 @@ function apiHandler(req, res) {
       const app = b.app === undefined ? group : b.app;
       if (app !== 'zcode' && app !== group) return sendErr(400, '客户端与渠道协议组不兼容');
       if (!prov.api_key) return sendErr(400, '渠道未配置 API Key,无法切换');
+      let warnings;
       try {
         if (app === 'zcode') switchZcode(prov);
-        else if (app === 'claude') switchClaude(prov); else switchCodex(prov);
+        else if (app === 'claude') ({ warnings } = switchClaude(prov));
+        else ({ warnings } = switchCodex(prov));
       } catch (e) { return send(e.statusCode || 500, { error: app === 'zcode' && !e.statusCode ? '写入 ZCode 配置失败，请检查配置格式、权限及自有 provider 冲突' : '写入配置失败: ' + e.message }); }
       try {
         withStoreRollback(() => { current[app] = prov.id; });
       } catch (e) { return sendErr(500, '写入渠道库失败: ' + e.message); }
-      return send(200, { ok: true, app, live: liveState()[app] });
+      // 备份池轮换如实带出去(见 backupWithWatch):池满时最老那份在本次写入过程中已被清出,
+      // 只进 console.warn 的话,点按钮的人当场看不见,事后也不会想起去看日志。
+      return send(200, { ok: true, app, live: liveState()[app], ...(warnings && warnings.length ? { warnings } : {}) });
     }
 
     // ---- 路由模式:把客户端整体指向本机代理(此后流量按路由规则分发)
@@ -1930,11 +1945,12 @@ function apiHandler(req, res) {
       // (渠道创建时的 model 必填校验管不到 PUT 改空,也管不到这里)。
       if (app === 'codex' && store.codex.every(p => !String(p.model || '').trim()))
         return sendErr(400, 'Codex 组渠道都没有填模型名,先补上模型名再切路由模式(否则会写出空 model)');
-      try { switchRouter(app, b); } catch (e) { return send(e.statusCode || 500, { error: app === 'zcode' && !e.statusCode ? '写入 ZCode 配置失败，请检查配置格式、权限及自有 provider 冲突' : '写入配置失败: ' + e.message }); }
+      let warnings;
+      try { ({ warnings } = switchRouter(app, b) || {}); } catch (e) { return send(e.statusCode || 500, { error: app === 'zcode' && !e.statusCode ? '写入 ZCode 配置失败，请检查配置格式、权限及自有 provider 冲突' : '写入配置失败: ' + e.message }); }
       try {
         withStoreRollback(() => { current[app] = ROUTER_ID; });
       } catch (e) { return sendErr(500, '写入渠道库失败: ' + e.message); }
-      return send(200, { ok: true, app, live: liveState()[app], ...(app === 'claude' && b.slots ? { slots: slotsPublic().claude } : {}) });
+      return send(200, { ok: true, app, live: liveState()[app], ...(warnings && warnings.length ? { warnings } : {}), ...(app === 'claude' && b.slots ? { slots: slotsPublic().claude } : {}) });
     }
 
     // ---- 会话:列表 / 手动改绑(把某个对话钉到指定渠道)/ 解绑
