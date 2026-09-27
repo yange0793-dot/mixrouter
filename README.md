@@ -420,8 +420,8 @@ AgentRouter copy 默认停用)。providers.json 含明文 key,权限 0600,已被
 ## 已验证
 
 - **自动化测试**（`npm test` → `scripts/run-tests.js`，Node ≥ 18）：
-  本地 2026-09-20 在 Node v24.18.0 上运行 686 项全部通过，离线验收 18/18 通过。
-  CI 配置 Node 18/22/24 矩阵，Release 也先跑测试与离线验收；本轮修改尚未推送到 GitHub。
+  本地 2026-09-26 在 Node v18.20.8 / v22.23.2 / v24.18.0 三版各跑 823 项全部通过，离线验收 18/18 通过。
+  CI 配置 Node 18/22/24 矩阵，Release 也先跑测试与离线验收。
   - 纯函数:模型改写与 `[1M]` beta 头合并、header 消洗、SSE/JSON usage 抽取(三种协议)、key 脱敏、
     TOML 转义、路由解析(优先级/停用/默认兜底/分组)、会话身份识别(Claude 三级 + Codex 四级)、
     `when` 条件、规则归一化、UA 优先级、responses⇄chat 请求翻译、`chatJsonToResponses`。
@@ -579,6 +579,11 @@ require 之后再改不生效。
 - [x] **v3.3+ Claude 组渠道走 Chat Completions**(原列为「反向补齐」,已实现,详见
   「Claude 组渠道走 Responses」一节):渠道标 `wire_api: chat` 时由 `lib/wire-chat.js`
   进程内把 Anthropic 请求翻成 chat、响应/SSE 翻回来,消费方不必再挂本地转换代理
+- [x] **备份保留池轮换时当场提示**(原列的措辞是「超限时主动提示」)——`lib/backup/pool-watch.js`
+  在删除**发生之前**算出这一次会被顶掉哪几份,`backupFile` 经 `onWarn` 报出。起初只接进
+  `console.warn`(服务端日志),2026-09-26 补上控制台这条通道:`/api/switch/:id` 与
+  `/api/router/:app` 把预警随响应体带回去,面板并进同一条提示、用 warn 样式显示。
+  仍**不做**的:在删除之前停下来等你另存(见下面「计划中」)
 
 ### 计划中(还没做)
 
@@ -586,10 +591,9 @@ require 之后再改不生效。
   还原得自己 `cp`。要做成:`--dry-run` 为**默认**(不打 `--yes` 就只打印将要写什么),
   真写之前先给现役文件做一份 `.bak-mixui-*`(复用 `lib/config-backup.js` 的备份),
   写完成功再提示重启客户端。
-- [ ] **备份保留池超限时主动提示** —— 保留池只在 `mixctl backups` / `GET /api/backups`
-  被读到时才**推算**「下一份会删谁」;生成备份的那条路径(`backupFile`)什么也不说。
-  要在写入前把「这一份会顶掉 `settings.json.bak-mixui-…-abcd`」喊出来,让用户在删除
-  **发生之前**有机会另存。
+- [ ] **备份保留池的二次确认**(轮换提示已做,这一步没做)——现在池满时会**当场告诉你**
+  要顶掉哪几份(控制台提示 + 服务端日志),但删除照做,没有"停下等我另存"这一步。
+  真要做,得把 `backupFile` 拆成"先算再删"两拍,并给控制台加一个确认流。
 - [ ] **`/api/logs?since=` 之外的日志窗口补齐** —— `since` 已接线(`Object.fromEntries(searchParams)`
   把参数带进 `requestLog.list`,实测生效),但 `limit` 仍是「先取最近 N 条再筛」的语义,
   没有 `until`、也没有「按时间窗分页」。长窗口排查只能靠 `logs [n]` 加大 n 再自己截。
