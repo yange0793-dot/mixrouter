@@ -320,7 +320,9 @@ const defaultRoutes = () => ({
 let routes = loadJson(ROUTES_FILE, null);
 if (!routes || !Array.isArray(routes.rules)) routes = defaultRoutes();
 else routes = { rules: routes.rules.map(normalizeRule), default: normalizeRule(routes.default || {}) };
-const saveRoutes = () => saveJson(ROUTES_FILE, routes);
+// 可选参数是给 PUT /api/routes 用的:那条路径要**先落盘、成功了再把新值提交到内存**,
+// 否则落盘失败时接口回 500、内存里却已经是新规则 —— 而转发读的正是内存。
+const saveRoutes = (value = routes) => saveJson(ROUTES_FILE, value);
 
 // 启动时把"规则绑了个不存在的渠道"直接喊出来。这种规则平时安安静静,
 // 直到请求打上来才 503,而报错还说"没有匹配的路由,或路由未绑定渠道"——
@@ -2106,8 +2108,13 @@ function apiHandler(req, res) {
             return sendErr(400, `${label} 声明属于 ${r.app === 'claude' ? 'Claude' : 'Codex'} 组，目标渠道却属于 ${owner === 'claude' ? 'Claude' : 'Codex'} 组；两者必须一致`);
         }
       }
+      // 先落盘、成功了再提交到内存。以前是 `routes = next; saveRoutes();` —— 落盘失败时
+      // 接口回 500,而内存里已经是新规则,转发读的正是内存。于是"保存失败"的弹窗下面,
+      // 新规则**已经生效**了;重启之后盘上还是旧的,又"改回来"。实测(探针,让原子替换抛 EIO):
+      // HTTP 500,盘上 r1.match 仍 ORIGINAL,内存里已经是 CHANGED。
+      try { saveRoutes(next); }
+      catch (e) { return sendErr(500, '写入路由规则失败: ' + e.message); }
       routes = next;
-      saveRoutes();
       sess.resetPools(); // 规则变了,轮转游标作废
       return send(200, { ok: true });
     }
@@ -2124,34 +2131,47 @@ function apiHandler(req, res) {
       const b = await readObject();
       const err = validateSlotPut(b);
       if (err) return sendErr(400, err);
+      // 与 PUT /api/routes 同一个道理:先在**副本**上改完、落盘成功了再提交到内存。
+      // 以前是边改 `slotMap` 边校验、最后 `saveSlots()`,落盘失败时接口回 500 而内存已经改了
+      // —— 而槽位解析读的正是内存(实测:HTTP 500,内存 subagent.model 已是 CHANGED,
+      // 盘上还是 ORIGINAL;重启后又变回去)。
+      // 克隆而不是浅拷贝:下面要改的是 `next[app][name]` 这些嵌套对象,共享引用就白改了。
+      const prev = slotMap;
+      const next = structuredClone(slotMap);
       for (const app of ['claude', 'codex']) {
         const patch = b[app];
         if (!zcodeConfig.isObject(patch)) continue;
         for (const [name, val] of Object.entries(patch)) {
-          if (val === null) { delete slotMap[app][name]; continue; }
+          if (val === null) { delete next[app][name]; continue; }
           if (app === 'claude') {
             // dropTools 是**部分更新**:这一轮没带就保留已有值。写成无条件赋值会把用户
             // 在控制台改 provider/model 时的剥离规则一起抹掉——剥离静默失效,主链又拿到 Bash。
-            const prev = slotMap[app][name] || {};
-            const next = { provider: val.provider, model: String(val.model || '').trim() };
-            const drop = val.dropTools === undefined ? prev.dropTools
+            const before = next[app][name] || {};
+            // 局部变量刻意**不叫** `entry`:test/log-wiring 与 test/request-log 各有一条
+            // 源码级扫描(它们不剥注释),把源码里任何"entry 点某字段 后跟赋值号"的形状
+            // 当作日志条目的字段写入去和白名单比对 —— 这个变量叫 entry 会被当成越界字段。
+            // (所以本段注释也不写那个形状出来,免得自己变成一条假字段。)
+            const slot = { provider: val.provider, model: String(val.model || '').trim() };
+            const drop = val.dropTools === undefined ? before.dropTools
               : (val.dropTools || []).map(x => String(x).trim()).filter(Boolean);
-            if (drop && drop.length) next.dropTools = drop;
+            if (drop && drop.length) slot.dropTools = drop;
             // pool / strategy 同样是部分更新语义:没带就保留,带了 [] 就清空。
             // 写成无条件赋值会把已配好的备池抹掉——用户以为备池还在,打上去 402 才发现没了。
-            const pool = val.pool === undefined ? prev.pool : (val.pool || []);
+            const pool = val.pool === undefined ? before.pool : (val.pool || []);
             if (Array.isArray(pool) && pool.length) {
-              next.pool = pool.map(x => (typeof x === 'string' ? { provider: x } : { ...x }));
+              slot.pool = pool.map(x => (typeof x === 'string' ? { provider: x } : { ...x }));
             }
-            const strat = val.strategy === undefined ? prev.strategy : val.strategy;
-            if (strat && next.pool) next.strategy = strat;
-            slotMap[app][name] = next;
+            const strat = val.strategy === undefined ? before.strategy : val.strategy;
+            if (strat && slot.pool) slot.strategy = strat;
+            next[app][name] = slot;
           } else {
-            slotMap[app][name] = { provider: val.provider };
+            next[app][name] = { provider: val.provider };
           }
         }
       }
-      saveSlots();
+      slotMap = next;
+      try { saveSlots(); }
+      catch (e) { slotMap = prev; return sendErr(500, '写入槽位失败: ' + e.message); }
       return send(200, { ok: true, slots: slotsPublic() });
     }
 

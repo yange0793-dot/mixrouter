@@ -233,3 +233,54 @@ test('删除渠道自动摘除引用它的槽位', async () => {
 after(async () => {
   await Promise.all([ui, proxy, upstream].map(s => new Promise(ok => s.close(ok))));
 });
+
+// ---------------------------------------------------------------- 落盘失败时内存不许先动
+// PUT /api/slots 以前是边改 slotMap 边校验、最后 saveSlots()。落盘失败时接口回 500,
+// 而**内存里已经改了** —— 槽位解析读的正是内存,所以那次"失败"的保存其实当场生效了;
+// 重启之后盘上还是旧的,又"改回来"。实测(探针,让原子替换抛 EIO):HTTP 500,
+// 内存 subagent.model 已是新值,盘上还是旧值。
+test('PUT /api/slots 落盘失败:接口回 500,且内存与盘都不许变(此前内存会先动)', async () => {
+  const ch = await api('/api/providers', { app: 'claude', name: 'SLOT-RB', base_url: 'http://127.0.0.1:8999', api_key: 'sk-x', models: ['m'] });
+  const id = ch.data.id;
+  const put = await api('/api/slots', { claude: { subagent: { provider: id, model: 'ORIGINAL' } } }, 'PUT');
+  assert.equal(put.status, 200, `夹具:槽位写入失败 ${put.text}`);
+  const live = () => mod.slotsPublic().claude.find(s => s.name === 'subagent').model;
+  const onDisk = () => JSON.parse(fs.readFileSync(path.join(TMP, 'slots.json'), 'utf8')).claude.subagent.model;
+  assert.equal(live(), 'ORIGINAL');
+
+  const realRename = fs.renameSync;
+  fs.renameSync = (from, to) => {
+    if (String(to).endsWith('slots.json')) throw Object.assign(new Error('simulated'), { code: 'EIO' });
+    return realRename(from, to);
+  };
+  let r;
+  try { r = await api('/api/slots', { claude: { subagent: { provider: id, model: 'CHANGED' } } }, 'PUT'); }
+  finally { fs.renameSync = realRename; }
+
+  assert.equal(r.status, 500, `夹具:这次写入必须失败(实得 ${r.status} ${r.text})`);
+  assert.equal(live(), 'ORIGINAL', '内存必须回滚 —— 槽位解析读的是内存,不然"保存失败"当场就生效了');
+  assert.equal(onDisk(), 'ORIGINAL', '盘上当然也不能变');
+});
+
+test('PUT /api/routes 落盘失败:接口回 500,且内存与盘都不许变(此前内存会先动)', async () => {
+  const ch = await api('/api/providers', { app: 'claude', name: 'ROUTE-RB', base_url: 'http://127.0.0.1:8999', api_key: 'sk-x', models: ['m'] });
+  const id = ch.data.id;
+  const put = await api('/api/routes', { rules: [{ id: 'rb1', provider: id, match: 'ORIGINAL' }] }, 'PUT');
+  assert.equal(put.status, 200, `夹具:路由写入失败 ${put.text}`);
+  const live = () => (mod._state.routes.rules || []).find(x => x.id === 'rb1').match;
+  const onDisk = () => JSON.parse(fs.readFileSync(path.join(TMP, 'routes.json'), 'utf8')).rules.find(x => x.id === 'rb1').match;
+  assert.equal(live(), 'ORIGINAL');
+
+  const realRename = fs.renameSync;
+  fs.renameSync = (from, to) => {
+    if (String(to).endsWith('routes.json')) throw Object.assign(new Error('simulated'), { code: 'EIO' });
+    return realRename(from, to);
+  };
+  let r;
+  try { r = await api('/api/routes', { rules: [{ id: 'rb1', provider: id, match: 'CHANGED' }] }, 'PUT'); }
+  finally { fs.renameSync = realRename; }
+
+  assert.equal(r.status, 500, `夹具:这次写入必须失败(实得 ${r.status} ${r.text})`);
+  assert.equal(live(), 'ORIGINAL', '内存必须回滚 —— 转发读的是内存,不然"保存失败"的新规则已经在路由了');
+  assert.equal(onDisk(), 'ORIGINAL', '盘上当然也不能变');
+});
