@@ -1416,9 +1416,14 @@ function proxyHandler(req, res) {
         // 到这一步客户端那条响应已经提交,可以开始补心跳了
         if (isSse) startKeepAlive();
         if (isSse) {
-          let acc = '';
-          cres.on('data', c => { if (acc.length < 1024 * 1024) acc += c.toString('utf8'); res.write(c); });
-          cres.on('end', () => { finishEntry(extractUsageFor(wire, acc)); try { res.end(); } catch {} });
+          // 攒样给 usage 用:必须**头尾都留**。原始实现只留前 1MB,而 usage 在流末尾
+          // (Anthropic 的真值在 message_delta),长回答一越过 1MB 就整条记成 in=0/out=0
+          // —— requests.jsonl 是用量审计的唯一依据,而长回答恰是最贵的那批。
+          // 见 lib/upstream/collect.js 的 headTailUsage。
+          collect.headTailUsage(cres, res, text => {
+            finishEntry(extractUsageFor(wire, text));
+            try { res.end(); } catch {}
+          });
         } else {
           collect.bufferAndForward(cres, res, text => {
             const u = extractUsageFor(wire, text);

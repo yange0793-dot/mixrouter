@@ -156,6 +156,39 @@ test('collect:bufferAndForward 边攒边写,客户端拿到的分块与上游一
   assert.deepEqual(written, ['x', 'y'], '逐块透传,不许攒完再一次性写(流式直通靠这个)');
 });
 
+test('collect:headTailUsage 头尾都留 —— 流式 usage 在末尾,只留头部就会整条记成 0', async () => {
+  // 回归:原实现是 `if (acc.length < 1024*1024) acc += ...`,只留**前** 1MB,
+  // 而 Anthropic 的 usage 真值在流末尾的 message_delta。实测复现:1.54MB 的 SSE,
+  // 上游明确报了 in=12345/out=6789,落盘却是两个 0。
+  const run = (chunks, opts) => new Promise(res => {
+    const r = new (require('node:events').EventEmitter)();
+    const written = [];
+    collectLib.headTailUsage(r, { write: c => written.push(c.toString()) }, text => res({ text, written }), opts);
+    for (const c of chunks) r.emit('data', Buffer.from(c));
+    r.emit('end');
+  });
+  const opts = { headBytes: 64, tailBytes: 64 };
+
+  // usage 在**尾部**、总长超过两段上限:这是原先必丢的形状
+  const big = 'x'.repeat(500);
+  assert.ok((await run([big, '{"usage":{"in":999}}'], opts)).text.includes('"in":999'),
+    '尾部 usage 必须抠得到(原先只留头部,这里会丢)');
+  // usage 在**头部**也要在(Anthropic 的 message_start 就有,虽然是 0)
+  assert.ok((await run(['{"usage":{"in":7}}', big], opts)).text.includes('"in":7'), '头部 usage 也要在');
+  // 透传必须原样、逐块:攒样不得改变写出去的形状
+  assert.deepEqual((await run(['aa', 'bb', 'cc'], opts)).written, ['aa', 'bb', 'cc'], '逐块原样透传');
+  // 多字节字符横跨 chunk:逐块 toString 会在边界切出替换字符
+  const s = '你好世界'.repeat(20);
+  const buf = Buffer.from(s, 'utf8');
+  const half = Math.floor(buf.length / 2);
+  assert.equal((await run([buf.subarray(0, half + 1), buf.subarray(half + 1)],
+    { headBytes: 4096, tailBytes: 4096 })).text, s, '跨 chunk 的多字节字符不得被切坏');
+  // 内存有界:超大流攒样不超过两段上限之和
+  const huge = Array.from({ length: 50 }, () => 'y'.repeat(100000));
+  const got = await run(huge, opts);
+  assert.ok(got.text.length <= 64 + 64 + 2, `攒样 ${got.text.length} 字符,超出两段上限 —— 内存不有界`);
+});
+
 test('err-text:两种写法各自与原来那两处字面量逐字同值', () => {
   // 关键点:这两种写法**不等价**,所以模块两种都留。合并成一种会改变落盘内容。
   assert.equal(errTextLib.errLine(200, 'hello'), 'HTTP 200: hello');
