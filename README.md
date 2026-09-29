@@ -424,7 +424,7 @@ AgentRouter copy 默认停用)。providers.json 含明文 key,权限 0600,已被
 ## 已验证
 
 - **自动化测试**（`npm test` → `scripts/run-tests.js`，Node ≥ 18）：
-  本地 2026-09-27 在 Node v18.20.8 / v22.23.2 / v24.18.0 三版各跑 865 项全部通过，离线验收 18/18 通过。
+  本地 2026-09-29 在 Node v18.20.8 / v22.23.2 / v24.18.0 三版各跑 868 项全部通过，离线验收 18/18 通过。
   CI 配置 Node 18/22/24 矩阵，Release 也先跑测试与离线验收。
   - 纯函数:模型改写与 `[1M]` beta 头合并、header 消洗、SSE/JSON usage 抽取(三种协议)、key 脱敏、
     TOML 转义、路由解析(优先级/停用/默认兜底/分组)、会话身份识别(Claude 三级 + Codex 四级)、
@@ -472,6 +472,10 @@ AgentRouter copy 默认停用)。providers.json 含明文 key,权限 0600,已被
     子进程冷启动重载槽位表得到同样的两路落点、且不重写客户端配置。
   - **出站代理**:CONNECT 隧道(明文与 TLS 两条路径、`Proxy-Authorization`、连接复用)、
     代理拒连与代理进程消失时报错而非静默直连。
+  - **出站连接复用(v3.5.3)**:直连上游也复用连接——`globalAgent.keepAlive` 在 Node 18 上是
+    `false`(CI 矩阵跑的那一版),此前每次转发都要重做 TCP + TLS 握手。三条回归分别钉住:
+    连发 4 次只建 1 条连接、空闲连接能在阈值内自行退场、**在途的流式静默不被空闲超时误杀**
+    (最后一条防的是"用 Agent 的 `timeout` 选项"那个会掐断 SSE 的错解法)。
   - **离线验收** (`npm run smoke`,不在 `npm test` 里,单独跑):起临时实例
     跑真实一进一出,零 Key、不出网、不占 8787/8788;它自己的隔离与清理由
     `test/smoke-offline.test.js` 单测钉住(子进程环境不带调用方 `MIXR_*` 残值、端口内核分配、
@@ -552,6 +556,7 @@ require 之后再改不生效。
 | `MIXR_VISION_HELPER` | `~/.claude/bin/grok-vision` | **可选外部依赖**:一个**可执行工具的文件路径**(支持 `~/` 前缀),不是任意 shell 片段。只有它确实存在且可执行时,指路文本才会给出该命令的调用指令;否则告诉模型"本机未配置识图工具" |
 | `MIXR_IMAGE_RELAY` | 开 | `off` 关掉识图中继 |
 | `MIXR_UPSTREAM_PROXY` / `MIXR_UPSTREAM_PROXY_BYPASS` | 空 | 出站 HTTP CONNECT 隧道;环回地址永不隧道,bypass 是逗号分隔的域名白名单 |
+| `MIXR_UPSTREAM_IDLE_MS` | 5000 | 出站空闲连接的回收阈值(只对**空闲** socket 计时,在途请求与流式静默不受影响);`0` = 空闲即回收 |
 | `MIXR_BODY_LIMIT_MB` | 64 | 请求体上限 |
 | `MIXR_TOTAL_DEADLINE_MS` | 240000 | 端到端总预算(随请求体放大,见「上游健康」) |
 | `MIXR_FIRST_HEADER_TIMEOUT_MS` | 120000 | 等上游响应头 |
