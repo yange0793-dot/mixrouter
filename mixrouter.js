@@ -2041,7 +2041,6 @@ function apiHandler(req, res) {
       }
       if (req.method === 'DELETE') {
         const app = providerApp(prov.id);
-        const removed = prov;
         // 这一次删除会动**三处**状态:渠道库、槽位表、路由规则。三处必须一起成功,或者
         // 一起回到原样 —— 回滚只做一处比不做更坏。
         //
@@ -2057,8 +2056,9 @@ function apiHandler(req, res) {
         //   · 槽位的摘除是 `delete slotMap[g][name]` —— **原地改嵌套对象**。存引用的话,
         //     回滚时拿到的是那个已经被改过的对象(实测踩过:渠道与路由都回来了,唯独槽位
         //     还是空的)。routes 同理,它在上面也是原地改 `rule.provider`。
-        //   · store 的恢复是 `push` 回去,数组本身没被替换,所以不需要快照。
+        //   · 渠道条目未被修改,保留原数组即可恢复顺序;push 会把被删条目挪到队尾。
         const snapshot = {
+          providers: store[app],
           current: { ...current },
           slotMap: structuredClone(slotMap),
           routes: structuredClone(routes),
@@ -2108,15 +2108,21 @@ function apiHandler(req, res) {
           // 回滚里那两次落盘**要不要做**只看 slotChanged/routeChanged,不看"失败在哪一步":
           // 盘上可能已经被前两步写过(比如 saveRoutes 抛错时 slots.json 已经落了新的),
           // 所以只要这一轮改过就得写回旧值。多写一次的代价是零(写的是原内容)。
-          store[app].push(removed);
+          store[app] = snapshot.providers;
           current = { ...current, ...snapshot.current };
           slotMap = snapshot.slotMap;
           routes = snapshot.routes;
-          try {
-            if (slotChanged) saveSlots();
-            if (routeChanged) saveRoutes();
-          } catch (rb) {
-            return sendErr(500, `删除渠道失败: ${e.message};回滚槽位/路由也失败: ${rb.message} —— 盘上已不一致,请检查 slots.json 与 routes.json`);
+          // 两份文件独立恢复,一处失败不能阻止另一处恢复。
+          const rollbackErrors = [];
+          for (const [changed, file, save] of [
+            [slotChanged, 'slots.json', saveSlots],
+            [routeChanged, 'routes.json', saveRoutes],
+          ]) {
+            if (!changed) continue;
+            try { save(); } catch (rb) { rollbackErrors.push(`${file}: ${rb.message}`); }
+          }
+          if (rollbackErrors.length) {
+            return sendErr(500, `删除渠道失败: ${e.message};回滚也失败: ${rollbackErrors.join('; ')} —— 盘上已不一致,请检查上述文件`);
           }
           return sendErr(500, '删除渠道失败: ' + e.message);
         }

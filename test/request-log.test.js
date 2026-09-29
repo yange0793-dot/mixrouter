@@ -560,6 +560,26 @@ test('summary 旧字段名与语义不变', t => {
   assert.equal(s.failover, 0);
 });
 
+test('summary 分组名可以与 Object.prototype 同名,计数与 JSON 输出仍完整', () => {
+  const names = ['__proto__', 'constructor', 'toString', 'hasOwnProperty', '普通名称'];
+  for (const [field, group] of [
+    ['app', 'by_app'], ['provider', 'by_provider'],
+    ['model_out', 'by_model'], ['model_in', 'by_model'],
+  ]) {
+    const log = createRequestLog();
+    for (const [i, name] of names.entries()) {
+      for (let n = 0; n <= i; n++) log.append(entry({ model_out: '', [field]: name }));
+    }
+    const summary = log.summary();
+    const counts = summary[group];
+    const expected = Object.fromEntries(names.map((name, i) => [name, i + 1]));
+    assert.deepEqual(counts, expected, `${field} 的所有名称都应有独立的数字计数`);
+    assert.equal(Object.getPrototypeOf(counts), Object.prototype, '对外仍返回普通对象');
+    assert.deepEqual(JSON.parse(JSON.stringify(summary))[group], expected, 'JSON 响应不得丢掉特殊名称');
+    assert.equal(Object.values(counts).reduce((sum, n) => sum + n, 0), summary.reqs);
+  }
+});
+
 test('summary 新字段:p50/p95 只吃 ms>0,attempts/failover/capacity/range', t => {
   const root = tmpDir();
   t.after(() => fs.rmSync(root, { recursive: true, force: true }));

@@ -616,3 +616,64 @@ test('删渠道:第一段落盘(槽位)就失败时,四处内存与盘上都不�
   assert.equal(after.slots.claude.find(s => s.name === 'subagent').provider, id, '内存槽位要回到原样');
   assert.equal((after.routes.rules || []).find(r => r.id === 'r1').provider, id, '内存路由引用也要回到原样');
 });
+
+test('删渠道失败:恢复渠道的原始顺序,不能把它追加到队尾', async t => {
+  wipeData();
+  t.after(wipeData);
+  const first = await post('/api/providers', { ...CHANNEL, name: 'ORDER-FIRST' });
+  const second = await post('/api/providers', { ...CHANNEL, name: 'ORDER-SECOND' });
+  assert.equal(first.status, 200);
+  assert.equal(second.status, 200);
+  const before = (await get('/api/state')).json.providers.claude;
+  const diskBefore = fs.readFileSync(path.join(DATA, DATA_POOL_BASE), 'utf8');
+  const realRename = fs.renameSync;
+  fs.renameSync = (from, to) => {
+    if (to === path.join(DATA, DATA_POOL_BASE)) throw Object.assign(new Error('providers write failed'), { code: 'EIO' });
+    return realRename(from, to);
+  };
+  let res;
+  try { res = await del(`/api/providers/${first.json.id}`); } finally { fs.renameSync = realRename; }
+
+  assert.equal(res.status, 500);
+  assert.equal(fs.readFileSync(path.join(DATA, DATA_POOL_BASE), 'utf8'), diskBefore);
+  assert.deepEqual((await get('/api/state')).json.providers.claude, before,
+    '失败操作不得改变渠道列表的顺序');
+});
+
+test('删渠道回滚:槽位恢复失败也必须继续恢复路由', async t => {
+  wipeData();
+  t.after(wipeData);
+  const created = await post('/api/providers', { ...CHANNEL, name: 'RB-INDEPENDENT' });
+  assert.equal(created.status, 200);
+  const id = created.json.id;
+  assert.equal((await post('/api/slots', { claude: { subagent: { provider: id, model: 'slot-model' } } }, 'PUT')).status, 200);
+  assert.equal((await post('/api/routes', { rules: [{ id: 'rb-route', provider: id, enabled: true }] }, 'PUT')).status, 200);
+  const routesBefore = fs.readFileSync(path.join(DATA, 'routes.json'), 'utf8');
+  const providersBefore = fs.readFileSync(path.join(DATA, DATA_POOL_BASE), 'utf8');
+  const realRename = fs.renameSync;
+  let slotWrites = 0;
+  let routeWrites = 0;
+  fs.renameSync = (from, to) => {
+    if (to === path.join(DATA, 'routes.json')) routeWrites++;
+    if (to === path.join(DATA, 'slots.json') && ++slotWrites === 2)
+      throw Object.assign(new Error('slots restore failed'), { code: 'EIO' });
+    if (to === path.join(DATA, DATA_POOL_BASE))
+      throw Object.assign(new Error('providers write failed'), { code: 'EIO' });
+    return realRename(from, to);
+  };
+  let res;
+  try { res = await del(`/api/providers/${id}`); } finally { fs.renameSync = realRename; }
+
+  assert.equal(res.status, 500);
+  assert.equal(slotWrites, 2, '槽位前向写入成功,恢复时失败');
+  assert.equal(routeWrites, 2, '槽位恢复失败不得跳过路由恢复');
+  assert.equal(fs.readFileSync(path.join(DATA, 'routes.json'), 'utf8'), routesBefore);
+  assert.equal(fs.readFileSync(path.join(DATA, DATA_POOL_BASE), 'utf8'), providersBefore);
+  assert.equal(JSON.parse(fs.readFileSync(path.join(DATA, 'slots.json'), 'utf8')).claude.subagent, undefined,
+    '夹具确实留下无法恢复的槽位文件,不能假称完整回滚');
+  assert.match(res.json.error, /slots\.json.*slots restore failed/);
+  assert.match(res.json.error, /盘上已不一致/);
+  const after = (await get('/api/state')).json;
+  assert.equal(after.slots.claude.find(s => s.name === 'subagent').provider, id);
+  assert.equal(after.routes.rules.find(r => r.id === 'rb-route').provider, id);
+});
