@@ -29,7 +29,7 @@ const { writeFileAtomic, writeJsonAtomic: saveJson } = require('./lib/atomic-wri
 const { createAnthropicTranslator } = require('./lib/wire-anthropic-translator');
 const wireResponses = require('./lib/wire-responses');
 const wireChat = require('./lib/wire-chat');
-const { upstreamAgent } = require('./lib/upstream-proxy');
+const { upstreamAgent, transportAgent, destroyAgents } = require('./lib/upstream-proxy');
 const imageRelay = require('./lib/image-relay');
 const toolFilter = require('./lib/tool-filter');
 const { codeRevision } = require('./lib/runtime-code');
@@ -1102,7 +1102,7 @@ function proxyHandler(req, res) {
         port: upstream.port || (upstream.protocol === 'https:' ? 443 : 80),
         path: joinUpstreamPath(upstream.pathname, upstreamPathOf(wire, ep)),
         method: 'POST', headers,
-        agent: upstreamAgent(upstream.protocol),
+        agent: transportAgent(upstream.protocol),
         // 首字节(响应头)超时;流式与非流式预算不同(见 firstHeaderTimeoutFor),
         // 之后再由空闲看门狗、非流式 body 计时和端到端总 deadline 兜住
         timeout: firstHeaderMs,
@@ -2421,7 +2421,11 @@ if (require.main === module) {
   // 与「真崩了」,前者不会被立刻重新拉起 —— 而这套区分成立的前提,是整条路径不越过
   // mixctl 的 4000ms 强杀线(推算见上面 drainTimeoutMs),否则进程被信号打死 = 非 0 退出
   // = 反而被 launchd 立刻拉起来。
-  for (const sig of ['SIGTERM', 'SIGINT']) process.on(sig, () => { lifecycle.stop().then(() => process.exit(0)); });
+  // 关停时把两条出站连接池也放掉:直连与隧道的 agent 都持有 keep-alive socket,
+  // 它们已经 unref(不会挡退出),但显式销毁能让对端立刻看到 FIN,而不是等空闲超时。
+  // 必须在 lifecycle.stop() **之后**:排空阶段还在用这些连接转发在途响应,提前销毁会把它们掐断。
+  for (const sig of ['SIGTERM', 'SIGINT'])
+    process.on(sig, () => { lifecycle.stop().then(() => { destroyAgents(); process.exit(0); }); });
 }
 
 // 供测试与脚本复用;store/routes/current 经 _state 存取以保持闭包绑定
