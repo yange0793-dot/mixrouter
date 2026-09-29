@@ -29,7 +29,7 @@
 ```
 ~/mixrouter/
 ├── mixrouter.js              # 核心:零依赖 Node 单进程(代理 + 控制台 API)
-├── mixctl                    # 管理命令(含 sessions / slots / route / explain)
+├── mixctl                    # 管理命令(含 sessions / slots / route / explain / backups)
 ├── public/index.html         # Web 控制台(渠道 / 路由 / 槽位 / 会话 / 请求日志)
 ├── providers.json            # 渠道(含 key,0600,勿提交;模板见 providers.example.json)
 ├── routes.json               # 路由规则(本地运行时状态,勿提交;模板见 routes.example.json)
@@ -52,11 +52,50 @@
 
 ## 运行
 
+首次运行需要 Node.js ≥ 18 和本私有仓库的读取权限。核心服务只用 Node 内置模块,无需 `npm install`;
+macOS 桌面外壳另外需要 CommandLineTools,不影响直接运行服务。
+
+```bash
+git clone --branch main https://github.com/yange0793-dot/mixrouter.git
+cd mixrouter
+node --version
+npm run smoke                 # 离线验收;临时实例和 mock 上游,不需要 Key
+npm start                     # 前台运行服务;另开终端执行下面两条
+curl --fail http://127.0.0.1:8787/healthz
+open http://127.0.0.1:8788/     # macOS;其他系统在浏览器打开同一地址
+```
+
+控制台添加渠道和模型后,再按下面的客户端接入说明配置。没有渠道 Key 也能运行控制台和离线验收,
+但不能转发到真实模型。日常管理命令:
+
 ```bash
 npm start                     # 或 ./mixctl start(后台常驻 + .run/mixrouter.pid)
 ./mixctl stop
-./mixctl status|ls|sessions|slots|explain <claude|codex> <model> [--kind <kind>] [--session <完整会话键>] [--json]|split <主渠道ID> <主模型> <子代理渠道ID> <子代理模型> [--apply]|logs [n]|route <claude|codex|zcode> [--slots]|open
+./mixctl restart
+./mixctl status
+./mixctl ls
+./mixctl sessions
+./mixctl slots
+./mixctl logs                  # 默认最近 20 条;可用 ./mixctl logs 50 指定条数
+./mixctl open
+./mixctl help
 ```
+
+其余命令的参数格式如下,尖括号里的内容要换成实际值,方括号表示可选:
+
+```text
+./mixctl explain <claude|codex> <model> [--kind <kind>] [--session <完整会话键>] [--json]
+./mixctl explain --input <file|-> [--json]
+./mixctl split <主渠道ID> <主模型> <子代理渠道ID> <子代理模型> [--apply]
+./mixctl split subagent <渠道ID> <模型> [--apply]
+./mixctl route <claude|codex|zcode> [anthropic|responses|chat] [--slots]
+./mixctl backups [--json] [<文件名前缀>]
+./mixctl backups --diff <备份名> [--file <现役路径>] [--json]
+```
+
+`route` 的协议参数只用于 ZCode,省略时默认 `anthropic`;Claude Code 和 Codex 分别按各自协议接入。
+`--slots` 只对 `route claude` 有效。`route` 会写入客户端配置,查询状态请用 `status` 或 `slots`。
+备份命令的例子与限制见下面的「备份清点与差异预览」。
 
 - **代理端口 8787**,按端点自动分派到对应渠道组:
 
@@ -92,6 +131,32 @@ npm start                     # 或 ./mixctl start(后台常驻 + .run/mixrouter
 - **兼容监听**:`MIXROUTER_ALT_PORTS=15721`(逗号分隔)时,本进程在别的端口上也服务同一个代理——
   用于接管「旧客户端把 BASE_URL 写死到旧代理端口」的场景,切换后**正在跑的会话不必重启**。
   best-effort:端口被别人占着只告警,不影响主端口。
+
+### 备份清点与差异预览
+
+`mixctl backups` 不需要服务运行,只读取本地备份,不会创建、改写或删除文件,也不会还原配置。
+当前清点 `providers.json`、Claude Code 的 `settings.json` 和 Codex 的 `config.toml` 三处备份池;
+ZCode 的备份暂未纳入这张清点表。路径可分别用 `MIXR_DATA_DIR`、`MIXR_CLAUDE_SETTINGS`
+和 `MIXR_CODEX_CONFIG` 覆盖。
+
+```bash
+./mixctl backups                       # 列出三处备份池
+./mixctl backups settings.json         # 按文件名前缀筛选
+./mixctl backups --json                # JSON 输出
+./mixctl backups --help                # 查看完整参数
+```
+
+先从清单复制一份真实备份名,再预览它与现役文件的差异:
+
+```text
+./mixctl backups --diff <备份名>
+./mixctl backups --diff <备份完整路径> --file <现役文件路径> --json
+```
+
+未给 `--file` 时,命令根据 `.bak-mixui-` 前的文件名寻找受管文件,并在结果中标明推导路径;
+无法确定或存在歧义就报错,需要用 `--file` 指定。`--file` 只能与 `--diff` 一起使用。
+差异预览由比较模块脱敏,但这里只启用形状匹配,没有加载已知密钥清单,自定义格式的密钥可能漏掉;
+输出发给别人之前仍要检查。还原命令 `mixctl restore` 尚未实现。
 
 ### 常驻(可选,launchd)
 
@@ -613,12 +678,12 @@ require 之后再改不生效。
 - [ ] **备份保留池的二次确认**(轮换提示已做,这一步没做)——现在池满时会**当场告诉你**
   要顶掉哪几份(控制台提示 + 服务端日志),但删除照做,没有"停下等我另存"这一步。
   真要做,得把 `backupFile` 拆成"先算再删"两拍,并给控制台加一个确认流。
-- [ ] **`/api/logs?since=` 之外的日志窗口补齐** —— `since` 已接线(`Object.fromEntries(searchParams)`
-  把参数带进 `requestLog.list`,实测生效),但 `limit` 仍是「先取最近 N 条再筛」的语义,
-  没有 `until`、也没有「按时间窗分页」。长窗口排查只能靠 `logs [n]` 加大 n 再自己截。
-- [ ] **请求日志的磁盘轮转策略** —— 现在只有 `LOG_ROTATE_BYTES` 一个字节上限,超了就从
-  头部截。没有按天分文件、没有压缩、没有「保留最近 N 天」。`logs/requests.jsonl` 长到
-  几百 MB 之后,`mixctl logs` 每次都要整份读进内存再取尾部。
+- [ ] **`/api/logs?since=` 之外的日志窗口补齐** —— `since` 已接线,`requestLog.list` 在内存环里
+  先筛选再按 `limit` 取最近记录,但还没有 `until`、游标分页或历史日志回读。超出内存环的请求
+  不能靠增大 API 的 `limit` 找回,长窗口排查仍需读取磁盘日志。
+- [ ] **请求日志的磁盘轮转策略** —— 现在按 `LOG_ROTATE_BYTES` 字节上限轮转到单个 `.old`
+  文件,没有按天分文件、压缩或「保留最近 N 天」。`mixctl logs` 仍整份读取当前日志再取尾部,
+  不会把 `.old` 里的记录一起查出来。
 - [ ] **上游渠道的并发压测 / 故障注入工具** —— 现在的渠道测试只发一个最小请求(探活),
   答案只有「通/不通」。缺一个能按并发数与持续时间压的档:
   观察同一个 key 在 N 路并发下的 429/5xx 分布、给渠道池排优先级;以及一个故障注入档,
