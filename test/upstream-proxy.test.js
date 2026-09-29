@@ -16,7 +16,7 @@ const { spawnSync } = require('node:child_process');
 // 这里压到 2s,行为不变(仍是"空闲到点才回收"),总耗时降下来。
 // 放在 require 之前是这个文件唯一能改动它的时机。
 process.env.MIXR_UPSTREAM_IDLE_MS = '2000';
-const { createProxyAgents, upstreamAgent, directAgent, bypassed } = require('../lib/upstream-proxy');
+const { createProxyAgents, upstreamAgent, directAgent, transportAgent, bypassed } = require('../lib/upstream-proxy');
 
 const lanIP = () => {
   for (const list of Object.values(os.networkInterfaces()))
@@ -126,6 +126,44 @@ test('CONNECT 隧道:上游经代理转发,CONNECT 目标与凭据正确;连接�
   assert.equal(typeof cached, 'object');
   await assert.rejects(fetchThrough(url, cached), /ECONNREFUSED|CONNECT/,
     '代理挂掉后明确失败,不回落直连');
+});
+
+// 上游刻意绑非环回 IPv4:环回本来就被 bypassed() 放行直连,拿它测「不进隧道」等于什么都没测。
+test('渠道标 direct 就永不进隧道:隧道活着时也直连(CONNECT 计数器不涨)', { timeout: 60000 }, async t => {
+  const host = lanIP();
+  if (!host) return t.skip('本机没有非环回 IPv4,隧道用例无法构造');
+  const upstream = http.createServer((req, res) => { res.writeHead(200); res.end('provider-direct'); });
+  await listen(upstream, '0.0.0.0');
+  t.after(() => close(upstream));
+  const { server: proxy, tunnels } = mockProxy();
+  await listen(proxy);
+  t.after(() => close(proxy));
+  // 一把**活着**的隧道:这样「拿不到 agent」只能归因于 direct,而不是隧道本身坏了
+  process.env.MIXR_UPSTREAM_PROXY = `http://127.0.0.1:${proxy.address().port}`;
+  t.after(() => { delete process.env.MIXR_UPSTREAM_PROXY; });
+  const url = `http://${host}:${upstream.address().port}/v1/messages`;
+
+  assert.equal(typeof upstreamAgent('http:', { name: '没标的渠道' }), 'object', '没标 direct 的照旧进隧道');
+  assert.equal(upstreamAgent('http:', { name: 'x' }), upstreamAgent('http:'),
+    '同一个隧道 agent 实例(按代理 URL 缓存),不是每次新建一把');
+  assert.equal((await fetchThrough(url, upstreamAgent('http:', {}))).text, 'provider-direct');
+  assert.equal(tunnels.length, 1, '没标 direct 的这一次确实走了隧道');
+
+  assert.equal(upstreamAgent('http:', { direct: true }), undefined, 'direct 渠道必须拿到「无 agent」=直连');
+  assert.equal(upstreamAgent('http:', undefined), upstreamAgent('http:'), '不传 provider 的老调用点行为不变');
+  // 生产入口仍用 keepAlive 的直连池,不能退回 Node 18 的 globalAgent。
+  const direct = transportAgent('http:', { direct: true });
+  assert.equal(direct, directAgent('http:'));
+  assert.equal(direct.keepAlive, true);
+  assert.equal((await fetchThrough(url, direct)).text, 'provider-direct');
+  const { upstreamProxyCheck } = require('../lib/upstream-proxy-check');
+  const { testProviderUpstream } = require('../lib/upstream-probe');
+  const provider = { direct: true, wire_api: 'responses', api_key: 'test-only' };
+  assert.equal(await upstreamProxyCheck(new URL(url), provider), undefined);
+  assert.equal((await testProviderUpstream(provider, new URL(url))).ok, true);
+  const { testProvider } = require('../lib/provider-test');
+  assert.equal((await testProvider({ ...provider, base_url: url })).ok, true);
+  assert.equal(tunnels.length, 1, 'direct 转发、预检、探活及生产编排都不能经过隧道');
 });
 
 test('环回上游不走隧道:挂上出站代理后本机渠道照常直连', { timeout: 60000 }, async t => {

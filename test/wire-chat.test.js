@@ -59,6 +59,27 @@ test('请求:system 进首条,文本消息原样,恒流式且主动要 usage', (
   assert.deepStrictEqual(out.messages[1], { role: 'user', content: '你好' });
 });
 
+// /effort 在 chat 线上的落点。以前这里整字段不发:客户端切档,上游收到的请求一模一样。
+test('请求:output_config.effort 转成 reasoning_effort,xhigh 夹到 high', () => {
+  const at = effort => wire.anthropicToChat({
+    model: 'deepseek-flash', max_tokens: 100, output_config: { effort },
+    messages: [{ role: 'user', content: '你好' }],
+  });
+  assert.strictEqual(at('low').reasoning_effort, 'low');
+  assert.strictEqual(at('medium').reasoning_effort, 'medium');
+  assert.strictEqual(at('high').reasoning_effort, 'high');
+  // 实测 2026-09-24:aitoken/deepseek-flash 与基元律动/glm-5.3-flash 都收 max(200),
+  // 且前者的 reasoning tokens 真的随档位变(不带 2388 / low 1266 / high 1277 / max 1417)
+  assert.strictEqual(at('max').reasoning_effort, 'max');
+  assert.strictEqual(at('xhigh').reasoning_effort, 'high', 'chat 口径没有 xhigh,原样发出去就是吃 400');
+  assert.strictEqual(at('bogus').reasoning_effort, undefined, '认不出的值宁可不发');
+  assert.strictEqual(wire.anthropicToChat({ model: 'm', messages: [] }).reasoning_effort, undefined,
+    '客户端没选档位时不替它造一个默认档:那样日志分不清这档是谁定的');
+  const stats = {};
+  wire.anthropicToChat({ model: 'm', output_config: { effort: 'xhigh' }, messages: [] }, { stats });
+  assert.strictEqual(stats.effort, 'high', 'stats 记的是真的发出去那个值,不是客户端想要的');
+});
+
 test('请求:[1M] 后缀不发给上游', () => {
   const out = wire.anthropicToChat({ model: 'glm-5.3-flash[1M]', messages: [{ role: 'user', content: 'x' }] });
   assert.strictEqual(out.model, 'glm-5.3-flash');
@@ -152,6 +173,52 @@ test('非流:tool_calls 变 tool_use 块,stop_reason=tool_use', () => {
   assert.strictEqual(msg.content.length, 1);
   assert.strictEqual(msg.content[0].type, 'tool_use');
   assert.deepStrictEqual(msg.content[0].input, { cmd: 'ls' });
+  assert.strictEqual(msg.stop_reason, 'tool_use');
+});
+
+// gpt-6-astra/sol 把 schema 每个属性都填上,可选参数塞空值 → Claude Code 校验失败死循环
+// (实测:Read pages:"" 约 40 次;Monitor ws:{protocols:[],url:""} 单会话 87 次)
+const PRUNE_TOOLS = [
+  { name: 'Read', input_schema: { type: 'object', required: ['file_path'], properties: { file_path: {}, limit: {}, offset: {}, pages: {} } } },
+  { name: 'Monitor', input_schema: { type: 'object', required: ['description'], properties: { command: {}, description: {}, timeout_ms: {}, ws: {} } } },
+  { name: 'Edit', input_schema: { type: 'object', required: ['file_path', 'old_string', 'new_string'], properties: { file_path: {}, old_string: {}, new_string: {}, replace_all: {} } } },
+];
+const READ_ARGS = { file_path: '/x/进度.md', limit: 240, offset: 1, pages: '' };
+const MONITOR_ARGS = { command: 'python3 -u watch.py', description: '看日志', timeout_ms: 1800000, ws: { protocols: [], url: '' } };
+const EDIT_ARGS = { file_path: '/x/a.js', old_string: 'foo', new_string: '', replace_all: false };
+const PRUNED = [
+  { file_path: '/x/进度.md', limit: 240, offset: 1 },
+  { command: 'python3 -u watch.py', description: '看日志', timeout_ms: 1800000 },
+  EDIT_ARGS, // required 的 new_string:"" 是删除,false 不是占位
+  { a: '', b: {} }, // 请求里没登记的工具不知道 schema,不剪
+];
+const PRUNE_CALLS = [['Read', READ_ARGS], ['Monitor', MONITOR_ARGS], ['Edit', EDIT_ARGS], ['Mystery', { a: '', b: {} }]];
+
+test('非流:可选参数的空占位剪掉,required 空串保留,未知工具不动', () => {
+  const msg = wire.chatToAnthropic({
+    choices: [{ index: 0, finish_reason: 'tool_calls', message: { role: 'assistant', content: null,
+      tool_calls: PRUNE_CALLS.map(([name, a], i) => ({ id: `call_${i}`, type: 'function', function: { name, arguments: JSON.stringify(a) } })) } }],
+  }, 'm', { tools: PRUNE_TOOLS });
+  assert.deepStrictEqual(msg.content.map(b => b.input), PRUNED);
+  // 不传 tools(老调用方)行为不变
+  const raw = wire.chatToAnthropic({ choices: [{ index: 0, message: { tool_calls: [{ id: 'c', function: { name: 'Read', arguments: JSON.stringify(READ_ARGS) } }] } }] }, 'm');
+  assert.deepStrictEqual(raw.content[0].input, READ_ARGS);
+});
+
+test('流式:工具参数物化前剪掉可选空占位,客户端收到的 partial_json 已是剪后的', async () => {
+  const up = upstreamFake(); const res = sink();
+  const p = relay(up, res, { mayRetry: false, tools: PRUNE_TOOLS });
+  PRUNE_CALLS.forEach(([name, a], i) => {
+    const s = JSON.stringify(a);
+    up.write(sse({ id: 'c1', choices: [{ index: 0, delta: { tool_calls: [{ index: i, id: `call_${i}`, type: 'function', function: { name, arguments: s.slice(0, 9) } }] } }] }));
+    up.write(sse({ id: 'c1', choices: [{ index: 0, delta: { tool_calls: [{ index: i, function: { arguments: s.slice(9) } }] } }] }));
+  });
+  up.write(sse({ id: 'c1', choices: [{ index: 0, delta: {}, finish_reason: 'tool_calls' }] }));
+  up.write(DONE);
+  const r = await p;
+  assert.strictEqual(r.aborted, false);
+  const msg = require('../lib/wire-responses.js').collectAnthropicMessage(res.text);
+  assert.deepStrictEqual(msg.content.map(b => b.input), PRUNED);
   assert.strictEqual(msg.stop_reason, 'tool_use');
 });
 

@@ -617,8 +617,8 @@ test('槽位接口与 lib/routing/slots.js 是同一实现:常量同一 + 哨兵
     assert.equal(mod[k], slotsLib[k], `${k} 必须就是 slots 模块导出的那个对象/函数`);
   }
   // 内容也钉住:防"另写一份同值常量"绕过同一性(同值不同引用会同时被上面和这里挡住)
-  assert.deepEqual(mod.CLAUDE_SLOTS, ['main', 'opus', 'sonnet', 'fable', 'haiku', 'subagent']);
-  assert.deepEqual(mod.CLAUDE_SLOT_KEYS, ['opus', 'sonnet', 'fable', 'haiku', 'subagent']);
+  assert.deepEqual(mod.CLAUDE_SLOTS, ['main', 'opus', 'sonnet', 'haiku', 'subagent']);
+  assert.deepEqual(mod.CLAUDE_SLOT_KEYS, ['opus', 'sonnet', 'haiku', 'subagent']);
   assert.deepEqual(Object.keys(mod.CLAUDE_SLOT_ENV).sort(), [...mod.CLAUDE_SLOTS].sort());
 
   // (2) 包装型:哨兵注入。主文件 require 时才会调用 createSlotTable,

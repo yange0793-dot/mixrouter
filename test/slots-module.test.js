@@ -55,10 +55,10 @@ const MAP = () => ({
 });
 
 // ---------------------------------------------------------------- 常量表
-test('常量表:Claude 六槽与 env 映射一一对应,CLAUDE_SLOT_KEYS 不含 main', () => {
-  assert.deepEqual(CLAUDE_SLOTS, ['main', 'opus', 'sonnet', 'fable', 'haiku', 'subagent']);
-  assert.deepEqual(CLAUDE_SLOT_KEYS, ['opus', 'sonnet', 'fable', 'haiku', 'subagent']);
-  // env 映射必须覆盖全部六槽(漏一个,该槽的别名就写不进客户端 env 而静默退化成普通模型名)
+test('常量表:Claude 五槽与 env 映射一一对应,CLAUDE_SLOT_KEYS 不含 main', () => {
+  assert.deepEqual(CLAUDE_SLOTS, ['main', 'opus', 'sonnet', 'haiku', 'subagent']);
+  assert.deepEqual(CLAUDE_SLOT_KEYS, ['opus', 'sonnet', 'haiku', 'subagent']);
+  // env 映射必须覆盖全部五槽(漏一个,该槽的别名就写不进客户端 env 而静默退化成普通模型名)
   assert.deepEqual(Object.keys(CLAUDE_SLOT_ENV).sort(), [...CLAUDE_SLOTS].sort());
   assert.equal(CLAUDE_SLOT_ENV.subagent, 'CLAUDE_CODE_SUBAGENT_MODEL');
   assert.equal(CLAUDE_SLOT_KEYS.includes('main'), false, 'main 不出现在渠道级映射里');
@@ -78,20 +78,38 @@ test('slotAlias:固定 mixr- 前缀', () => {
 test('normalizeSlotsFile:缺字段回落空对象,非对象同样回落', () => {
   assert.deepEqual(normalizeSlotsFile(null), { claude: {}, codex: {} });
   assert.deepEqual(normalizeSlotsFile({}), { claude: {}, codex: {} });
-  assert.deepEqual(normalizeSlotsFile({ claude: { a: 1 }, codex: 'nope' }), { claude: { a: 1 }, codex: {} });
-  assert.deepEqual(normalizeSlotsFile({ claude: ['x'] }), { claude: ['x'], codex: {} });
+  assert.deepEqual(normalizeSlotsFile({ claude: { a: 1 }, codex: 'nope' }), { claude: {}, codex: {} });
+  assert.deepEqual(normalizeSlotsFile({ claude: ['x'] }), { claude: {}, codex: {} });
+});
+
+test('sanitizeClaudeSlots 清除废弃和未知槽,保留备池、策略和剥离规则且不改原对象', () => {
+  const main = { provider: 'pa', model: 'm', pool: [{ provider: 'pb' }], strategy: 'priority', dropTools: ['Bash'] };
+  const raw = { main, fable: { provider: 'pa' }, bogus: { provider: 'pa' }, haiku: null };
+  const before = JSON.stringify(raw);
+  const cleaned = slots.sanitizeClaudeSlots(raw);
+  assert.deepEqual(cleaned, { main });
+  assert.equal(cleaned.main, main);
+  assert.equal(JSON.stringify(raw), before);
+  const codex = { fable: { provider: 'px' }, worker: { provider: 'px' } };
+  const normalized = normalizeSlotsFile({ claude: raw, codex });
+  assert.deepEqual(normalized.claude, cleaned);
+  assert.equal(normalized.codex, codex, 'Codex 自定义槽保持原样');
+  assert.equal(T().resolveSlot(normalized, 'claude', 'mixr-fable'), null);
+  assert.match(T().validateSlotPut({ claude: { fable: null } }), /Claude 槽位只能是/);
+  for (const input of [null, undefined, 'nope', [], 0]) assert.deepEqual(slots.sanitizeClaudeSlots(input), {});
+  assert.deepEqual(slots.sanitizeClaudeSlots(Object.create({ main })), {}, '不采纳继承的槽位');
 });
 
 // ---------------------------------------------------------------- normalizeChannelSlots
-test('normalizeChannelSlots:只留五个键、trim、空值归一为空串、丢弃未知键', () => {
+test('normalizeChannelSlots:只留四个键、trim、空值归一为空串、丢弃未知键', () => {
   const norm = normalizeChannelSlots({ opus: ' a ', sonnet: null, fable: 'f[1M]', extra: 'x' });
-  assert.deepEqual(Object.keys(norm), ['opus', 'sonnet', 'fable', 'haiku', 'subagent']);
+  assert.deepEqual(Object.keys(norm), ['opus', 'sonnet', 'haiku', 'subagent']);
   assert.equal(norm.opus, 'a');
   assert.equal(norm.sonnet, '');
-  assert.equal(norm.fable, 'f[1M]');
+  assert.equal('fable' in norm, false);
   assert.equal(norm.subagent, '');
   assert.equal('extra' in norm, false);
-  assert.deepEqual(normalizeChannelSlots(undefined), { opus: '', sonnet: '', fable: '', haiku: '', subagent: '' });
+  assert.deepEqual(normalizeChannelSlots(undefined), { opus: '', sonnet: '', haiku: '', subagent: '' });
 });
 
 test('normalizeChannelSlots:非对象(字符串/数组/数字/布尔)一律报错,不静默清空整组', () => {
@@ -108,7 +126,7 @@ test('normalizeChannelSlots:非对象(字符串/数组/数字/布尔)一律报�
 test('normalizeChannelSlots:键值非字符串/非有限数报错,数字接受并转字符串', () => {
   assert.throws(() => normalizeChannelSlots({ opus: {} }), /slots\.opus 必须是字符串/);
   assert.throws(() => normalizeChannelSlots({ haiku: NaN }), /slots\.haiku 必须是字符串/);
-  assert.throws(() => normalizeChannelSlots({ fable: Infinity }), /slots\.fable 必须是字符串/);
+  assert.throws(() => normalizeChannelSlots({ sonnet: Infinity }), /slots\.sonnet 必须是字符串/);
   assert.equal(normalizeChannelSlots({ opus: 42 }).opus, '42');
 });
 
@@ -241,7 +259,7 @@ test('validateSlotPut:绑到已停用渠道是允许的(停用由转发层给出
 });
 
 // ---------------------------------------------------------------- claudeSplitPatch
-test('claudeSplitPatch:给了 main → 六个槽全指向该主槽', () => {
+test('claudeSplitPatch:给了 main → 五个槽全指向该主槽', () => {
   const p = T().claudeSplitPatch(MAP(), { main: { provider: 'pa', model: 'm-main' }, subagent: { provider: 'pb', model: 'x' } });
   assert.deepEqual(Object.keys(p).sort(), [...CLAUDE_SLOTS].sort());
   assert.deepEqual(p.main, { provider: 'pa', model: 'm-main' });
@@ -321,13 +339,13 @@ test('claudeSplitPatch:不返回 apply 字段(编排与落盘由调用方负责)
 });
 
 // ---------------------------------------------------------------- slotsPublic
-test('slotsPublic:Claude 恒返回六槽(未绑的也在),Codex 只返回已绑定的', () => {
+test('slotsPublic:Claude 恒返回五槽(未绑的也在),Codex 只返回已绑定的', () => {
   const pub = T().slotsPublic(MAP());
   assert.equal(pub.claude.length, CLAUDE_SLOTS.length);
   assert.deepEqual(pub.claude.map(e => e.name), CLAUDE_SLOTS);
   assert.deepEqual(pub.codex.map(e => e.name), ['worker', 'ghost']);
   // 未绑定的槽:provider 空、enabled false、model 空
-  const unbound = pub.claude.find(e => e.name === 'fable');
+  const unbound = pub.claude.find(e => e.name === 'subagent');
   assert.equal(unbound.provider, '');
   assert.equal(unbound.enabled, false);
   assert.equal(unbound.model, '');
@@ -405,10 +423,10 @@ test('slotsPublic:Claude 落点模型回退到渠道 models[0],Codex 用渠道 m
   assert.equal(T().slotsPublic(empty).claude.find(e => e.name === 'opus').model, 'm-first');
 });
 
-test('slotsPublic:空表/undefined 不抛,仍返回六个 Claude 槽', () => {
+test('slotsPublic:空表/undefined 不抛,仍返回五个 Claude 槽', () => {
   for (const map of [{}, { claude: {} }, undefined, null]) {
     const pub = T().slotsPublic(map);
-    assert.equal(pub.claude.length, 6);
+    assert.equal(pub.claude.length, 5);
     assert.deepEqual(pub.codex, []);
   }
 });
@@ -426,7 +444,7 @@ test('无状态:传入的 slotMap 在全部读路径上逐字节不变', () => {
 
   // 反证:上面那条不是"压根没走到代码"——同一批调用确实读到了值
   assert.equal(t.resolveSlot(map, 'claude', 'mixr-main').name, 'main', '反证失败:本应命中');
-  assert.equal(t.slotsPublic(map).claude.length, 6);
+  assert.equal(t.slotsPublic(map).claude.length, 5);
 });
 
 test('无状态:claudeSplitPatch 不改传入的槽位表,只返回补丁', () => {

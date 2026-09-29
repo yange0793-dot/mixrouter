@@ -85,7 +85,7 @@ test('双路配置:两协议完整 SSE、独立密钥、子代理热切换、重
   const requestSlot = model => call(proxy.address().port, '/v1/messages', {
     model, max_tokens: 32, stream: true, messages: [{ role: 'user', content: 'hi' }],
   }, { authorization: 'Bearer PROXY_MANAGED', 'x-api-key': 'client-not-upstream', 'x-claude-code-session-id': 'same-session' });
-  for (const name of ['main', 'opus', 'sonnet', 'fable', 'haiku', 'subagent']) {
+  for (const name of ['main', 'opus', 'sonnet', 'haiku', 'subagent']) {
     r = await requestSlot(`mixr-${name}`);
     assert.equal(r.status, 200);
     assert.match(r.text, /event: message_stop/);

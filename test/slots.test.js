@@ -230,6 +230,23 @@ test('删除渠道自动摘除引用它的槽位', async () => {
   assert.ok(slots.codex.some(s => s.provider === 'ca'), '只摘被删渠道的槽');
 });
 
+test('冷启动清理废弃Claude槽但不改磁盘、客户端配置或Codex自定义槽', () => {
+  const { spawnSync } = require('node:child_process');
+  const file = path.join(TMP, 'slots.json');
+  const main = { provider: 'pa', model: 'm', pool: [{ provider: 'pb' }], strategy: 'priority', dropTools: ['Bash'] };
+  const raw = { version: 1, claude: { main, fable: { provider: 'pa' }, bogus: { provider: 'pa' } }, codex: { fable: { provider: 'ca' } } };
+  fs.writeFileSync(file, JSON.stringify(raw));
+  const settings = fs.readFileSync(process.env.MIXR_CLAUDE_SETTINGS, 'utf8');
+  const child = spawnSync(process.execPath, ['-e', `
+    const mod = require(${JSON.stringify(path.resolve(__dirname, '../mixrouter.js'))});
+    console.log(JSON.stringify(mod._state.slotMap));
+  `], { env: process.env, encoding: 'utf8', timeout: 10000 });
+  assert.equal(child.status, 0, child.stderr);
+  assert.deepEqual(JSON.parse(child.stdout), { claude: { main }, codex: raw.codex });
+  assert.equal(fs.readFileSync(file, 'utf8'), JSON.stringify(raw), '加载清理不擅自落盘');
+  assert.equal(fs.readFileSync(process.env.MIXR_CLAUDE_SETTINGS, 'utf8'), settings);
+});
+
 after(async () => {
   await Promise.all([ui, proxy, upstream].map(s => new Promise(ok => s.close(ok))));
 });

@@ -50,12 +50,12 @@ const ui = (m, p) => raw(uiPort, m, p);
 const ask = (model, extra = {}) => raw(proxyPort, 'POST', '/v1/messages',
   { model, max_tokens: 8, messages: [{ role: 'user', content: 'hi' }], ...extra });
 
-// 与 mixrouter.js 的 entry 字面量 + entry.X 赋值点逐字对应的 23 个字段。
+// 与 mixrouter.js 的 entry 字面量 + entry.X 赋值点逐字对应的 25 个字段。
 // think / reasoning / tools_dropped 是**条件写入**(mixrouter.js 的 `if (dropped)` 与 `if (conv)`),
 // 本文件的用例都不触发那两个分支,所以它们不在**运行时**出现 —— 但它们是**活字段**,
 // 下面"白名单外字段会被静默丢弃"那条源码级断言才是它们的主场。
-const RUNTIME_FIELDS = ['app', 'attempts', 'cache_read', 'err', 'err_class', 'failover', 'in', 'kind', 'model_in',
-  'model_out', 'ms', 'out', 'pool', 'provider', 'rule', 'session', 'session_kind', 'status', 'sticky',
+const RUNTIME_FIELDS = ['app', 'attempts', 'cache_read', 'effort', 'err', 'err_class', 'failover', 'in', 'kind', 'model_in',
+  'model_out', 'ms', 'out', 'pool', 'provider', 'rule', 'session', 'session_kind', 'slot', 'status', 'sticky',
   'strategy', 'stream', 'ts', 'wire'].sort();
 const keysOf = o => Object.keys(o).sort();
 
@@ -85,6 +85,7 @@ test('setup:mock 上游 + 两个服务;渠道没有任何可用目标', async ()
     ],
     default: { provider: '', model: '' },
   }));
+  fs.writeFileSync(path.join(TMP, 'slots.json'), JSON.stringify({ version: 1, claude: { opus: { provider: 'p-echo', model: 'echo-model' } }, codex: {} }));
   mod = require('../mixrouter.js');
   proxySrv = await mod.listen(0, mod.proxyHandler);
   uiSrv = await mod.listen(0, mod.apiHandler);
@@ -147,9 +148,13 @@ test('非在用的渠道密钥也必须脱敏(secrets 取的是全量清单,不�
 test('全部既有端点在接线后仍返回原形状(回归闸门)', async () => {
   const stats = JSON.parse((await ui('GET', '/api/stats')).text);
   assert.deepStrictEqual(keysOf(stats),
-    ['by_app', 'by_model', 'by_provider', 'cache', 'inTok', 'ok', 'ok_rate', 'outTok', 'reqs']);
+    ['by_app', 'by_model', 'by_provider', 'by_slot', 'cache', 'inTok', 'ok', 'ok_rate', 'outTok', 'range', 'reqs', 'scope']);
   const all = JSON.parse((await ui('GET', '/api/logs?limit=500')).text);
   assert.strictEqual(stats.reqs, all.logs.length, '统计总数须与全量日志一致');
+  assert.strictEqual(stats.scope.source, 'memory');
+  assert.strictEqual(stats.scope.timezone, 'UTC');
+  assert.strictEqual(stats.by_slot.none.reqs, stats.reqs);
+  assert.deepStrictEqual(keysOf(stats.by_slot.none), ['cache', 'in', 'out', 'reqs']);
   const state = JSON.parse((await ui('GET', '/api/state')).text);
   assert.deepStrictEqual(keysOf(state.stats), ['inTok', 'outTok', 'reqs']);
   assert.strictEqual(state.stats.reqs, stats.reqs);
@@ -266,4 +271,78 @@ test('源码级:白名单里的每个字段都确有写入点(死字段会让下
   const src = fs.readFileSync(path.join(__dirname, '..', 'mixrouter.js'), 'utf8');
   const unused = LOG_FIELDS.filter(f => !entryWriteFields(src).has(f));
   assert.deepStrictEqual(unused, [], `白名单里这些字段在 mixrouter.js 里没有任何写入点:${unused.join(', ')}`);
+});
+
+
+test('HTTP history pagination retains initial snapshot and stats counts disk scope', async () => {
+  const expected = JSON.parse((await ui('GET', '/api/logs?history=1&limit=1000')).text).logs;
+  let page = JSON.parse((await ui('GET', '/api/logs?history=1&limit=37')).text);
+  assert.strictEqual(page.logs.length, 37);
+  assert.strictEqual(page.scope.source, 'history');
+  assert.strictEqual(page.scope.order, 'append-desc');
+  assert.ok(page.next_cursor);
+  const snapshotAt = page.scope.snapshot_at;
+  const all = [...page.logs];
+  await ask('echo-model');
+  while (page.next_cursor) {
+    const response = await ui('GET', '/api/logs?' + new URLSearchParams({ cursor: page.next_cursor, limit: '37' }));
+    assert.strictEqual(response.status, 200);
+    page = JSON.parse(response.text);
+    assert.strictEqual(page.scope.snapshot_at, snapshotAt);
+    all.push(...page.logs);
+  }
+  assert.deepStrictEqual(all, expected, 'concurrent later request must not enter initial snapshot');
+  const stats = JSON.parse((await ui('GET', '/api/stats?history=1')).text);
+  assert.strictEqual(stats.reqs, expected.length + 1);
+  assert.strictEqual(stats.scope.source, 'history');
+  assert.strictEqual(stats.scope.timezone, 'UTC');
+  assert.strictEqual(stats.by_slot.none.reqs, stats.reqs);
+  assert.strictEqual(stats.by_slot.none.in, stats.inTok);
+  assert.strictEqual(stats.by_slot.none.out, stats.outTok);
+  assert.strictEqual(stats.by_slot.none.cache, stats.cache);
+  const at = expected[0].ts;
+  const query = new URLSearchParams({ history: '1', since: at, until: at, limit: '1000' });
+  const filtered = JSON.parse((await ui('GET', '/api/logs?' + query)).text);
+  assert.ok(filtered.logs.length > 0);
+  assert.ok(filtered.logs.every(e => e.ts === at));
+  const summary = JSON.parse((await ui('GET', '/api/stats?' + query)).text);
+  assert.strictEqual(summary.reqs, filtered.logs.length);
+  assert.ok(!JSON.stringify(filtered).includes(SENT_ERR));
+  assert.ok(!JSON.stringify(filtered).includes(SENT_MODEL));
+});
+
+test('HTTP cursor errors have explicit status and machine-readable codes', async () => {
+  const invalid = await ui('GET', '/api/logs?cursor=invalid');
+  assert.strictEqual(invalid.status, 400);
+  assert.strictEqual(JSON.parse(invalid.text).code, 'CURSOR_INVALID');
+  const summary = await ui('GET', '/api/stats?history=1&cursor=invalid');
+  assert.strictEqual(summary.status, 400);
+  assert.strictEqual(JSON.parse(summary.text).code, 'CURSOR_INVALID');
+  const page = JSON.parse((await ui('GET', '/api/logs?history=1&limit=1')).text);
+  assert.ok(page.next_cursor);
+  const moved = LOG_FILE + '.test-held';
+  fs.renameSync(LOG_FILE, moved);
+  try {
+    const expired = await ui('GET', '/api/logs?' + new URLSearchParams({ cursor: page.next_cursor }));
+    assert.strictEqual(expired.status, 410);
+    assert.strictEqual(JSON.parse(expired.text).code, 'CURSOR_EXPIRED');
+  } finally { fs.renameSync(moved, LOG_FILE); }
+});
+
+test('real slot request records resolved slot and both stats scopes expose slot totals', async () => {
+  assert.strictEqual((await ask('echo-model')).status, 200);
+  const response = await ask('mixr-opus');
+  assert.strictEqual(response.status, 200);
+  const recent = JSON.parse((await ui('GET', '/api/logs?slot=opus')).text).logs;
+  assert.strictEqual(recent.length, 1);
+  assert.strictEqual(recent[0].slot, 'opus');
+  assert.strictEqual(recent[0].model_in, 'mixr-opus');
+  for (const suffix of ['', '?history=1']) {
+    const stats = JSON.parse((await ui('GET', '/api/stats' + suffix)).text);
+    assert.strictEqual(stats.by_slot.opus.reqs, 1);
+    assert.strictEqual(stats.by_slot.none.reqs, stats.reqs - 1);
+    assert.strictEqual(stats.by_slot.opus.in, recent[0].in);
+    assert.strictEqual(stats.by_slot.opus.out, recent[0].out);
+    assert.strictEqual(stats.by_slot.opus.cache, recent[0].cache_read);
+  }
 });

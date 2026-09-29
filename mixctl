@@ -14,13 +14,14 @@ const { baseFromBackupName } = require('./lib/backup/naming');
 // CLI 呈现层:备份清点的摊平/打印,与用法串。两者原先都长在本文件里,
 // 与 lib/backup/* 的职责混在一起;搬出去之后本文件只剩"取数 + 拼参数 + 分发"。
 const backupView = require('./lib/cli/backup-view');
+const { runRestoreCmd } = require('./lib/cli/restore');
+const { runLogs } = require('./lib/cli/logs');
 const { EXPLAIN_USAGE, BACKUPS_USAGE, SPLIT_USAGE, ROUTE_USAGE, MAIN_USAGE } = require('./lib/cli/usage');
 
 const ROOT = __dirname;
 const RUN_DIR = path.join(ROOT, '.run');
 const PID_FILE = path.join(RUN_DIR, 'mixrouter.pid');
 const SERVER_LOG = path.join(ROOT, 'logs', 'server.log');
-const REQ_LOG = path.join(ROOT, 'logs', 'requests.jsonl');
 const UI_PORT = process.env.MIXUI_PORT || 8788;
 // 常驻由 LaunchAgent 兜:装了它,start 就走 launchd,不另起一个不受监管的野进程。
 // label 按本机实际装的 plist 找(名字形如 *.mixrouter.plist),源码里不写死用户名。
@@ -96,6 +97,10 @@ function validateExplainInput(body) {
   if (body.context !== undefined) {
     if (!object(body.context)) invalid('context 必须是对象');
     for (const [key, value] of Object.entries(body.context)) {
+      if (key === 'compactTexts') {
+        if (!Array.isArray(value) || value.some(t => typeof t !== 'string')) invalid('context.compactTexts 必须是字符串数组');
+        continue;
+      }
       if (!['session', 'ua', 'token', 'bodyText'].includes(key)) invalid('context 含未知字段');
       if (typeof value !== 'string') invalid(`context.${key} 必须是字符串`);
     }
@@ -401,17 +406,6 @@ async function splitCmd(args) {
   } catch (e) { console.log('双路配置失败:' + e.message); process.exitCode = 1; }
 }
 
-function logs(n = 20) {
-  try {
-    const lines = fs.readFileSync(REQ_LOG, 'utf8').trim().split('\n').slice(-Number(n));
-    for (const l of lines) {
-      const e = JSON.parse(l);
-      const tr = (e.wire === 'chat' && e.kind === 'responses') ? ' ⇄翻译' : '';
-      console.log(`${e.ts.slice(5, 19)}  ${(e.app === 'codex' ? 'Cx' : 'CC').padEnd(3)}${String(e.session || '-').padEnd(10)}${String(e.provider).padEnd(16)} ${e.model_in} → ${e.model_out}  in ${e.in} out ${e.out}  ${e.ms}ms  ${e.status}${e.failover ? ' ↷转移' : ''}${tr}${e.err ? '  ' + e.err : ''}`);
-    }
-  } catch { console.log('暂无请求日志'); }
-}
-
 // ---------------------------------------------------------------- backups
 // mixrouter.js 每次改写客户端配置前都会 copyFileSync 一份 `.bak-mixui-<时间戳>-<随机>` 到同目录,
 // 池子超出 BACKUP_KEEP 就按**纯字典序**删掉最前几个 —— 但从头到尾没有任何东西把这些备份列出来过,
@@ -582,8 +576,9 @@ else if (cmd === 'sessions' || cmd === 'sess') sessions();
 else if (cmd === 'slots') slotsCmd();
 else if (cmd === 'explain') explainCmd(process.argv.slice(3));
 else if (cmd === 'backups') runBackupsCmd(process.argv.slice(3));
+else if (cmd === 'restore') runRestoreCmd(process.argv.slice(3), { root: ROOT, home: os.homedir(), env: process.env });
 else if (cmd === 'split') splitCmd(process.argv.slice(3));
-else if (cmd === 'logs') logs(process.argv[3]);
+else if (cmd === 'logs') runLogs(process.argv.slice(3), { request: api }).then(code => { process.exitCode = code; });
 else if (cmd === 'route') route(process.argv[3], process.argv[4] && !process.argv[4].startsWith('--') ? process.argv[4] : 'anthropic', process.argv.includes('--slots'));
 else if (cmd === 'open') execSync(`open http://127.0.0.1:${UI_PORT}`);
 else console.log(MAIN_USAGE);

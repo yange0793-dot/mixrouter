@@ -39,6 +39,9 @@ const headersLib = require('./lib/routing/headers');
 const rulesLib = require('./lib/routing/rules');
 const strategyLib = require('./lib/routing/strategy');
 const poolLib = require('./lib/routing/pool');
+const compactLib = require('./lib/routing/compact');
+const { ringOf } = require('./lib/routing/keys');
+const { createCompactWindow } = require('./lib/compact-window');
 const { createResolver } = require('./lib/routing/resolve');
 const { createExplainer } = require('./lib/routing/explain');
 const { createSessionStore } = require('./lib/routing/sessions');
@@ -54,6 +57,7 @@ const { listBackups } = require('./lib/backup/inventory');
 const { backupTargets, LIVE_FILES } = require('./lib/backup/targets');
 const wireOpenai = require('./lib/wire-openai-bridge');
 const identity = require('./lib/session/identity');
+const { createResponseArchive } = require('./lib/observability/response-archive');
 // ---- 请求体 / HTTP 响应体 / 上游响应攒包 ----
 // 这三组原来都在本文件里:深度守卫与两套读体各写一份、错误体三十来处手写 writeHead、
 // 攒包模式在代理响应分支里抄了八遍。判据与形状搬进模块,本文件只留调用点。
@@ -86,6 +90,9 @@ const HOST = '127.0.0.1';
 const PROVIDERS_FILE = path.join(DATA_DIR, 'providers.json');
 const ROUTES_FILE = path.join(DATA_DIR, 'routes.json');
 const LOG_FILE = path.join(DATA_DIR, 'logs', 'requests.jsonl');
+// 返回正文可能含用户数据，只有显式开启才保存，不进入元数据日志或控制台 API。
+const RESPONSE_ARCHIVE_ON = process.env.MIXR_RESPONSE_ARCHIVE === 'on';
+const RESPONSE_ARCHIVE_DIR = process.env.MIXR_RESPONSE_ARCHIVE_DIR || path.join(DATA_DIR, 'logs', 'responses');
 const PUBLIC_DIR = path.join(ROOT, 'public');
 // 环境变量整数解析:非法值一律回落默认,不让 NaN 渗进后面的比较
 // (定义放在 BODY_LIMIT 之前,因为 BODY_LIMIT 自己就要用它)
@@ -196,6 +203,7 @@ const convCacheGen = (sessionKey, providerId) => convCacheGens.get(providerId + 
 const { SESSION_LABEL } = identity;
 // 客户端真实配置(测试时可用环境变量重定向到临时目录)
 const CLAUDE_SETTINGS = LIVE_FILES.claudeSettings(process.env, os.homedir());
+const compactWindow = createCompactWindow({ globalFile: CLAUDE_SETTINGS });
 const CODEX_CONFIG = LIVE_FILES.codexConfig(process.env, os.homedir());
 
 // ---------------------------------------------------------------- 配置存取
@@ -376,7 +384,8 @@ const defaultRoutes = () => ({
 });
 let routes = loadJson(ROUTES_FILE, null);
 if (!routes || !Array.isArray(routes.rules)) routes = defaultRoutes();
-else routes = { rules: routes.rules.map(normalizeRule), default: normalizeRule(routes.default || {}) };
+else routes = { rules: routes.rules.map(r => rulesLib.normalizeRule(r, { preserveInvalidPin: true })),
+  default: rulesLib.normalizeRule(routes.default || {}, { preserveInvalidPin: true }) };
 // 可选参数是给 PUT /api/routes 用的:那条路径要**先落盘、成功了再把新值提交到内存**,
 // 否则落盘失败时接口回 500、内存里却已经是新规则 —— 而转发读的正是内存。
 const saveRoutes = (value = routes) => saveJson(ROUTES_FILE, value);
@@ -492,7 +501,7 @@ function normalizeRule(r) { return rulesLib.normalizeRule(r); }
 const {
   parseSessionId, bodySystemText, firstUserText,
   codexHeaderSessionId, codexBodySessionId, codexSystemText, codexUserTexts, codexFirstUserText,
-  sessionIdentity, sessionLabel, applyLabel, sessionKeyOf, bodyRouteText,
+  sessionIdentity, sessionLabel, applyLabel, sessionKeyOf, bodyRouteText, compactTexts,
 } = identity;
 
 // ---------------------------------------------------------------- 会话绑定与渠道池
@@ -604,6 +613,8 @@ const sessionList = () => sess.list({ findProvider, short: sessionKeyOf });
 // secrets 必须传**函数**:见 channelSecrets 的注释(启动期快照漏新渠道)。
 const requestLog = createRequestLog({
   file: LOG_FILE, capacity: RING_SIZE, maxBytes: LOG_ROTATE_BYTES, secrets: channelSecrets,
+  retentionDays: envInt('MIXR_LOG_RETENTION_DAYS', 30, 0, 36500),
+  compress: process.env.MIXR_LOG_COMPRESS === 'on',
   onError: (error, ctx) => console.error(`[log] ${ctx.op} 落盘失败(${ctx.file}): ${error.message}`),
 });
 
@@ -788,7 +799,12 @@ function proxyHandler(req, res) {
     const bodyText = () => routeLower ?? (routeLower = bodyRouteText(body).toLowerCase());
     const resolved = resolveRoute(modelIn, {
       session: ident.key, ua: req.headers['user-agent'], token: clientToken(req), bodyText,
+      compactTexts: () => compactTexts(body),
     }, ep.app);
+    const compactPin = compactLib.hasKeyPin(resolved.rule);
+    // 专用 Key 失效就明确拒绝，不能默默退回渠道的生效账号。
+    if (compactPin && !compactLib.pinnedProvider(resolved.rule, storeOf(ep.app)))
+      return protoError(res, ep.app, 503, 'provider_key_unavailable_error', '压缩专用 Key 不可用，请在控制台重新选择');
     // 单一目标停用 → 明确分型(池会自动跳过停用成员,不会落到这)
     if (resolved.members.length === 1 && resolved.members[0].provider.enabled === false)
       return protoError(res, ep.app, 503, 'provider_disabled_error', `路由命中的渠道 "${resolved.members[0].provider.name}" 已停用`);
@@ -841,6 +857,7 @@ function proxyHandler(req, res) {
     };
 
     const started = Date.now();
+    const archiveRequestId = RESPONSE_ARCHIVE_ON ? crypto.randomUUID() : '';
     const rawLen = chunks.reduce((n, c) => n + c.length, 0);
     // 端到端总预算:从客户端请求到达起算,**流式也一样管**。以前流式只有"字节间空闲"
     // 一条约束,慢慢滴的流能一直拖着;而客户端 300s 早就放弃了,我们还在替一条没人接收的
@@ -868,6 +885,7 @@ function proxyHandler(req, res) {
     const capWhy = `已达本次请求的上游调用上限(${maxUpstreamCalls} 次:候选渠道最多 ${Math.max(1, MAX_ATTEMPTS)} + 换 key 重试 ${Math.max(0, CONV_RETRIES)} + 带图改写重打 1)`;
     const entry = { ts: new Date().toISOString(), app: ep.app, provider: '', model_in: modelIn, model_out: '',
       session: sessionKeyOf(ident.key), session_kind: ident.kind, rule: (resolved.rule && resolved.rule.id) || 'default',
+      slot: resolved.slot || '',
       pool: members.length, strategy: resolved.strategy, sticky: wasSticky, attempts: 0, failover: false,
       in: 0, out: 0, cache_read: 0, ms: 0, status: 0, stream: !!body.stream,
       kind: ep.kind, wire: '', err: '', err_class: '' };
@@ -950,9 +968,17 @@ function proxyHandler(req, res) {
         finalize();
         return sendErr(entry.status, 'api_error', `上游请求失败: ${capWhy}`, 'too_many_attempts');
       }
-      netAttempts++;
       const member = ordered[i];
-      const provider = member.provider;
+      // 重试前重查 pin，避免在途时已删除的 Key 被再次使用；不改渠道生效账号。
+      const provider = compactPin ? compactLib.pinnedProvider(resolved.rule, storeOf(ep.app)) : member.provider;
+      if (compactPin && (!provider || provider.id !== member.provider.id)) {
+        entry.ms = Date.now() - started;
+        entry.status = 503; entry.err = '压缩专用 Key 不可用，请在控制台重新选择';
+        entry.err_class = 'provider_key_unavailable';
+        finalize();
+        return sendErr(503, 'provider_key_unavailable_error', entry.err, entry.err_class);
+      }
+      netAttempts++;
       const wire = wireOf(provider, ep.app);
       // claude 客户端落到 responses/chat 型渠道:本进程内翻译
       // (lib/wire-responses.js 翻 Responses,lib/wire-chat.js 翻 Chat Completions)
@@ -1029,17 +1055,41 @@ function proxyHandler(req, res) {
       const outBody = (wire === 'chat' && ep.kind === 'responses')
         ? JSON.stringify(responsesToChat({ ...body, model }, provider))
         : (wire === 'chat' && ep.kind === 'messages')
-        ? JSON.stringify(wireChat.anthropicToChat({ ...body, model }))
+        ? JSON.stringify(wireChat.anthropicToChat({ ...body, model }, { stats: convStats }))
         : conv
         ? JSON.stringify(wireResponses.anthropicToResponses({ ...body, model }, { promptCacheKey: convKey, stats: convStats }))
         : wire === 'anthropic' && ep.kind === 'messages'
         ? JSON.stringify({ ...body, model, stream: true }) // 见 upstreamStream 注释:非流客户端由响应侧攒整包回
         : JSON.stringify({ ...body, model });
       if (conv) { entry.think = convStats.think || 0; entry.reasoning = convStats.reasoning || 0; }
+      // 记录实际发往上游的档位，转换线以转换结果为准。
+      entry.effort = convStats.effort || (wire === 'anthropic' && body.output_config && body.output_config.effort) || '';
       entry.attempts = netAttempts;
       entry.provider = provider.name;
       entry.model_out = model;
       entry.wire = wire;
+
+      let archive = null, archiveEnded = false, archiveStream = upstreamStream;
+      let archiveStatus = 0, receivedResponse = false;
+      // 每次 HTTP 尝试分开记录；仅保存上游返回内容，不保存请求头与 prompt。
+      if (RESPONSE_ARCHIVE_ON) {
+        try {
+          archive = createResponseArchive({
+            enabled: true, directory: RESPONSE_ARCHIVE_DIR, provider: provider.id, format: wire, stream: upstreamStream,
+            metadata: { requestId: archiveRequestId, attempt: netAttempts, model, modelIn,
+              sessionHash: crypto.createHash('sha256').update(String(ident.key)).digest('hex'),
+              rule: entry.rule, app: ep.app, kind: ep.kind, providerName: provider.name },
+            secrets: () => [clientToken(req), ...channelSecrets()].filter(x => typeof x === 'string' && x.length),
+            onError: () => console.error('[response-archive] 归档失败；本次返回不受影响'),
+          });
+        } catch { console.error('[response-archive] 无法建立归档；本次返回不受影响'); }
+      }
+      const finishArchive = (complete, errorClass = '') => {
+        if (!archive || archiveEnded) return;
+        archiveEnded = true;
+        Promise.resolve(archive.finish({ status: archiveStatus, complete, errorClass, stream: archiveStream }))
+          .catch(() => console.error('[response-archive] 归档收尾失败'));
+      };
 
       const upstream = new URL(provider.base_url);
       const transport = upstream.protocol === 'https:' ? https : http;
@@ -1102,12 +1152,19 @@ function proxyHandler(req, res) {
         port: upstream.port || (upstream.protocol === 'https:' ? 443 : 80),
         path: joinUpstreamPath(upstream.pathname, upstreamPathOf(wire, ep)),
         method: 'POST', headers,
-        agent: transportAgent(upstream.protocol),
+        agent: transportAgent(upstream.protocol, provider),
         // 首字节(响应头)超时;流式与非流式预算不同(见 firstHeaderTimeoutFor),
         // 之后再由空闲看门狗、非流式 body 计时和端到端总 deadline 兜住
         timeout: firstHeaderMs,
       }, cres => {
-        if (done) return;
+        receivedResponse = true;
+        archiveStatus = cres.statusCode;
+        archiveStream = String(cres.headers['content-type'] || '').includes('text/event-stream');
+        if (archive) cres.on('data', chunk => archive.write(chunk));
+        cres.once('end', () => finishArchive(cres.complete, cres.statusCode >= 400 ? errorClass(cres.statusCode) : ''));
+        cres.once('error', () => finishArchive(false, clientClosed ? 'cancelled' : 'stream_error'));
+        cres.once('close', () => finishArchive(false, clientClosed ? 'cancelled' : 'stream_aborted'));
+        if (done) { cres.resume(); return; }
         clearTimeout(headerDeadline); // 头阶段结束,接下来由体阶段的 deadlineTimer 接力
         activeTimers = null;
         activeRes = cres;
@@ -1294,7 +1351,7 @@ function proxyHandler(req, res) {
             // 心跳注释绝不能开:攒包期间真 res 还没写头,塞进一个字节就把非流响应毁了
             const sink = body.stream ? null : wireResponses.memorySink();
             wireChat.relayChatStream(cres, sink ? sink.res : res, model, {
-              mayRetry: !res.headersSent && convRetries < CONV_RETRIES, headers: outHeaders,
+              mayRetry: !res.headersSent && convRetries < CONV_RETRIES, headers: outHeaders, tools: body.tools,
               onCommit: body.stream ? startKeepAlive : null, // 真提交给客户端了,从这一刻起补心跳
             }).then(r => {
               // 客户端已经走了就别再重打一遍:那是在为没人接收的请求烧渠道额度
@@ -1314,7 +1371,7 @@ function proxyHandler(req, res) {
             return;
           }
           collect.bufferText(cres, text => chatTranslator.endWholeJson({
-            entry, res, headers: outHeaders, model, text,
+            entry, res, headers: outHeaders, model, text, tools: body.tools,
             bodyStream: body.stream, finishEntry, startKeepAlive,
           }));
           return;
@@ -1336,7 +1393,7 @@ function proxyHandler(req, res) {
             // 心跳注释绝不能开:攒包期间真 res 还没写头,塞进一个字节就把非流响应毁了
             const sink = body.stream ? null : wireResponses.memorySink();
             wireResponses.relayAnthropicStream(cres, sink ? sink.res : res, model, {
-              mayRetry: !res.headersSent && convRetries < CONV_RETRIES, headers: outHeaders,
+              mayRetry: !res.headersSent && convRetries < CONV_RETRIES, headers: outHeaders, tools: body.tools,
               onCommit: body.stream ? startKeepAlive : null, // 真提交给客户端了,从这一刻起补心跳
             }).then(r => {
               // 客户端已经走了就别再换 key 重打一遍:那是在为没人接收的请求烧渠道额度
@@ -1354,7 +1411,7 @@ function proxyHandler(req, res) {
             return;
           }
           collect.bufferText(cres, text => responsesTranslator.endWholeJson({
-            entry, res, headers: outHeaders, model, text,
+            entry, res, headers: outHeaders, model, text, tools: body.tools,
             bodyStream: body.stream, finishEntry, startKeepAlive,
           }));
           return;
@@ -1435,12 +1492,16 @@ function proxyHandler(req, res) {
       });
       // 见上面 try:transport.request 同步抛时不能把这一次请求吞掉。定时器已经建好,要先拆。
       } catch (e) {
+        finishArchive(false, 'request_error');
         clearAttemptTimers();
         releaseBreaker('failure', (e && e.code) || (e && e.message) || 'request error', 0);
         if (clientClosed) return;
         return nextOrFail(0, (e && (e.code || e.message)) || '上游请求构造失败', 'network_error');
       }
       activeReq = creq;
+      creq.once('close', () => {
+        if (!receivedResponse) finishArchive(false, clientClosed ? 'cancelled' : 'network_error');
+      });
       creq.on('timeout', () => {
         if (done) return;
         done = true;
@@ -1720,13 +1781,7 @@ function maskKey(k) {
   if (!k) return '';
   return k.length > 12 ? k.slice(0, 6) + '…' + k.slice(-4) : '***';
 }
-// 老式单 Key 渠道(只有 api_key、没有 keys 清单)在控制台里同样要看得见:给它合成一条固定
-// id 的「账号1」。否则编辑弹窗的清单是空的,用户"再加一把"时服务端只看到新清单,老 Key 被整份替换掉
-const LEGACY_KEY_ID = 'klegacy';
-function ringOf(p) {
-  if (Array.isArray(p.keys) && p.keys.length) return p.keys;
-  return p.api_key ? [{ id: LEGACY_KEY_ID, label: '账号1', key: p.api_key }] : [];
-}
+// 旧式单 Key 渠道与压缩选择共用同一个合成 ID。
 function publicProvider(p) {
   const { api_key, keys, ...rest } = p;
   const ring = ringOf(p);
@@ -1834,6 +1889,7 @@ function apiHandler(req, res) {
         stats: requestLog.today(),
         providers: { claude: store.claude.map(publicProvider), codex: store.codex.map(publicProvider) },
         current, live: liveState(), routes, slots: slotsPublic(),
+        routes_revision: compactLib.routeRevision(routes), compact: compactLib.compactPublic(routes, store.claude),
         sessions: sessionList(),
         cooldowns: Object.entries(sess.cooldowns).map(([id, until]) => ({ provider: id, until, name: (findProvider(id) || {}).name || id })),
         session_ttl_min: Math.round(SESSION_TTL_MS / 60000), cooldown_s: Math.round(COOLDOWN_MS / 1000),
@@ -1851,14 +1907,31 @@ function apiHandler(req, res) {
     // 而 URLSearchParams 没有自有属性(取 query.limit 恒 undefined),直接透传会把**所有**
     // limit(含 limit=1)静默变成默认 200。摊平后 list 侧那条 limit 语义守卫才真的生效。
     if (req.method === 'GET' && p === '/api/logs') {
-      return send(200, { logs: requestLog.list(Object.fromEntries(url.searchParams)).logs });
+      const query = Object.fromEntries(url.searchParams);
+      if (query.history === '1' || query.cursor) {
+        try { return send(200, await requestLog.listHistory(query)); }
+        catch (e) {
+          const status = { CURSOR_INVALID: 400, CURSOR_EXPIRED: 410, HISTORY_LIMIT: 422 }[e.code];
+          if (!status) throw e;
+          return send(status, { error: e.message, code: e.code });
+        }
+      }
+      return send(200, requestLog.list(query));
     }
     // ---- 统计:ring 内存窗口内的全量聚合(总数/成功率/token/按组/按渠道/按模型)
-    // 响应体只保留旧字段:summary() 是超集,但 /api/stats 的消费方按旧形状读,不在这里加字段
-    // (p50/p95/ms_sample/attempts/failover/capacity/range 走 /api/metrics 与 summary 的调用方)。
+    // 保留旧聚合字段，并增补明确记录的 slot；历史查询显式选择磁盘范围。
     if (req.method === 'GET' && p === '/api/stats') {
-      const { reqs, ok, ok_rate, inTok, outTok, cache, by_app, by_provider, by_model } = requestLog.summary();
-      return send(200, { reqs, ok, ok_rate, inTok, outTok, cache, by_app, by_provider, by_model });
+      const query = Object.fromEntries(url.searchParams);
+      if (query.history === '1') {
+        try { return send(200, await requestLog.summaryHistory(query)); }
+        catch (e) {
+          const status = { CURSOR_INVALID: 400, CURSOR_EXPIRED: 410, HISTORY_LIMIT: 422 }[e.code];
+          if (!status) throw e;
+          return send(status, { error: e.message, code: e.code });
+        }
+      }
+      const { reqs, ok, ok_rate, inTok, outTok, cache, by_app, by_provider, by_model, by_slot, scope, range } = requestLog.summary(query);
+      return send(200, { reqs, ok, ok_rate, inTok, outTok, cache, by_app, by_provider, by_model, by_slot, scope, range });
     }
     // ---- Prometheus 文本指标(纯新增端点):进程生命周期 counter + 内存窗口 gauge。
     // 只读、无参数;不返回任何密钥(标签集固定 app/status_class/wire/direction/quantile/kind)。
@@ -1942,6 +2015,8 @@ function apiHandler(req, res) {
         // 纯文本网关(GLM 一类):把 responses 里的图片换成一句说明,而不是让上游 400
         prov.drop_images = !!b.drop_images;
       }
+      if (b.direct !== undefined && typeof b.direct !== 'boolean') return sendErr(400, 'direct 必须是布尔值');
+      if (b.direct) prov.direct = true;
       if (Array.isArray(b.keys) && b.keys.length) {
         const kr = normalizeKeys(b.keys, []);
         if (kr.error) return sendErr(400, kr.error);
@@ -2000,6 +2075,10 @@ function apiHandler(req, res) {
           if (b.model !== undefined) next.model = strField(b, 'model', '模型名');
           if (b.wire_api !== undefined) next.wire_api = b.wire_api === 'chat' ? 'chat' : 'responses';
           if (b.drop_images !== undefined) next.drop_images = !!b.drop_images;
+        }
+        if (b.direct !== undefined) {
+          if (typeof b.direct !== 'boolean') return sendErr(400, 'direct 必须是布尔值');
+          if (b.direct) next.direct = true; else delete next.direct;
         }
         // 多 Key(同渠道多账号):keys 是清单,active_key 是当前生效那把,api_key 跟着它走
         if (b.keys !== undefined) {
@@ -2093,6 +2172,8 @@ function apiHandler(req, res) {
         // 单选目标直接清空;池里的引用逐个摘掉(池空则该规则等同未绑定)。
         for (const rule of [...(routes.rules || []), routes.default]) {
           if (!rule) continue;
+          // 保留失效的专用 Key 绑定供修复，命中时明确拒绝而非退回其他账号。
+          if (compactLib.hasKeyPin(rule)) continue;
           if (rule.provider === prov.id) { rule.provider = ''; routeChanged = true; }
           if (Array.isArray(rule.pool)) {
             const kept = rule.pool.filter(m => (typeof m === 'string' ? m : m && m.provider) !== prov.id);
@@ -2244,9 +2325,29 @@ function apiHandler(req, res) {
       return send(200, { ok: true });
     }
 
+    // ---- 压缩窗口：只修改明确选定的磁盘配置层，不热改活会话。
+    if (req.method === 'GET' && p === '/api/compact/window') {
+      const q = url.searchParams;
+      return send(200, { window: compactWindow.get({ scope: q.get('scope') || 'global', project: q.get('project') || '' }) });
+    }
+    if (req.method === 'POST' && p === '/api/compact/window') {
+      return send(200, { ok: true, ...compactWindow.set(await readObject()) });
+    }
+    // 压缩规则身份来自 when.body，改名不影响选择。
+    if (req.method === 'GET' && p === '/api/compact') {
+      return send(200, { compact: compactLib.compactPublic(routes, store.claude) });
+    }
+    if (req.method === 'POST' && p === '/api/compact') {
+      const next = compactLib.selectCompact(routes, store.claude, await readObject());
+      saveRoutes(next);
+      routes = next; sess.resetPools();
+      return send(200, { ok: true, compact: compactLib.compactPublic(routes, store.claude), routes });
+    }
+
     // ---- 路由
     if (req.method === 'PUT' && p === '/api/routes') {
       const b = await readObject();
+      compactLib.checkRevision(routes, b.expected_revision);
       if (!Array.isArray(b.rules)) return sendErr(400, 'rules 必须是数组');
       if ([...b.rules, b.default || {}].some(r => r && r.app !== undefined && !['', 'claude', 'codex'].includes(r.app)))
         return sendErr(400, '路由 app 必须是 claude、codex 或留空，ZCode 复用协议组');
@@ -2279,7 +2380,7 @@ function apiHandler(req, res) {
       catch (e) { return sendErr(500, '写入路由规则失败: ' + e.message); }
       routes = next;
       sess.resetPools(); // 规则变了,轮转游标作废
-      return send(200, { ok: true });
+      return send(200, { ok: true, routes_revision: compactLib.routeRevision(routes) });
     }
 
     if (req.method === 'POST' && p === '/api/claude/split') {
