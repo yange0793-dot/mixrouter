@@ -95,12 +95,20 @@ npm start                     # 或 ./mixctl start(后台常驻 + .run/mixrouter
 ./mixctl restore <备份名或路径> [--file <受管现役路径>] [--dry-run | --yes] [--json]
 ./mixctl logs [n] [--history] [--since <时间>] [--until <时间>] [--cursor <游标>] [--limit <条数>] [--json]
 ./mixctl logs [n] [--app <claude|codex>] [--provider <渠道>] [--model <模型>] [--session <会话>] [--status <ok|err|状态码>] [--slot <槽名>] [--err_class <错误分类>]
+./mixctl sessions
+./mixctl sessions config <完整会话键> [--json]
+./mixctl sessions set-key <完整会话键> <渠道ID> <KeyID|--inherit> [--json]
+./mixctl sessions set-slot <完整会话键> <槽名> <渠道ID> [--model <模型>] [--key-id <KeyID>] [--json]
+./mixctl sessions clear-slot <完整会话键> <槽名> [--json]
+./mixctl sessions reset <完整会话键> --yes [--json]
 ```
 
 `route` 的协议参数只用于 ZCode,省略时默认 `anthropic`;Claude Code 和 Codex 分别按各自协议接入。
 `--slots` 只对 `route claude` 有效。`route` 会写入客户端配置,查询状态请用 `status` 或 `slots`。
 备份命令的例子与限制见下面的「备份清点与差异预览」和「备份还原」。两行 `logs` 的选项可以组合,
 时间接受 ISO 时间或 epoch 毫秒;查询范围与分页限制见「请求日志与历史查询」。
+`sessions` 不带子命令时仍是活跃对话列表;子命令读写**单条会话**的 Key 与槽位覆盖,见
+「会话级 Key 与槽位覆盖」;它只认渠道内已有的 Key ID,不接受 Key 明文。
 
 - **代理端口 8787**,按端点自动分派到对应渠道组:
 
@@ -436,6 +444,76 @@ ZCode 流量在路由、会话、日志中按所选协议归组，不单独冒�
 
 > 对话标签取自 Claude 的 system prompt 工作目录 / Codex 的首条用户消息(跳过
 > `<environment_context>` 一类注入块),**只存在内存里,不写进请求日志**;不需要可用 `MIXR_SESSION_LABEL=0` 关闭。
+
+### 会话级 Key 与槽位覆盖
+
+同一个渠道里有多把 Key(多账号)时,默认所有对话都用该渠道当前生效那把。想让**某一条对话**固定烧
+另一个账号、或单独换掉某个槽位的落点,不必改渠道、也不影响别的对话:给这条会话配**覆盖**。
+
+覆盖存在 `sessions.json` 的会话记录里(`routing: {keys, slots}`),只引用渠道内已有的 **Key ID**,
+**不重复存 Key 明文**;空映射即继承全局。
+
+- **Key 覆盖** `routing.keys`:`{渠道ID: KeyID}`。这条对话打到该渠道时用指定的账号。
+- **槽位覆盖** `routing.slots`:`{槽名: {provider, model?, key_id?}}`。槽位表全局只有一份,
+  覆盖按**槽名**命中:同名的槽位在不同会话里可以各指各的渠道、各用各的 Key —— 名字相同、
+  来源不同,互不干扰。Claude 组固定五槽(`main` / `opus` / `sonnet` / `haiku` / `subagent`),
+  Codex 组槽名自拟;一个覆盖限**单一渠道**,本轮不提供独立备池(要池化就在全局槽位表里配)。
+- **省略字段时的落点**(覆盖是**这一槽整体替换**全局槽位,不是逐字段合并):
+  - 不给 `model`:这一槽**不覆盖模型**,落点取所绑渠道自己的默认模型 ——
+    Claude 渠道取模型列表首个(`models[0]`),Codex 渠道取渠道的 `model`。它**不是**"回落全局槽位
+    那一档的模型";要与全局槽位用同一个模型,就得把那个模型名显式写进 `--model`。
+  - 不给 `key_id`:先看这条会话的 `routing.keys[渠道]`(有就用它),没有才用渠道当前生效 Key
+    (`active_key`)。也就是说 Key 覆盖与槽位覆盖是叠加的,而槽位级 `key_id` 更具体、优先。
+- **优先级**(普通内容请求,压缩分流不变):普通槽位先看这条会话的槽位覆盖,再看全局槽位表;
+  普通路由规则与手动渠道钉定保持原语义,不因会话覆盖改变。
+- **继承与恢复**:条目不存在就是继承全局;`set-key --inherit` 与 `clear-slot` 都是删条目,
+  删掉即恢复继承;`reset` 一次清空整条会话的覆盖。改动**从后续新请求生效**,
+  在途请求持有开始处理时的配置快照,不会中途换 Key。
+- **持久化**:与渠道库、路由表一起落盘,重启后仍在;显式配置过的会话不被空闲 TTL 剪掉,
+  容量满时也不会静默丢掉配置(仍受会话数量上限约束)。
+- **清理**:在控制台清空/删除这条会话时,它的覆盖一并删除(界面会确认);解绑渠道**不**自动清空覆盖。
+- **Key 不可用时不降级**:覆盖里点名的 Key 被删除、停用、重复或为空时,这条会话返回 503
+  `provider_key_unavailable_error`,不会悄悄改用渠道当前 Key 或池里的其他渠道;固定 Key 的请求也只在
+  同一账号上重试,不改渠道的 `active_key`。
+
+**同身份子请求的边界**:覆盖只适用于传来**同一会话身份**的请求。同一个对话里的子代理、`count_tokens`、
+标题生成通常共享身份(见上一节的表),但一个传了不同 `session_id` 的子代理**不**自动继承——
+它按自己的身份解析,没有覆盖就走全局配置。解释器用同一套解析,日志可附 `key_id` 与 `key_source`
+(不含明文),旧的统计口径不变。
+
+命令行(`./mixctl sessions --help` 是同一份说明):
+
+```bash
+KEY=cc:1f2e3d4c-5a6b-7c8d-9e0f-112233445566
+./mixctl sessions config "$KEY"                    # 看这条会话的覆盖与版本
+./mixctl sessions set-key "$KEY" pa k2             # 这条会话打到 pa 时用 Key k2
+./mixctl sessions set-key "$KEY" pa --inherit      # 摘掉覆盖,回落全局 Key
+./mixctl sessions set-slot "$KEY" haiku pb --model deepseek-v4-flash
+./mixctl sessions clear-slot "$KEY" haiku          # 这一槽回落全局槽位
+./mixctl sessions reset "$KEY" --yes               # 清空这条会话的全部覆盖
+```
+
+- **完整会话键**要带 `cc:` / `cx:` / `fp:` / `cxf:` 前缀(控制台「会话」页那一列的完整形态)。
+  列表里的短 id 定位不到会话,子命令会直接拒绝,而不是猜一条来改。
+- 命令行**不接受 Key 明文**:argv 会进 shell 历史、`ps` 输出和终端回滚。要加账号,
+  先在控制台渠道弹窗里添加,再用它的 Key ID 绑定(`set-key` 只认 Key ID)。
+- 每次写入都是**读-改-写**:GET 拿最新覆盖与版本 → 只改点名的那一项 → PUT 带回 `expected_revision`。
+  版本对不上(别处刚改过)就报 `revision_conflict` 并**放弃本次写入**,不覆盖、不自动重试;
+  其他失败按 `session_not_found`(404)、`invalid_routing`(400)、`write_failed`(500,服务端已回滚)分型。
+  服务端校验的是**整份**会话覆盖:盘上有一处引用已删渠道或 Key,连"只改一项"的保存也会被拒,
+  这时命令行会提示先 `mixctl sessions config` 定位、再 `mixctl sessions reset … --yes` 清空重配。
+- 输出里不含 Key 明文。`--json` 给脚本用:成功 `{ok, session, action, changed, routing, revision}`,
+  失败 `{ok:false, error:{code, message}}` 并返回退出码 1。
+- 每次请求都有**有界超时**(默认 10 秒,可用环境变量 `MIXR_SESSION_CLI_TIMEOUT_MS` 调整):
+  控制台卡住或响应中途断流时报 `request_timeout` / `request_failed` 并退出,不会一直挂着;
+  超时只保证"命令会回来",**不保证没写进去** —— 报错文案里说清了这一点,请用 `config` 复核。
+
+不带子命令时 `./mixctl sessions` 仍是原来的活跃对话列表(`会话` 与 `对话` 两列);列表末尾会**逐条**
+列出完整会话键(带覆盖的标 `*`),子命令要的就是它 —— 新会话还没配覆盖,也得先从这里拿到键才能
+`set-key`。
+
+它只改这条会话的覆盖:**不**碰渠道的 `active_key`、**不**改客户端配置、也**不**切路由模式——
+换账号与切客户端仍是 `switch` / `route` 的事。
 
 ## 上游健康(熔断 / 超时 / 取消收尾)
 

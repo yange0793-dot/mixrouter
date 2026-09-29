@@ -41,6 +41,7 @@ const strategyLib = require('./lib/routing/strategy');
 const poolLib = require('./lib/routing/pool');
 const compactLib = require('./lib/routing/compact');
 const { ringOf } = require('./lib/routing/keys');
+const sessionConfig = require('./lib/routing/session-config');
 const { createCompactWindow } = require('./lib/compact-window');
 const { createResolver } = require('./lib/routing/resolve');
 const { createExplainer } = require('./lib/routing/explain');
@@ -605,6 +606,7 @@ loadSessions();
 
 // 控制台用:当前活跃会话一览(不含任何密钥;key 只给短 id 便于对照日志)
 const sessionList = () => sess.list({ findProvider, short: sessionKeyOf });
+const sessionRecord = key => sess.sessions.get(key);
 
 // ---------------------------------------------------------------- 请求日志
 // 环形缓冲 + 落盘 + 白名单 + 脱敏 + 累计器都在 lib/observability/request-log.js 里;
@@ -791,6 +793,7 @@ function proxyHandler(req, res) {
     const modelIn = body.model || '';
     const ident = sessionIdentity(req, body, ep.app);
     const label = sessionLabel(body, ep.app);
+    const sessionRouting = sessionConfig.routingOf(sessionRecord(ident.key));
     // 内容分流(when.body)只看「system/instructions + 最后一条消息」,不看整段历史:
     // 整包 body 里带着全部对话,历史里偶然出现一次触发短语(比如把规则原文引用了一遍)
     // 就会让此后每条请求都改道,而且是永久性的——历史每轮都重发。实测踩过。
@@ -798,7 +801,7 @@ function proxyHandler(req, res) {
     let routeLower;
     const bodyText = () => routeLower ?? (routeLower = bodyRouteText(body).toLowerCase());
     const resolved = resolveRoute(modelIn, {
-      session: ident.key, ua: req.headers['user-agent'], token: clientToken(req), bodyText,
+      session: ident.key, sessionRouting, ua: req.headers['user-agent'], token: clientToken(req), bodyText,
       compactTexts: () => compactTexts(body),
     }, ep.app);
     const compactPin = compactLib.hasKeyPin(resolved.rule);
@@ -833,9 +836,12 @@ function proxyHandler(req, res) {
       ? { member: members[0], sticky: false, rebind: false }
       : resolveSessionTarget(resolved.rule, members, ident.key, label, ident.kind, ep.app, resolved.strategy);
     const sess = sessionEntry(ident.key, ident.kind, members, label, ep.app);
+    let selectedKey;
+    try { selectedKey = sessionConfig.selectSessionKey(target.member.provider, resolved, sessionRouting); }
+    catch (e) { return protoError(res, ep.app, 503, 'provider_key_unavailable_error', e.message); }
     const wasSticky = target.sticky && !target.rebind;
     const ordered = [target.member]
-      .concat(members.filter(m => m.provider.id !== target.member.provider.id))
+      .concat(selectedKey.pinned ? [] : members.filter(m => m.provider.id !== target.member.provider.id))
       .slice(0, Math.max(1, MAX_ATTEMPTS));
 
     // 识图备选:图片默认原样透传。09-16 实测 chat 桥认图(wire-chat.js 转 image_url,同线上的
@@ -885,7 +891,7 @@ function proxyHandler(req, res) {
     const capWhy = `已达本次请求的上游调用上限(${maxUpstreamCalls} 次:候选渠道最多 ${Math.max(1, MAX_ATTEMPTS)} + 换 key 重试 ${Math.max(0, CONV_RETRIES)} + 带图改写重打 1)`;
     const entry = { ts: new Date().toISOString(), app: ep.app, provider: '', model_in: modelIn, model_out: '',
       session: sessionKeyOf(ident.key), session_kind: ident.kind, rule: (resolved.rule && resolved.rule.id) || 'default',
-      slot: resolved.slot || '',
+      slot: resolved.slot || '', key_id: '', key_source: '',
       pool: members.length, strategy: resolved.strategy, sticky: wasSticky, attempts: 0, failover: false,
       in: 0, out: 0, cache_read: 0, ms: 0, status: 0, stream: !!body.stream,
       kind: ep.kind, wire: '', err: '', err_class: '' };
@@ -911,10 +917,14 @@ function proxyHandler(req, res) {
       if (finalized) return;
       finalized = true;
       stopKeepAlive();
-      sess.reqs = (sess.reqs || 0) + 1;
-      sess.inTok = (sess.inTok || 0) + (entry.in || 0);
-      sess.outTok = (sess.outTok || 0) + (entry.out || 0);
-      sess.lastUsed = Date.now();
+      // 配置保存会替换会话对象；在途响应只累加当前记录，不复活被删除的会话。
+      const currentSession = sessionRecord(ident.key);
+      if (currentSession) {
+        currentSession.reqs = (currentSession.reqs || 0) + 1;
+        currentSession.inTok = (currentSession.inTok || 0) + (entry.in || 0);
+        currentSession.outTok = (currentSession.outTok || 0) + (entry.out || 0);
+        currentSession.lastUsed = Date.now();
+      }
       saveSessionsSoon();
       // append 是同步的:先于客户端看到终态 —— 现有的 /api/logs 即时可见性靠这一点
       requestLog.append(entry);
@@ -969,8 +979,25 @@ function proxyHandler(req, res) {
         return sendErr(entry.status, 'api_error', `上游请求失败: ${capWhy}`, 'too_many_attempts');
       }
       const member = ordered[i];
-      // 重试前重查 pin，避免在途时已删除的 Key 被再次使用；不改渠道生效账号。
-      const provider = compactPin ? compactLib.pinnedProvider(resolved.rule, storeOf(ep.app)) : member.provider;
+      // 每次尝试重查 Key 清单；会话配置则使用请求入口的快照。
+      let keyChoice;
+      try {
+        const latest = storeOf(ep.app).find(p => p.id === member.provider.id);
+        keyChoice = sessionConfig.selectSessionKey(latest || { id: member.provider.id, enabled: false }, resolved, sessionRouting);
+        // 未固定 Key 的在途请求保留原候选快照；删除渠道不能让重试拿着空 URL 崩溃。
+        if (!latest && !keyChoice.pinned)
+          keyChoice = sessionConfig.selectSessionKey(member.provider, resolved, sessionRouting);
+      } catch (e) {
+        entry.ms = Date.now() - started;
+        entry.status = 503; entry.err = e.message; entry.err_class = 'provider_key_unavailable';
+        finalize();
+        return sendErr(503, 'provider_key_unavailable_error', entry.err, entry.err_class);
+      }
+      // 固定账号一旦被选中，本请求不再尝试别的渠道/账号。
+      if (keyChoice.pinned) ordered.length = i + 1;
+      entry.key_id = compactPin ? resolved.rule.key_id : keyChoice.key_id;
+      entry.key_source = compactPin ? 'compact' : keyChoice.key_source;
+      const provider = compactPin ? compactLib.pinnedProvider(resolved.rule, storeOf(ep.app)) : keyChoice.provider;
       if (compactPin && (!provider || provider.id !== member.provider.id)) {
         entry.ms = Date.now() - started;
         entry.status = 503; entry.err = '压缩专用 Key 不可用，请在控制台重新选择';
@@ -1786,7 +1813,7 @@ function publicProvider(p) {
   const { api_key, keys, ...rest } = p;
   const ring = ringOf(p);
   return { ...rest, key_masked: maskKey(api_key), has_key: !!api_key,
-    keys: ring.map(k => ({ id: k.id, label: k.label, key_masked: maskKey(k.key) })),
+    keys: ring.map(k => ({ id: k.id, label: k.label, key_masked: maskKey(k.key), enabled: k.enabled !== false })),
     active_key: ring.some(k => k.id === p.active_key) ? p.active_key : ((ring[0] || {}).id || '') };
 }
 
@@ -2278,12 +2305,35 @@ function apiHandler(req, res) {
       catch (e) { return sendErr(e.statusCode || 500, e.message); }
       return send(200, { ok: true, cleared: true });
     }
-    let ms = p.match(/^\/api\/sessions\/([^/]+)\/pin$/);
+    let ms = p.match(/^\/api\/sessions\/([^/]+)\/routing$/);
+    if (ms && (req.method === 'GET' || req.method === 'PUT')) {
+      let key;
+      try { key = decodeURIComponent(ms[1]); }
+      catch { return sendErr(400, '会话键编码无效'); }
+      const b = req.method === 'PUT' ? await readObject() : null;
+      // 读完请求体后再取现值，避免慢请求用旧快照覆盖刚保存的配置。
+      const s = sessionRecord(key);
+      if (!s) return sendErr(404, '会话不存在(可能已过期)');
+      const routing = sessionConfig.routingOf(s);
+      const revision = sessionConfig.routingRevision(routing);
+      if (!b) return send(200, { routing, revision });
+      if (typeof b.expected_revision !== 'string') return sendErr(400, 'expected_revision 必须是字符串');
+      if (b.expected_revision !== revision) return sendErr(409, '会话配置已变化，请重新载入后再保存');
+      if (Object.keys(b).some(k => !['routing', 'expected_revision'].includes(k)))
+        return sendErr(400, '会话配置请求包含未知字段');
+      const nextRouting = sessionConfig.normalizeRouting(b.routing, s.app || 'claude', storeOf(s.app || 'claude'));
+      const next = { ...s, routing: nextRouting };
+      sess.assertRoutingCapacity(key, nextRouting);
+      try { mutateSessions(() => sess.sessions.set(key, next)); }
+      catch (e) { return sendErr(e.statusCode || 500, e.message); }
+      return send(200, { ok: true, routing: nextRouting, revision: sessionConfig.routingRevision(nextRouting) });
+    }
+    ms = p.match(/^\/api\/sessions\/([^/]+)\/pin$/);
     if (req.method === 'POST' && ms) {
       const key = decodeURIComponent(ms[1]);
+      const b = await readObject();
       const s = sess.sessions.get(key);
       if (!s) return sendErr(404, '会话不存在(可能已过期)');
-      const b = await readObject();
       const id = String(b.provider || '');
       if (id) {
         const group = storeOf(s.app || 'claude');

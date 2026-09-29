@@ -165,6 +165,11 @@
   #slot-stats-status.stale { color: var(--warn); }
   .st2 { color: var(--ok); } .st4, .st5 { color: var(--err); }
   .sess-tag { font: 11px var(--mono); border-radius: 4px; padding: 3px 6px; background: var(--card2); border: 1px solid var(--border); color: #c1d0d5; }
+  .sess-intro { font-size: 12px; color: var(--dim); line-height: 1.8; margin-bottom: 16px; max-width: 980px; }
+  .routes-cell { display: flex; flex-direction: column; gap: 3px; }
+  .routes-cell .sum { color: var(--text); }
+  .routes-cell .sub { font-size: 11px; color: var(--dim); }
+  #sess-empty button { display: block; margin: 18px auto 0; }
   td .pin-sel { min-width: 135px; padding: 6px 8px; font-size: 12px; }
   .cool { color: var(--warn); font-size: 11px; }
   .lbl { display: block; max-width: 220px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
@@ -189,6 +194,27 @@
   #toast { position: fixed; right: 24px; bottom: 24px; background: #233137; border: 1px solid #47606a; border-left: 3px solid var(--accent); border-radius: 9px; padding: 14px 18px; font-size: 12px; display: none; z-index: 99; max-width: min(450px, calc(100vw - 32px)); box-shadow: 0 10px 32px #0005; overflow-wrap: anywhere; }
   #toast.err { border-left-color: var(--err); }
   #toast.warn { border-left-color: var(--warn); }
+  /* 会话 Key / 槽位覆盖弹窗。行布局沿用 .field/.rc-line 的换行语义,窄屏整行落下。 */
+  #routing-mask .modal { width: 780px; }
+  .rt-ident { display: grid; gap: 5px; margin: 14px 0 12px; }
+  .rt-ident .row { display: flex; gap: 10px; align-items: baseline; font-size: 11px; color: var(--dim); }
+  .rt-ident .row > span { flex-shrink: 0; min-width: 92px; }
+  .rt-ident .row > b { color: var(--text); font: 400 11px/1.6 var(--mono); overflow-wrap: anywhere; }
+  .rt-group { margin-top: 20px; }
+  .rt-group > h4 { font-size: 13px; font-weight: 600; }
+  .rt-group > p { font-size: 11px; color: var(--dim); margin: 5px 0 10px; line-height: 1.7; }
+  .rt-list { display: grid; gap: 10px; }
+  .rt-row { border: 1px solid var(--border); border-radius: 9px; padding: 12px; background: #151e22; display: grid; gap: 9px; }
+  .rt-row .rt-name { font-size: 12px; font-weight: 600; display: flex; flex-wrap: wrap; gap: 8px; align-items: center; }
+  .rt-row .rt-name .mono { font-weight: 400; }
+  .rt-line { display: flex; align-items: flex-end; gap: 10px; flex-wrap: wrap; }
+  .rt-line > .field { flex: 1; min-width: 150px; }
+  .rt-line > .field.wide { flex: 2; }
+  .rt-note { font-size: 11px; color: var(--dim); line-height: 1.7; }
+  .rt-note.warn { color: var(--warn); }
+  #routing-msg { font-size: 12px; color: var(--dim); margin-top: 16px; }
+  #routing-refs .rt-list, #routing-conflict .rt-list { gap: 0; }
+  #routing-refs > strong, #routing-conflict > strong { font-weight: 600; }
   body[data-connection=offline] .mode-card.selected { border-color: var(--border); background: #151d21; }
   body[data-connection=offline] .badge.on { color: #b3c0c6; background: #2b363c; }
   body[data-connection=offline] .card.cur { border-color: var(--border); }
@@ -224,6 +250,12 @@
     .actions { max-width: 100%; } .filters select { width: 110px; }
     .modal { padding: 22px 18px; } .mask { padding: 16px; }
     .modal .grid2 { grid-template-columns: 1fr; }
+    /* 会话配置弹窗:窄屏整行落下,行高保持 40px 以上的点击目标 */
+    .rt-line { flex-direction: column; align-items: stretch; }
+    .rt-line > .field { min-width: 100%; }
+    .rt-ident .row { flex-direction: column; gap: 2px; }
+    .rt-ident .row > span { min-width: 0; }
+    .rt-row button.small { min-height: 40px; }
     .logbar label { min-width: calc(50% - 12px); } .logbar button { min-height: 40px; }
     .card .foot button { min-height: 40px; }
     #toast { right: 16px; bottom: 16px; }
@@ -331,8 +363,9 @@
       <section id="view-sessions" style="display:none" aria-labelledby="sessions-title">
         <div class="head"><div><div class="eyebrow">TRAFFIC / SESSIONS</div><h1 id="sessions-title">会话绑定</h1><div class="sub">每个对话锁定一个渠道；改绑立即对该对话生效，不影响其他对话。ZCode 流量归入所选协议组，这里不识别独立的 ZCode 会话。</div></div><div class="actions"><label for="f-sess-app" class="sr-only">会话协议组</label><select id="f-sess-app" onchange="sessApp=this.value;renderSessions()" style="width:auto"><option value="">全部协议组</option><option value="claude">Claude / Anthropic</option><option value="codex">Codex / OpenAI</option></select><button class="danger" onclick="clearSessions()">清空全部绑定</button></div></div>
         <div class="chips" id="sess-chips"></div>
-        <div class="table-wrap" tabindex="0" role="region" aria-label="会话绑定表，可横向滚动"><table><caption class="sr-only">按协议分组的会话绑定</caption><thead><tr><th scope="col">会话</th><th scope="col">协议组</th><th scope="col">对话</th><th scope="col">渠道（可改）</th><th scope="col">模型</th><th scope="col">命中规则</th><th scope="col">请求</th><th scope="col">tokens 入 / 出</th><th scope="col">最近活跃</th><th scope="col">操作</th></tr></thead><tbody id="sess-body"></tbody></table></div>
-        <div class="empty" id="sess-empty" style="display:none"><b>还没有匹配的会话</b>通过本地路由发起对话后，会话绑定会出现在所属协议组；也可以调整分组筛选。</div>
+        <p class="sess-intro">每个对话锁定一个渠道；改绑立即对该对话生效，不影响其他对话。每行「配置 Key / 槽位」可为该会话单独指定渠道 Key 或覆盖槽位落点：取 Key 的顺序是「该槽位指定 → 本会话该渠道 Key → 渠道当前 Key」，显式指定的 Key 不存在或停用时请求直接失败，不会改用其他 Key。保存只影响该会话后续新请求，不改变渠道当前生效 Key；清空或解绑会连同这些配置一起删除。</p>
+        <div class="table-wrap" tabindex="0" role="region" aria-label="会话绑定表，可横向滚动"><table><caption class="sr-only">按协议分组的会话绑定</caption><thead><tr><th scope="col">会话</th><th scope="col">协议组</th><th scope="col">对话</th><th scope="col">渠道（可改）</th><th scope="col">模型</th><th scope="col">命中规则</th><th scope="col">请求</th><th scope="col">tokens 入 / 出</th><th scope="col">最近活跃</th><th scope="col">Key / 槽位</th><th scope="col">操作</th></tr></thead><tbody id="sess-body"></tbody></table></div>
+        <div class="empty" id="sess-empty" style="display:none"><b id="sess-empty-title">还没有匹配的会话</b><span id="sess-empty-hint">通过本地路由发起对话后，会话绑定会出现在所属协议组；也可以调整分组筛选。</span><button id="sess-empty-action" class="primary" hidden onclick="sessApp='';document.getElementById('f-sess-app').value='';renderSessions()">显示全部协议组</button></div>
       </section>
 
       <section id="view-logs" style="display:none" aria-labelledby="logs-title">
@@ -390,6 +423,29 @@
     </div>
   </div>
   <div class="mask" id="confirm-mask"><div class="modal" role="dialog" aria-modal="true" aria-labelledby="confirm-title" aria-describedby="confirm-text" tabindex="-1"><h3 id="confirm-title">确认操作</h3><p id="confirm-text"></p><div class="foot"><button id="confirm-cancel" onclick="finishConfirm(false)">取消</button><button id="confirm-ok" class="primary" onclick="finishConfirm(true)">确认</button></div></div></div>
+  <div class="mask" id="routing-mask">
+    <div class="modal" role="dialog" aria-modal="true" aria-labelledby="routing-title" aria-describedby="routing-desc" tabindex="-1">
+      <h3 id="routing-title">会话 Key / 槽位</h3>
+      <p class="description" id="routing-desc">为该会话单独指定渠道 Key 与槽位落点。只影响这个对话后续的新请求；不改渠道当前生效 Key，也不改其他会话。</p>
+      <div class="rt-ident">
+        <div class="row"><span>会话短 id</span><b id="routing-short">—</b></div>
+        <div class="row"><span>完整会话 id</span><b id="routing-key">—</b></div>
+        <div class="row"><span>对话名称</span><b id="routing-label">—</b></div>
+        <div class="row"><span>协议组 · 身份来源</span><b id="routing-app">—</b></div>
+        <div class="row"><span>配置范围</span><b id="routing-scope">—</b></div>
+      </div>
+      <div class="banner" id="routing-refs" role="status"><div><strong>有引用已失效，保存会被服务端拒绝。</strong><div class="rt-list" id="routing-refs-list"></div></div></div>
+      <div class="banner" id="routing-conflict" role="status"><div><strong>服务端配置已被其他改动更新，草稿保留但没有提交。</strong><div class="rt-note">先核对下面这些差异。界面不会拿服务端的新版本强写你的草稿；要覆盖它，先「放弃草稿并重载」拿到最新版本再改一遍。</div><div class="rt-list" id="routing-conflict-list"></div></div></div>
+      <div id="routing-body"></div>
+      <p id="routing-msg" role="status">正在读取该会话的覆盖配置…</p>
+      <div class="foot">
+        <button type="button" id="routing-close" onclick="closeRoutingModal()">关闭</button>
+        <button type="button" onclick="reloadRouting()" id="routing-reload">放弃草稿并重载</button>
+        <button type="button" onclick="clearRouting()" id="routing-clear">清空该会话全部覆盖</button>
+        <button type="button" class="primary" onclick="saveRouting()" id="routing-save">保存该会话配置</button>
+      </div>
+    </div>
+  </div>
   <div id="toast" role="status" aria-live="polite" aria-atomic="true"></div>
 
 <script>
@@ -467,7 +523,7 @@ function askConfirm(title, message, action = '确认') {
 function finishConfirm(result) { const resolve = confirmResolve; confirmResolve = null; hideDialog(); if (resolve) resolve(result); }
 document.addEventListener('keydown', e => {
   if (!activeDialog) return;
-  if (e.key === 'Escape') { e.preventDefault(); if (confirmResolve) finishConfirm(false); else closeModal(); return; }
+  if (e.key === 'Escape') { e.preventDefault(); if (confirmResolve) finishConfirm(false); else if (activeDialog.id === 'routing-mask') closeRoutingModal(); else closeModal(); return; }
   if (e.key !== 'Tab') return;
   const items = [...activeDialog.querySelectorAll('button:not(:disabled), input:not(:disabled), select:not(:disabled), [tabindex="0"]')].filter(el => el.getClientRects().length);
   const first = items[0], last = items[items.length - 1];
@@ -489,6 +545,8 @@ function setConnection(connected, error = '') {
   $('save-compact').disabled = !connected || !state?.compact || savingCompact || savingRoutes || routesDirty;
   $('save-window').disabled = !connected || !windowSnapshot || !windowDirty || savingWindow || !!windowLoadTask;
   $('add-rule').disabled = !routesDraft;
+  // 会话覆盖弹窗:离线、没读到服务端版本、或正在保存时,三扇门都封掉
+  if (typeof updateRoutingButtons === 'function') updateRoutingButtons();
 }
 function renderOverview() {
   const ps = allProviders(), stats = state.stats || {};
@@ -523,6 +581,7 @@ function refresh() {
       renderCompactCurrent(); renderCompactKeys();
       renderOverview(); setConnection(true); updateRouteStatus(); updateCompactStatus(); renderSlots();
       if (view === 'providers') renderProviders();
+      reconcileRouting();
       if (view === 'sessions' && !activeDialog && !$('sess-body').contains(document.activeElement)) renderSessions();
       return true;
     } catch (e) { setConnection(false, e.message); if (view === 'providers') renderProviders(); return false; }
@@ -1209,7 +1268,7 @@ function markRoutesDirty() { routesDirty = true; routesRevision++; updateRouteSt
 const routeInput = e => { if (!$('compact-panel').contains(e.target) && !$('compact-window-panel').contains(e.target) && e.target.matches('input, select')) markRoutesDirty(); };
 $('view-routes').addEventListener('input', routeInput);
 $('view-routes').addEventListener('change', routeInput);
-window.addEventListener('beforeunload', e => { if (routesDirty || compactDirty || windowDirty || (activeDialog?.id === 'mask')) { e.preventDefault(); e.returnValue = ''; } });
+window.addEventListener('beforeunload', e => { if (routesDirty || compactDirty || windowDirty || routingDirty || (activeDialog?.id === 'mask')) { e.preventDefault(); e.returnValue = ''; } });
 function renderRoutes() {
   if (!routesDraft) return;
   const focused = document.activeElement;
@@ -1330,12 +1389,19 @@ function renderSessions() {
   const all = state.sessions || [];
   const list = sessApp ? all.filter(s => (s.app || 'claude') === sessApp) : all;
   $('sess-empty').style.display = list.length ? 'none' : '';
+  // 空表要分清「筛选筛没了」和「真没有会话」,并给一条回到全部的路
+  const noSess = $('sess-empty-title'), hint = $('sess-empty-hint'), action = $('sess-empty-action');
+  noSess.textContent = all.length ? '当前协议组没有匹配的会话' : '还没有匹配的会话';
+  hint.textContent = all.length ? `其他协议组还有 ${all.length} 个会话；清空筛选即可看到。` : '通过本地路由发起对话后，会话绑定会出现在所属协议组；也可以调整分组筛选。';
+  action.hidden = !all.length;
   const pinned = list.filter(s => s.pinned).length;
+  const withRouting = list.filter(s => routingDescribeOf(groupOfSession(s), s.routing).length).length;
   const cool = state.cooldowns || [];
   $('sess-chips').innerHTML = [
     ['活跃对话', list.length],
     ['Anthropic / OpenAI', `${all.filter(s => (s.app || 'claude') === 'claude').length} / ${all.filter(s => s.app === 'codex').length}`],
     ['手动钉定', pinned],
+    ['会话级 Key / 槽位', withRouting],
     ['冷却中渠道', cool.length],
   ].map(([k, v]) => `<div class="chip">${k}<b>${esc(String(v))}</b></div>`).join('');
 
@@ -1360,9 +1426,11 @@ function renderSessions() {
       <td>${s.reqs || 0}</td>
       <td>${fmtTok(s.inTok || 0)} / ${fmtTok(s.outTok || 0)}</td>
       <td>${s.lastUsed ? new Date(s.lastUsed).toLocaleTimeString('zh-CN', { hour12: false }) : '-'}</td>
+      <td>${routingCell(s)}</td>
       <td><div class="sess-acts">
+        <button class="small" onclick="openRouting(${handlerArg(s.key)})" ${online ? '' : 'disabled'} aria-label="配置会话 ${esc(s.short)} 的 Key 与槽位">配置 Key / 槽位</button>
         <button class="small" onclick="gotoLogs(${handlerArg(s.short)})">日志</button>
-        <button class="small danger" onclick="unbindSession(${handlerArg(s.key)})">解绑</button>
+        <button class="small danger" onclick="unbindSession(${handlerArg(s.key)})" ${online ? '' : 'disabled'}>解绑</button>
       </div></td></tr>`;
   }).join('');
 }
@@ -1374,20 +1442,506 @@ async function pinSession(key, provider) {
     refresh();
   } catch (e) { toast('改绑失败:' + e.message, 'err'); }
 }
+// 会话页的确认框要过这一层:确认框是独占的,而会话配置弹窗可能正开着。
+// 直接调 askConfirm 在那种情况下会静默返回 false —— 用户点了「解绑」却什么都不发生、也没有提示。
+async function sessionConfirm(title, message, action) {
+  if (!activeDialog) return askConfirm(title, message, action);
+  if (activeDialog.id === 'routing-mask') return routingAsk(title, message, action);
+  toast('请先关闭当前弹窗再操作', 'err');
+  return false;
+}
 async function unbindSession(key) {
   if (!online) return toast('控制台离线，未解绑会话', 'err');
-  try { await api('/api/sessions/' + encodeURIComponent(key), { method: 'DELETE' }); toast('已解绑', 'ok'); refresh(); }
+  const s = sessionByIdentity(key);
+  const saved = s ? routingDescribeOf(groupOfSession(s), s.routing) : [];
+  const warn = saved.length
+    ? `\n\n这个会话的 Key / 槽位配置会一起删除：\n· ${saved.slice(0, 8).join('\n· ')}${saved.length > 8 ? `\n· 其余 ${saved.length - 8} 项` : ''}`
+    : '';
+  if (!await sessionConfirm('解绑该会话', '该对话将在下次请求时按策略重新分配渠道。' + warn, saved.length ? '解绑并删除配置' : '解绑')) return;
+  try { await api('/api/sessions/' + encodeURIComponent(key), { method: 'DELETE' }); toast(saved.length ? '已解绑，会话级 Key / 槽位配置一并删除' : '已解绑', 'ok'); refresh(); }
   catch (e) { toast('解绑失败:' + e.message, 'err'); }
 }
 async function clearSessions() {
-  if (!online || !await askConfirm('清空全部会话绑定', '所有协议组的对话将在下次请求时按策略重新分配渠道，包括 ZCode 按协议归组的流量。', '清空绑定')) return;
-  try { await api('/api/sessions', { method: 'DELETE' }); toast('已清空会话绑定', 'ok'); refresh(); }
+  if (!online) return toast('控制台离线，未清空会话绑定', 'err');
+  const saved = (state?.sessions || []).reduce((n, s) => n + (routingDescribeOf(groupOfSession(s), s.routing).length ? 1 : 0), 0);
+  const warn = saved ? `\n\n其中 ${saved} 个会话配了 Key / 槽位覆盖，这些配置会一并删除且不可恢复。` : '';
+  if (!await sessionConfirm('清空全部会话绑定', '所有协议组的对话将在下次请求时按策略重新分配渠道，包括 ZCode 按协议归组的流量。' + warn, saved ? '清空全部（含配置）' : '清空绑定')) return;
+  try { await api('/api/sessions', { method: 'DELETE' }); toast(saved ? `已清空会话绑定，并删除 ${saved} 个会话的 Key / 槽位配置` : '已清空会话绑定', 'ok'); refresh(); }
   catch (e) { toast('清空失败：' + e.message, 'err'); }
 }
 function gotoLogs(short) {
   document.querySelector('nav a[data-view="logs"]').click();
   $('f-session').value = short;
   loadLogs();
+}
+
+// ---------------- 会话 Key / 槽位覆盖 ----------------
+// 每个会话可单独指定渠道 Key、覆盖槽位落点(routing: {keys:{渠道id:Key id}, slots:{槽位:{provider,model?,key_id?}}})。
+// 覆盖挂在会话所属的协议组上:会话属于 claude 组就配 claude 组的渠道与槽位(服务端的
+// normalizeRouting 也按该组校验渠道与槽位名)。这里只搬运**已有 Key 的 ID**,不显示也不提交
+// 任何明文;渠道当前生效 Key 由「渠道」页管,本界面不动它。
+const SESSION_SLOT_NAMES = ['main', 'opus', 'sonnet', 'haiku', 'subagent'];
+// 与服务端 CODEX_SLOT_NAME_RE 同一套规则(小写字母/数字开头,后接小写字母、数字、连字符,最长 24)
+const SLOT_NAME_RE = /^[a-z0-9][a-z0-9-]{0,23}$/;
+let routingSession = null, routingDraft = null, routingRevision = null, routingDirty = false, routingSaving = false, routingTask = null, routingLoadSeq = 0, routingError = '', routingConflict = false;
+// 会话所属协议组＝这份覆盖的作用范围
+const routingGroup = () => (routingSession?.app === 'codex' ? 'codex' : 'claude');
+const groupOfSession = s => (s?.app === 'codex' ? 'codex' : 'claude');
+const sessionByIdentity = key => (state?.sessions || []).find(s => s.key === key) || null;
+const sessionById = short => (state?.sessions || []).find(s => s.short === short) || null;
+const routingEmpty = () => ({ keys: {}, slots: {} });
+
+// 服务端的 routingOf 会把无效引用**原样留着**(空串的 key_id、空 provider 的槽位都照收),
+// 好让请求报错、让控制台看见并修。所以这里也必须原样镜像:一旦丢掉,用户改别的条目时
+// 就会把它们一起冲掉——那是静默恢复继承,恰恰是这套覆盖最不该发生的事。
+// 丢弃只由用户的明确动作触发(选「继承/恢复继承」),不在这里做。
+function routingClone(routing) {
+  const out = routingEmpty();
+  for (const [pid, kid] of Object.entries((routing && routing.keys) || {})) {
+    if (typeof pid === 'string' && pid) out.keys[pid] = typeof kid === 'string' ? kid : '';
+  }
+  for (const [name, v] of Object.entries((routing && routing.slots) || {})) {
+    if (!name || !v || typeof v !== 'object') continue;
+    const e = { provider: typeof v.provider === 'string' ? v.provider : '' };
+    if (typeof v.model === 'string') e.model = v.model;
+    if (Object.hasOwn(v, 'key_id')) e.key_id = typeof v.key_id === 'string' ? v.key_id : '';
+    out.slots[name] = e;
+  }
+  return out;
+}
+// 提交用的载荷与草稿同形:空值**照样发出去**,不在这里做清理。
+// 服务端对 keys 只查"这把 Key 在不在"(空串查不到必拒),对 slots.key_id 只查 own() 不看内容,
+// 所以原样提交＝原样保留;反过来说,前端悄悄剔掉就等于替用户改了配置。
+function routingNormalize(draft) {
+  return routingClone(draft);
+}
+// 这条引用是不是"用户明确要它生效"的:空串/缺 provider 的条目服务端会拒绝,不该算数,
+// 但它们仍要留在草稿里(见上),只是得显式提示,并且清空确认时要点名。
+const routingEntryUsable = e => !!e && typeof e.provider === 'string' && !!e.provider;
+// 下面这些都要按"哪一组"来查渠道,所以 group 一律显式传入:会话列表里的概要与弹窗里的
+// 编辑器都可能同时存在,不能依赖 routingSession 这个全局。
+const routingProvidersOf = group => providers(group);
+const routingProviderOf = (group, pid) => routingProvidersOf(group).find(p => p.id === pid) || null;
+function keyLabelOf(group, pid, kid) {
+  const provider = routingProviderOf(group, pid);
+  const key = (provider?.keys || []).find(k => k.id === kid);
+  if (key) return `${key.label || key.id}（${key.id}）`;
+  return provider ? `已失效 Key（${kid}）` : `渠道已删除（${pid}）`;
+}
+function activeKeyOf(group, pid) {
+  const p = routingProviderOf(group, pid);
+  const ring = p?.keys || [];
+  return ring.find(k => k.id === p?.active_key) || ring[0] || null;
+}
+function routingSlotTextOf(group, v) {
+  if (v && !routingEntryUsable(v)) return '无效条目（未选渠道）· 保存会被拒';
+  if (!v || !v.provider) return '继承全局';
+  const p = routingProviderOf(group, v.provider);
+  return [p ? p.name : `渠道已删除（${v.provider}）`, v.model || '', v.key_id ? 'Key ' + keyLabelOf(group, v.provider, v.key_id) : ''].filter(Boolean).join(' / ');
+}
+// 失效引用要先摆出来:服务端会 400/503 拒掉,用户得知道是哪一条。
+function routingStaleOf(group, routing) {
+  const out = [];
+  for (const [pid, kid] of Object.entries((routing?.keys) || {})) {
+    const provider = routingProviderOf(group, pid), key = (provider?.keys || []).find(k => k.id === kid);
+    if (!provider) out.push(`Key 绑定指向不存在或不属于本组的渠道（${pid}）`);
+    else if (!kid) out.push(`${provider.name} 的 Key 绑定被指定为空`);
+    else if (!key) out.push(`${provider.name} 的 Key 已失效（${kid}）`);
+    else if (key.enabled === false) out.push(`${provider.name} 的 Key ${key.label || key.id} 已停用`);
+    else if (provider.enabled === false) out.push(`${provider.name} 已停用`);
+  }
+  for (const [name, v] of Object.entries((routing?.slots) || {})) {
+    const p = routingProviderOf(group, v.provider);
+    if (!p) {
+      out.push(routingEntryUsable(v) ? `槽位 ${name} 指向不存在或不属于本组的渠道（${v.provider}）` : `槽位 ${name} 没有选渠道`);
+      continue;
+    }
+    if (p.enabled === false) out.push(`槽位 ${name} 的渠道 ${p.name} 已停用`);
+    // key_id 只要 own 就算"这条槽位点了名":空串也是点名,服务端 own() 收下但查不到 Key,
+    // 保存必拒。所以不能用 if (v.key_id) 判——空串会被整个跳过,漏报。
+    if (Object.hasOwn(v, 'key_id')) {
+      if (!v.key_id) out.push(`槽位 ${name} 指定的 Key 被指定为空`);
+      else {
+        const k = (p.keys || []).find(x => x.id === v.key_id);
+        if (!k) out.push(`槽位 ${name} 指定的 Key 已失效（${v.key_id}）`);
+        else if (k.enabled === false) out.push(`槽位 ${name} 指定的 Key ${k.label || k.id} 已停用`);
+      }
+    }
+  }
+  if (group === 'claude') {
+    for (const name of Object.keys(routing?.slots || {})) if (!SESSION_SLOT_NAMES.includes(name)) out.push(`槽位 ${name} 不是 Claude 的固定槽位，服务端会拒绝`);
+  }
+  return out;
+}
+// 已保存的那份覆盖都有哪些条目,清空前逐条告诉用户会删掉什么。
+function routingDescribeOf(group, routing) {
+  const out = [];
+  for (const [pid, kid] of Object.entries((routing?.keys) || {})) out.push(`${routingProviderOf(group, pid)?.name || pid} → ${kid ? keyLabelOf(group, pid, kid) : '空 Key（无效）'}`);
+  for (const [name, v] of Object.entries((routing?.slots) || {})) out.push(`槽位 ${name} → ${routingSlotTextOf(group, v)}`);
+  return out;
+}
+function routingDiff(serverRouting) {
+  const group = routingGroup();
+  const a = routingClone(routingDraft), b = routingClone(serverRouting || {}), out = [];
+  for (const pid of new Set([...Object.keys(a.keys), ...Object.keys(b.keys)])) {
+    if ((a.keys[pid] || '') === (b.keys[pid] || '')) continue;
+    out.push(`${routingProviderOf(group, pid)?.name || pid} 的 Key：${b.keys[pid] ? keyLabelOf(group, pid, b.keys[pid]) : '继承渠道当前 Key'} → ${a.keys[pid] ? keyLabelOf(group, pid, a.keys[pid]) : '恢复继承'}`);
+  }
+  for (const name of new Set([...Object.keys(a.slots), ...Object.keys(b.slots)])) {
+    if (routingSlotTextOf(group, a.slots[name]) === routingSlotTextOf(group, b.slots[name])) continue;
+    out.push(`槽位 ${name}：${routingSlotTextOf(group, b.slots[name])} → ${routingSlotTextOf(group, a.slots[name])}`);
+  }
+  return out;
+}
+function renderRoutingIdent() {
+  const s = routingSession;
+  if (!s) return;
+  $('routing-short').textContent = s.short || '—';
+  $('routing-key').textContent = s.key || '—';
+  $('routing-label').textContent = s.label || '（该会话暂无对话名称）';
+  $('routing-app').textContent = `${GROUPS[routingGroup()]} · ${KIND_LABEL[s.kind] || s.kind || '身份来源未提供'}`;
+  $('routing-scope').textContent = `${GROUPS[routingGroup()]} 的渠道与槽位`;
+}
+const updateRoutingButtons = () => {
+  const locked = !online || !routingDraft || routingRevision == null || routingSaving;
+  $('routing-save').disabled = locked;
+  $('routing-clear').disabled = locked;
+  // 三扇门各自的前置条件不同:没读到草稿时也要能「重新读取」
+  $('routing-reload').disabled = !online || routingSaving;
+};
+function renderRoutingStatus() {
+  if (!routingSession) return;
+  const refs = routingStaleOf(routingGroup(), routingDraft);
+  $('routing-refs').classList.toggle('show', refs.length > 0);
+  $('routing-refs-list').innerHTML = refs.map(x => `<div class="rt-note warn">· ${esc(x)}</div>`).join('');
+  const conflict = routingConflict || (routingDirty && routingRevision !== (routingSession.routing_revision || ''));
+  $('routing-conflict').classList.toggle('show', conflict);
+  $('routing-conflict-list').innerHTML = conflict ? routingDiff(routingSession.routing).map(x => `<div class="rt-note">· ${esc(x)}</div>`).join('') : '';
+  $('routing-msg').textContent = routingError ? routingError
+    : conflict ? '服务端配置已被其他改动更新；草稿保留、没有提交。直接再保存仍会被拒（界面只按读到的版本写入）。核对差异后点「放弃草稿并重载」读到最新版本，再改一遍并保存。'
+      : routingDirty ? '有未保存的改动；后台自动刷新不会覆盖草稿。'
+        : routingRevision == null ? '尚未读取该会话的服务端配置。'
+          : routingHasInvalid(routingDraft) ? '草稿与上次读取一致；里面有无效引用（见上方清单），保存会被服务端拒绝，需要明确改选或移除。'
+            : '草稿与上次读取一致。';
+  updateRoutingButtons();
+}// 草稿的"未保存"参照物是上次读到的服务端那一份:改了又改回来就不该再算未保存。
+const routingDirtyNow = () => !routingDraft || routingRevision == null
+  || JSON.stringify(routingNormalize(routingDraft)) !== JSON.stringify(routingNormalize(routingSession?.routing || {}));
+// 服务端那份里有没有"本来就无效、用户没动过"的引用:有就不能写"草稿与上次读取一致"
+const routingHasInvalid = routing => {
+  const r = routingClone(routing || {});
+  return Object.values(r.keys).some(k => !k)
+    || Object.entries(r.slots).some(([, v]) => !routingEntryUsable(v) || (Object.hasOwn(v, 'key_id') && !v.key_id));
+};
+const routingTouch = () => { routingDirty = routingDirtyNow(); routingConflict = false; routingError = ''; renderRoutingStatus(); };
+// 重绘后把焦点还给刚操作的那个控件(优先 id):换渠道要重画模型/Key 下拉,不该把光标丢回页面顶部。
+function rerenderRouting(focusId) {
+  renderRoutingEditor();
+  const el = focusId && document.getElementById(focusId);
+  if (el && el.focus) el.focus();
+}
+// has=false 是"没有这条绑定"(继承);has=true 且值为空串是"绑了但指定为空",
+// 服务端存着它并会拒绝保存,两者不能混成同一个下拉值。
+const routeKeyOptions = (pid, has, sel) => {
+  const p = routingProviderOf(routingGroup(), pid), ring = p?.keys || [];
+  const missing = has && !!sel && !ring.some(k => k.id === sel);
+  const blank = has && !sel;
+  return `<option value=""${has ? '' : ' selected'}>继承渠道当前 Key</option>`
+    + ring.map(k => `<option value="${esc(k.id)}"${k.enabled === false ? ' disabled' : ''}${k.id === sel ? ' selected' : ''}>${esc(k.label || k.id)}（${esc(k.id)}）${k.enabled === false ? ' · 已停用' : ''}</option>`).join('')
+    + (blank ? '<option value="" disabled selected>已指定为空 Key · 保存会被拒，请改选或恢复继承</option>' : '')
+    + (missing ? `<option value="${esc(sel)}" disabled selected>已失效 Key（${esc(sel)}）· 保留原选择</option>` : '');
+};
+// pid 只在"渠道已不在本组"时用来定位草稿里的那条绑定(p 为 null,拿不到 p.id)。
+// 少了它,行内的下拉与「恢复继承」按钮就没有可用的键,那条失效绑定永远删不掉。
+function routingKeyRow(p, has, sel, pid) {
+  const group = routingGroup();
+  const ring = p?.keys || [], active = p ? activeKeyOf(group, p.id) : null;
+  const rowId = p ? p.id : (pid || '');
+  const missing = has && !!sel && !ring.some(k => k.id === sel);
+  const blank = has && !sel;
+  const note = !p ? '这个渠道已不在本协议组里，保存会被服务端拒绝；请恢复继承（移除这条绑定）。'
+    : !p.enabled ? '该渠道已停用，指定 Key 也不会让这个会话恢复。'
+      : blank ? '这条绑定指定了空 Key，服务端会拒绝保存；请改选一把 Key，或恢复继承删掉它。'
+        : missing ? '原指定的 Key 已不存在，选择仍保留；请明确改选一把可用 Key，或恢复继承，不会自动替换。'
+          : has ? '显式指定的 Key 只服务该会话：Key 缺失或被停用时请求直接失败，不会降级用其他 Key 或池内渠道。'
+            : active ? `继承渠道当前生效账号：${active.label}（${active.id}）${active.enabled === false ? ' —— 该账号当前已停用，继承过来同样会失败。' : ''}`
+              : '继承渠道当前生效账号；该渠道当前没有可用 Key。';
+  const id = rowId;
+  return `<div class="rt-row">
+    <div class="rt-name">${esc(p ? p.name : '渠道已删除')}<span class="mono">${esc(pid || '')}</span>${!p ? '<span class="badge drift">不在本组</span>' : p.enabled ? '' : '<span class="badge off">停用</span>'}${p && !ring.length ? '<span class="badge off">无 Key</span>' : ''}</div>
+    <label class="field">该会话在此渠道使用的 Key<select id="rt-key-${esc(id)}" onchange="routingSetKey(${handlerArg(id)},this.value)" ${online && p ? '' : 'disabled'}>${p ? routeKeyOptions(id, has, sel) : `<option value="${esc(sel ?? '')}" selected>已失效 Key（${esc(sel ?? '')}）· 保留原选择</option>`}</select></label>
+    <div class="rt-note${(!p || !p.enabled || missing || blank || (!has && active?.enabled === false)) ? ' warn' : ''}">${esc(note)}</div>
+    ${!p ? `<button class="small danger" type="button" onclick="routingSetKey(${handlerArg(id)},'')">恢复继承</button>` : ''}
+  </div>`;
+}
+// 渠道行 = 本组现有的每个渠道 + 草稿里指向已不在本组的渠道的那些绑定(后者也得能删掉)
+function routingKeyRows() {
+  const group = routingGroup(), ps = routingProvidersOf(group);
+  const rows = ps.map(p => routingKeyRow(p, Object.hasOwn(routingDraft.keys, p.id), routingDraft.keys[p.id]));
+  for (const pid of Object.keys(routingDraft.keys)) {
+    if (!ps.some(p => p.id === pid)) rows.push(routingKeyRow(null, true, routingDraft.keys[pid], pid));
+    // 「恢复继承」走 routingSetKey(pid,'')＝删掉这条绑定(routingKindOf 认不出渠道即判 remove),
+    // 不是把值改成空串留在草稿里。
+  }
+  return rows.join('') || '<div class="rt-note">该协议组还没有渠道。</div>';
+}
+function routingSlotRow(name) {
+  const group = routingGroup();
+  const e = routingDraft.slots[name] || null;
+  const ps = routingProvidersOf(group);
+  const p = e ? routingProviderOf(group, e.provider) : null;
+  const ghost = !!e && !p;
+  // 空 provider 的槽位:服务端照样存着,界面也照样摆出来,别让它看起来像"没配"
+  const empty = !!e && !routingEntryUsable(e);
+  const providerOptions = ['<option value="">继承全局槽位</option>']
+    .concat(ps.map(x => `<option value="${esc(x.id)}"${x.id === e?.provider ? ' selected' : ''}>${esc(x.name)}${x.enabled ? '' : '（停用）'}</option>`))
+    .concat(ghost && !empty ? [`<option value="${esc(e.provider)}" selected>⚠ 渠道已删除（${esc(e.provider)}）</option>`] : []).join('');
+  // 落点模型留空＝用所选渠道的默认模型(codex 取渠道 model,claude 取模型列表第一项),
+  // 不是"继承全局槽位那个模型"——本会话槽位一旦覆盖,就不再看全局槽位表了。
+  const known = [...new Set([...(p?.models || []), ...(group === 'codex' && p?.model ? [p.model] : [])])];
+  const defaultModel = group === 'codex' ? p?.model : (p?.models || [])[0];
+  const modelOptions = [`<option value="">渠道默认模型${defaultModel ? '（' + esc(defaultModel) + '）' : '（该渠道未登记模型）'}</option>`]
+    .concat(known.map(m => `<option value="${esc(m)}"${m === e?.model ? ' selected' : ''}>${esc(m)}</option>`))
+    .concat(e?.model && !known.includes(e.model) ? [`<option value="${esc(e.model)}" selected>${esc(e.model)}（渠道未登记）</option>`] : []).join('');
+  const ring = p?.keys || [];
+  const keyMissing = !!e?.key_id && !ring.some(k => k.id === e.key_id);
+  const keyEmpty = !!e && Object.hasOwn(e, 'key_id') && !e.key_id;
+  const keyOptions = ['<option value="">继承本会话该渠道的 Key</option>']
+    .concat(ring.map(k => `<option value="${esc(k.id)}"${k.enabled === false ? ' disabled' : ''}${k.id === e?.key_id ? ' selected' : ''}>${esc(k.label || k.id)}（${esc(k.id)}）${k.enabled === false ? ' · 已停用' : ''}</option>`))
+    .concat(keyEmpty ? [`<option value="" disabled selected>已指定为空 Key（${esc(e.key_id)}）· 保存会被拒，请改选或清掉</option>`] : [])
+    .concat(keyMissing ? [`<option value="${esc(e.key_id)}" disabled selected>已失效 Key（${esc(e.key_id)}）· 保留原选择</option>`] : []).join('');
+  const note = !e ? '留空：该槽位继续按全局槽位表分发。'
+    : empty ? '这条槽位没有选渠道，服务端会拒绝保存；请选一个渠道，或点「恢复继承」删掉它。'
+      : ghost ? '渠道已删除或不属于本会话的协议组，保存会被服务端拒绝；请改选渠道或恢复继承。'
+        : keyEmpty ? '这条槽位指定了空 Key，服务端会拒绝保存；请改选一把 Key，或清掉这条指定。'
+          : `覆盖全局槽位。取 Key 顺序：本槽位指定 → 本会话该渠道 Key → 渠道当前 Key${p?.enabled === false ? '（该渠道已停用，覆盖要等它启用才可用）' : ''}。`;
+  return `<div class="rt-row">
+    <div class="rt-name">${esc(slotLabelOf(name))}<span class="mono">${esc(name)}</span>${empty ? '<span class="badge off">无效条目</span>' : ghost ? '<span class="badge drift">渠道已失效</span>' : e ? '<span class="badge info">已覆盖</span>' : ''}</div>
+    <div class="rt-line">
+      <label class="field">槽位渠道<select id="rt-slot-${esc(name)}-provider" onchange="routingSetSlotProvider(${handlerArg(name)},this.value)" ${online ? '' : 'disabled'}>${providerOptions}</select></label>
+      <label class="field">落点模型<select id="rt-slot-${esc(name)}-model" onchange="routingSetSlotModel(${handlerArg(name)},this.value)" ${(!e || ghost || !online) ? 'disabled' : ''}>${modelOptions}</select></label>
+      <label class="field">指定 Key<select id="rt-slot-${esc(name)}-key" onchange="routingSetSlotKey(${handlerArg(name)},this.value)" ${(!e || ghost || !online) ? 'disabled' : ''}>${keyOptions}</select></label>
+      ${e ? `<button class="small danger" type="button" onclick="routingRemoveSlot(${handlerArg(name)})">恢复继承</button>` : ''}
+    </div>
+    <div class="rt-note${(ghost || empty || keyMissing || keyEmpty) ? ' warn' : ''}">${esc(note)}</div>
+  </div>`;
+}
+function slotLabelOf(name) { return routingGroup() === 'claude' ? (SLOT_LABELS[name] || name) : `槽位 ${name}`; }
+// Claude 是固定五槽;Codex 槽名自拟,所以只列槽位表里登记过的,外加草稿里已有的名字
+// (槽位被删掉后,那条约覆盖还要留在界面上等用户自己处理)。不硬编一个 Codex 的 main,
+// 那种槽名没有任何请求会映射到,摆出来只会让人以为覆盖生效了。
+function routingSlotNames() {
+  const base = routingGroup() === 'claude' ? SESSION_SLOT_NAMES.slice() : ((state?.slots?.codex) || []).map(s => s.name);
+  return [...base, ...Object.keys(routingDraft?.slots || {}).filter(n => !base.includes(n))];
+}
+function renderRoutingEditor() {
+  const box = $('routing-body');
+  if (!routingDraft) { box.innerHTML = ''; return; }
+  const group = routingGroup();
+  const keys = routingKeyRows();
+  const slots = routingSlotNames().map(routingSlotRow).join('') || '<div class="rt-note">该协议组还没有槽位。</div>';
+  box.innerHTML = `<div class="rt-group"><h4>${esc(GROUPS[group])}</h4>
+    <p>渠道 Key：默认继承渠道当前生效账号；要指定就选一把已有 Key。这里只保存引用，不显示也不存放明文，也不会切换渠道当前账号。</p>
+    <div class="rt-list">${keys}</div>
+    <p>槽位落点：留空表示继续用全局槽位表；填了渠道的槽位才覆盖本会话。</p>
+    <div class="rt-list">${slots}</div>
+    ${group === 'codex' ? `<div class="rt-line" style="margin-top:10px">
+      <label class="field">新增槽位覆盖<input id="rt-new-slot" placeholder="如 worker（小写字母/数字/连字符）" autocomplete="off" spellcheck="false"></label>
+      <button class="small" type="button" onclick="routingAddSlot()" ${online ? '' : 'disabled'}>＋ 添加槽位覆盖</button>
+    </div>` : ''}
+  </div>`;
+}
+function routingSetKey(pid, kid) {
+  if (!routingDraft) return;
+  if (kid) routingDraft.keys[pid] = kid; else delete routingDraft.keys[pid];
+  routingTouch();
+}
+function routingSetSlotProvider(name, pid) {
+  if (!routingDraft) return;
+  // 换渠道就把模型和 Key 一起清掉:它们属于上一个渠道,留着就是指向别家渠道的脏值
+  if (!pid) delete routingDraft.slots[name];
+  else routingDraft.slots[name] = { provider: pid };
+  routingTouch(); rerenderRouting(`rt-slot-${name}-provider`);
+}
+function routingSetSlotModel(name, model) {
+  const e = routingDraft?.slots?.[name];
+  if (!e) return;
+  if (model) e.model = model; else delete e.model;
+  routingTouch();
+}
+function routingSetSlotKey(name, kid) {
+  const e = routingDraft?.slots?.[name];
+  if (!e) return;
+  if (kid) e.key_id = kid; else delete e.key_id;
+  routingTouch();
+}
+function routingRemoveSlot(name) {
+  if (!routingDraft?.slots?.[name]) return;
+  delete routingDraft.slots[name];
+  routingTouch(); renderRoutingEditor();
+}
+function routingAddSlot() {
+  if (!routingDraft) return;
+  const raw = ($('rt-new-slot').value || '').trim().toLowerCase();
+  if (!SLOT_NAME_RE.test(raw)) return toast('槽位名需以小写字母或数字开头，只含小写字母、数字、连字符，最长 24 位', 'err');
+  if (routingDraft.slots[raw]) return toast(`槽位 ${raw} 已有覆盖，直接在上面改`, 'err');
+  routingDraft.slots[raw] = { provider: '' };
+  routingTouch(); renderRoutingEditor();
+}
+function routingGate(action, { needDraft = true } = {}) {
+  if (!routingSession) return `未选择会话，不能${action}。`;
+  if (!online) return `控制台离线，未${action}会话配置。`;
+  if (routingSaving) return '正在保存该会话配置，请稍候。';
+  if (needDraft && (!routingDraft || routingRevision == null)) return `尚未读到该会话的服务端配置，不能${action}；请先重新读取。`;
+  return '';
+}
+// 身份一律用**完整会话 key**:短 id 只有 8 位,两个会话撞同一个短 id 时,
+// 按 short 比对的"这次响应还属于当前会话吗"会判错,把 A 的配置画到 B 上。
+// full 之外再带一个读取轮次:关掉 A 立刻打开 B 时,A 那次 GET 回来得晚,
+// 靠 full 已经拦不住(全局的 routingTask 还挂着,连 B 的加载都会被它顶掉)。
+function routingIdentityOk(full, seq) {
+  return !!routingSession && routingSession.key === full && routingLoadSeq === seq;
+}
+async function loadRouting() {
+  if (!routingSession) return;
+  const full = routingSession.key, seq = ++routingLoadSeq;
+  updateRoutingButtons();
+  const task = (async () => {
+    try {
+      const res = await api('/api/sessions/' + encodeURIComponent(full) + '/routing');
+      if (!routingIdentityOk(full, seq)) return; // 期间换了会话/重读了,这次结果作废
+      if (!res || res.routing == null || res.revision == null || typeof res.routing !== 'object' || Array.isArray(res.routing))
+        throw new Error('响应缺少完整的 routing/revision 字段');
+      routingDraft = routingClone(res.routing); routingRevision = res.revision; routingDirty = false; routingError = '';
+      renderRoutingEditor(); renderRoutingStatus();
+    } catch (e) {
+      if (!routingIdentityOk(full, seq)) return;
+      routingDraft = null; routingRevision = null;
+      routingError = `读取该会话覆盖配置失败：${e.message}。没有改动任何配置；可按「放弃草稿并重载」重试。`;
+      renderRoutingEditor(); renderRoutingStatus();
+    } finally {
+      if (routingTask === task) routingTask = null; // 只清自己那次,别把后开的那次抹掉
+      updateRoutingButtons();
+    }
+  })();
+  routingTask = task;
+  return task;
+}
+// 按钮传的是完整 key;短 id 只在缺完整 key 时兜底(旧调用点/旧测试)
+function openRouting(identity) {
+  if (activeDialog) return toast('请先关闭当前弹窗');
+  if (!state) return toast('状态尚未就绪，请稍后重试', 'err');
+  if (!online) return toast('控制台离线，未读取会话配置', 'err');
+  const s = sessionByIdentity(identity) || sessionById(identity);
+  if (!s) return toast('该会话已不在当前列表，请刷新后重试', 'err');
+  routingSession = s; routingDraft = null; routingRevision = null; routingDirty = false; routingError = ''; routingConflict = false;
+  renderRoutingIdent(); renderRoutingEditor(); renderRoutingStatus();
+  $('routing-msg').textContent = '正在读取该会话的覆盖配置…';
+  showDialog('routing-mask', 'routing-close');
+  loadRouting();
+}
+async function closeRoutingModal() {
+  if (activeDialog?.id !== 'routing-mask') return;
+  if (routingSaving) return toast('正在保存该会话配置，请稍候');
+  // 关掉弹窗＝放弃草稿,所以有未保存改动时必须问一次,别让它随手一点就没了
+  if (routingDirty && !await routingAsk('关闭并丢弃未保存的会话配置', '这个对话的 Key / 槽位改动还没保存，关闭后会丢弃；保存过的服务端配置不受影响。', '放弃并关闭')) return;
+  routingSession = null; routingDraft = null; routingRevision = null; routingDirty = false; routingError = ''; routingConflict = false;
+  routingLoadSeq++; routingTask = null;
+  hideDialog();
+}
+// 确认框是独占的:要弹它得先把本弹窗收起来,确认完再放回来,草稿留在原处。
+// 会话页的解绑/清空也走这里——它们可能在本弹窗开着时被点到,而 askConfirm 在那种情况下
+// 会静默返回 false(点了「解绑」什么都不发生、也没有提示)。
+async function routingAsk(title, message, action) {
+  if (routingSaving) { toast('正在保存该会话配置，请稍候'); return false; }
+  hideDialog();
+  const ok = await askConfirm(title, message, action);
+  if (routingSession && !activeDialog) showDialog('routing-mask', 'routing-close');
+  return ok;
+}
+async function reloadRouting() {
+  const gate = routingGate('重新读取', { needDraft: false }); if (gate) return toast(gate, 'err');
+  if (routingDirty && !await routingAsk('放弃未保存的会话配置草稿', '重新读取会丢弃当前草稿，回到服务端已保存的那一版。', '放弃草稿')) return;
+  routingDraft = null; routingRevision = null; routingError = ''; routingConflict = false;
+  renderRoutingEditor(); updateRoutingButtons();
+  $('routing-msg').textContent = '正在重新读取该会话的覆盖配置…';
+  await loadRouting();
+}
+async function saveRouting() {
+  const gate = routingGate('保存'); if (gate) return toast(gate, 'err');
+  await submitRouting('已保存该会话的 Key / 槽位配置；对该会话后续新请求生效');
+}
+async function clearRouting() {
+  const gate = routingGate('清空'); if (gate) return toast(gate, 'err');
+  const stored = routingDescribeOf(routingGroup(), routingSession.routing);
+  const listed = stored.length ? '\n\n将删除：\n· ' + stored.slice(0, 8).join('\n· ') + (stored.length > 8 ? `\n· 其余 ${stored.length - 8} 项` : '') : '\n\n该会话在服务端本来就没有覆盖项。';
+  const draftNote = routingDirty ? '\n\n当前草稿里未保存的改动也会一并丢弃。' : '';
+  if (!await routingAsk('清空该会话的 Key / 槽位配置', '保存后这个对话回到「继承全局槽位 + 渠道当前 Key」；其他会话和渠道设置不受影响。' + listed + draftNote, '清空并保存')) return;
+  await submitRouting('已清空该会话的 Key / 槽位配置', routingEmpty());
+}
+async function submitRouting(okMsg, forcedDraft) {
+  const identity = routingSession.key, rev = routingRevision;
+  const payload = routingNormalize(forcedDraft || routingDraft);
+  // 这一趟发出去的和草稿未必是同一份(清空是拿空映射顶掉草稿,并不改写草稿)。
+  // 所以"提交期间有没有新编辑"要拿**发起保存那一刻的草稿**当参照物:
+  // 拿发出去的载荷比,清空会把清空前的旧草稿当成用户新改的、重新挂成未保存,清空等于没清。
+  const draftAtStart = JSON.stringify(routingNormalize(routingDraft));
+  routingConflict = false; routingError = ''; routingSaving = true; updateRoutingButtons();
+  try {
+    const res = await api('/api/sessions/' + encodeURIComponent(identity) + '/routing', { method: 'PUT', body: JSON.stringify({ routing: payload, expected_revision: rev }) });
+    if (!routingSession || routingSession.key !== identity) return;
+    const committed = res?.routing != null ? routingClone(res.routing) : payload;
+    const savedRev = res?.revision != null ? res.revision : rev;
+    // 提交期间用户又改了草稿:那份改动没被这次请求带上,不能标记成已保存。
+    // 只跟"发起保存那一刻的草稿"比——不能跟发出去的载荷比,也不能跟 committed 比:
+    // 清空是拿空映射顶掉草稿,载荷与 committed 都是空的,拿它们当参照物会把清空前的
+    // 旧草稿判成"用户的新编辑",于是重新挂回未保存,清空等于没清。
+    const editedDuring = JSON.stringify(routingNormalize(routingDraft)) !== draftAtStart;
+    routingRevision = savedRev; routingDirty = editedDuring;
+    if (!editedDuring) routingDraft = routingClone(committed);
+    if (routingSession) { routingSession.routing = committed; routingSession.routing_revision = savedRev; }
+    renderRoutingEditor(); renderRoutingStatus();
+    refresh(); renderSessions();
+    toast(okMsg + (editedDuring ? '；保存响应期间的新改动仍在草稿里，需要再保存一次。' : ''), editedDuring ? 'warn' : 'ok');
+  } catch (e) {
+    if (!routingSession || routingSession.key !== identity) return;
+    const msg = String(e.message || '未知错误');
+    // 接口把 404/409 也渲染成纯文本(没有状态码可判),只能按文案认。
+    // '不存在' 不能泛用:400 的 Key/渠道引用错误也是「所选 Key 不存在…」,那可不是会话没了。
+    routingConflict = /已变化|重新载入/.test(msg);
+    routingError = routingConflict ? `服务端版本已变化（${msg}）。草稿保留、没有提交；界面只按读到的那个版本写入,不会拿新版本强写,所以直接再点保存还会被拒。要覆盖服务端那一版,请先「放弃草稿并重载」读到最新版本,再重新改一遍并保存；只想丢掉本地改动,同样点它。`
+      : /会话不存在/.test(msg) ? `服务端已找不到该会话（${msg}）。可能是会话被空闲回收、清空或解绑了；草稿仍留在界面上，但已无法提交。`
+        : `保存失败：${msg}。草稿保留，未写入服务端。`;
+    renderRoutingStatus();
+    toast(routingConflict ? `会话配置版本已变化，草稿未提交：${msg}` : '保存失败：' + msg, 'err');
+    refresh();
+  } finally { routingSaving = false; updateRoutingButtons(); }
+}
+// 轮询把服务端那份带回来:会话没了就收摊;还在就把版本/身份对齐(revision 变了由冲突条提示,绝不静默覆盖草稿)。
+function reconcileRouting() {
+  if (!routingSession) return;
+  const s = (state?.sessions || []).find(x => x.key === routingSession.key);
+  if (!s) {
+    const wasOpen = activeDialog?.id === 'routing-mask';
+    routingSession = null; routingDraft = null; routingRevision = null; routingDirty = false; routingError = ''; routingConflict = false;
+    if (wasOpen) { hideDialog(); toast('该会话已不在列表里（可能被清空或解绑），配置弹窗已关闭、未提交任何改动。', 'err'); }
+    return;
+  }
+  routingSession = s;
+  if (!routingSaving) renderRoutingIdent();
+  renderRoutingStatus();
+}
+// 列表里的概要:有几项覆盖、有没有失效引用。只读 state,不发请求。
+function routingCell(s) {
+  const group = groupOfSession(s);
+  const r = s.routing || {}, items = [], stale = routingStaleOf(group, r);
+  for (const [pid, kid] of Object.entries(r.keys || {})) items.push(`Key ${keyLabelOf(group, pid, kid)}`);
+  for (const [name, v] of Object.entries(r.slots || {})) items.push(`槽位 ${name} → ${routingSlotTextOf(group, v)}`);
+  return `<span class="routes-cell" data-session-routing="${esc(s.short)}">
+    <span class="sum">${items.length ? items.length + ' 项覆盖' : '继承全局'}</span>
+    ${items.slice(0, 2).map(x => `<span class="sub">· ${esc(x)}</span>`).join('')}
+    ${items.length > 2 ? `<span class="sub">· 其余 ${items.length - 2} 项</span>` : ''}
+    ${stale.length ? `<span class="sub" style="color:var(--warn)">⚠ ${stale.length} 项引用已失效</span>` : ''}</span>`;
 }
 
 // ---------------- 日志 ----------------

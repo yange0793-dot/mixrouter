@@ -16,6 +16,7 @@ const { baseFromBackupName } = require('./lib/backup/naming');
 const backupView = require('./lib/cli/backup-view');
 const { runRestoreCmd } = require('./lib/cli/restore');
 const { runLogs } = require('./lib/cli/logs');
+const { runSessions } = require('./lib/cli/sessions');
 const { EXPLAIN_USAGE, BACKUPS_USAGE, SPLIT_USAGE, ROUTE_USAGE, MAIN_USAGE } = require('./lib/cli/usage');
 
 const ROOT = __dirname;
@@ -340,6 +341,14 @@ async function sessions() {
     console.log('\n冷却中的渠道:');
     for (const c of s.cooldowns) console.log(`  ${c.name}  还有 ${Math.max(0, Math.round((c.until - Date.now()) / 1000))} 秒`);
   }
+  // 上面两列只有**短 id**(便于和客户端显示的会话号对上),而覆盖子命令要的是**完整会话键**。
+  // 所以把每一条的完整键都列出来 —— 包括还没配覆盖的新会话:第一次 set-key 用的就是它,
+  // 只列"已覆盖"的那些等于新会话永远拿不到可用的键。
+  console.log('\n完整会话键(覆盖子命令用这个,不是上面的短 id):');
+  for (const x of list) {
+    const marked = x.routing && (Object.keys(x.routing.keys || {}).length || Object.keys(x.routing.slots || {}).length);
+    console.log(`  ${marked ? '*' : ' '} ${x.key}`);
+  }
 }
 // 把客户端切到路由模式(此后流量按路由规则分发);--slots 同时按槽位表写 Claude 槽位 env
 async function route(app, wire = 'anthropic', withSlots = false) {
@@ -572,7 +581,49 @@ else if (cmd === 'stop') stop();
 else if (cmd === 'restart') { const pid = getPid(); if (pid && alive(pid)) stop(); setTimeout(start, 600); }
 else if (cmd === 'status') status();
 else if (cmd === 'ls') ls();
-else if (cmd === 'sessions' || cmd === 'sess') sessions();
+// sessions 无参数时仍是原来的活跃对话列表(api 走 /api/state);带了子命令才转给会话覆盖那套读写。
+else if (cmd === 'sessions' || cmd === 'sess') {
+  const rest = process.argv.slice(3);
+  if (!rest.length) sessions();
+  else runSessions(rest, {
+    // 会话覆盖要读 404/409/400 的错误体来分型,apiPost 会把它们压成一句 Error.message,
+    // 所以这里给它一个带回状态码与原始体的通道;路径与超时由调用方给,本函数只负责发。
+    //
+    // 三条收尾都必须做,少一条就会挂住或报错报错原因:
+    //   · 响应体只在**收完整**时才解析 — 半截 JSON 解出来的是 {} 而不是"没收到",
+    //     会把一次中断报成"字段不完整",把人引去做错的排查。
+    //   · res 的 error/aborted(服务端中途断流)以前没人接:Promise 永远不落,命令就那么挂着。
+    //   · 超时由调用方传(sessions.js 的 REQUEST_TIMEOUT_MS),这里只负责在到点时放弃并销毁请求。
+    request: (method, p, body, timeoutMs) => new Promise((ok, bad) => {
+      const data = body === undefined ? '' : JSON.stringify(body);
+      let settled = false;
+      let timer = null;
+      const done = (error, value) => {
+        if (settled) return;
+        settled = true;
+        if (timer) clearTimeout(timer);
+        if (error) bad(error); else ok(value);
+      };
+      const req = http.request({ hostname: '127.0.0.1', port: Number(UI_PORT), path: p, method,
+        headers: { 'Content-Type': 'application/json', 'Content-Length': Buffer.byteLength(data) } }, r => {
+        let s = '';
+        r.on('data', c => s += c);
+        r.on('aborted', () => done(new Error('控制台在收完响应前中断了连接')));
+        r.on('error', e => done(new Error(`读取控制台响应失败:${(e && e.message) || e}`)));
+        r.on('end', () => {
+          if (!r.complete) return done(new Error('控制台响应被截断'));
+          let parsed = {};
+          try { parsed = JSON.parse(s); } catch {}   // 非 JSON 体按空对象走,由状态码分型
+          done(null, { status: r.statusCode, data: parsed });
+        });
+      });
+      req.on('error', e => done(e));
+      req.end(data);
+      if (Number.isFinite(timeoutMs) && timeoutMs > 0)
+        timer = setTimeout(() => { req.destroy(); done(new Error(`等待控制台响应超过 ${timeoutMs}ms`)); }, timeoutMs);
+    }),
+  }).then(code => { process.exitCode = code; });
+}
 else if (cmd === 'slots') slotsCmd();
 else if (cmd === 'explain') explainCmd(process.argv.slice(3));
 else if (cmd === 'backups') runBackupsCmd(process.argv.slice(3));

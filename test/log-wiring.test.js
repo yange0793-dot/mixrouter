@@ -54,7 +54,7 @@ const ask = (model, extra = {}) => raw(proxyPort, 'POST', '/v1/messages',
 // think / reasoning / tools_dropped 是**条件写入**(mixrouter.js 的 `if (dropped)` 与 `if (conv)`),
 // 本文件的用例都不触发那两个分支,所以它们不在**运行时**出现 —— 但它们是**活字段**,
 // 下面"白名单外字段会被静默丢弃"那条源码级断言才是它们的主场。
-const RUNTIME_FIELDS = ['app', 'attempts', 'cache_read', 'effort', 'err', 'err_class', 'failover', 'in', 'kind', 'model_in',
+const RUNTIME_FIELDS = ['app', 'attempts', 'cache_read', 'effort', 'err', 'err_class', 'failover', 'in', 'key_id', 'key_source', 'kind', 'model_in',
   'model_out', 'ms', 'out', 'pool', 'provider', 'rule', 'session', 'session_kind', 'slot', 'status', 'sticky',
   'strategy', 'stream', 'ts', 'wire'].sort();
 const keysOf = o => Object.keys(o).sort();

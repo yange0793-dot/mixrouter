@@ -236,6 +236,33 @@ test('preview API 保留诊断字段,但凭据与请求正文不回显', async (
   assert.equal(upstreamHits, 0);
 });
 
+test('会话覆盖预览使用相同槽位解析和固定 Key，过期配置保留且不改变状态', async () => {
+  mod._state.slotMap = { claude: { opus: { provider: 'a', model: 'global-model' } }, codex: {} };
+  const routing = { keys: { outside: 'key' }, slots: { opus: { provider: 'outside', model: 'session-model' } } };
+  mod._state.sessions = new Map([['cc:configured', { app: 'claude', lastUsed: 0, routing }]]);
+  const before = JSON.stringify([...mod._state.sessions]);
+  const r = await post({ app: 'claude', model: 'mixr-opus', context: { session: 'cc:configured' } });
+  assert.equal(r.status, 200, r.text);
+  assert.equal(r.json.matched.slot, 'opus');
+  assert.equal(r.json.selection.predicted.providerId, 'outside');
+  assert.equal(r.json.selection.predicted.model, 'session-model');
+  assert.equal(r.json.selection.key_id, 'key');
+  assert.equal(r.json.selection.key_pinned, true);
+  assert.equal(r.text.includes('FAKE-KEY-SECRET'), false);
+  assert.equal(JSON.stringify([...mod._state.sessions]), before);
+  assert.equal(upstreamHits, 0);
+});
+
+test('会话固定 Key 失效时预览拒绝而非回退默认账号', async () => {
+  mod._state.slotMap = { claude: { opus: { provider: 'a', model: 'global-model' } }, codex: {} };
+  mod._state.sessions = new Map([['cc:configured', { app: 'claude', lastUsed: Date.now(),
+    routing: { keys: { a: 'deleted' }, slots: {} } }]]);
+  const r = await post({ app: 'claude', model: 'mixr-opus', context: { session: 'cc:configured' } });
+  assert.equal(r.status, 503, r.text);
+  assert.equal(r.json.error.code, 'provider_key_unavailable_error');
+  assert.equal(upstreamHits, 0);
+});
+
 // ---------------------------------------------------------------------------
 // 钉定 + kind:'chat/completions':钉定分支**不重跑** kind 过滤。
 //

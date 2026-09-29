@@ -115,7 +115,7 @@ test('白名单与 mixrouter.js 的 entry 字段实际集合双向相等', () =>
   const extra = LOG_FIELDS.filter(f => !used.has(f)).sort();
   assert.deepEqual(missing, [], `白名单漏了源码里实际使用的字段: ${missing.join(', ')}`);
   assert.deepEqual(extra, [], `白名单里有源码根本没用的字段: ${extra.join(', ')}`);
-  assert.equal(LOG_FIELDS.length, 28);
+  assert.equal(LOG_FIELDS.length, 30);
   // 先建后挂的三个字段只能靠赋值扫出来(不在字面量里),这里单独钉住扫描有效性
   for (const f of ['think', 'reasoning', 'tools_dropped', 'effort']) {
     assert.ok(assigned.has(f), `${f} 应由赋值扫描命中(它是先建后挂的)`);
