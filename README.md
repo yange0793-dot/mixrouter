@@ -945,6 +945,21 @@ require 之后再改不生效。
   (本分支 `fix/upstream-lifecycle-health`,未发版)
 - [x] **v3.5 主链 + 子代理双路** — `/api/claude/split` 与 `mixctl split`:主链四槽统一绑定、
   子代理独立换来源且不影响主链与客户端配置;两路各用各的 Key;`MIXR_UPSTREAM_PROXY` 出站 CONNECT 隧道
+- [x] **v3.6.0**(2026-10-07 发版)—— 把 2026-09-19~30 之间**压在 main 上但一直没有版本号**的一整批
+  改动正式收口,外加本版新增:
+  - **备份与还原**:`mixctl backups`(清点/`--diff` 逐份差异预览)、`mixctl restore`(默认只预览,
+    `--yes` 才写,恢复前另存安全备份);备份池轮换在删除**发生之前**预警,三扇切换门与三条渠道库
+    写路径都把预警随响应体带回面板
+  - **落盘一致性**:三条写路径统一成"先落盘、成功了再提交内存"(此前落盘失败会回 500 而内存已改,
+    而读内存的正是转发);原子写收敛到 `lib/atomic-write.js`
+  - **按会话的独立 Key 与模型槽位**覆盖(`/api/sessions/:key/routing`)
+  - **历史日志查询**:`/api/logs` 与 `/api/stats` 支持 `--history` 游标分页,磁盘范围与会话内存窗口显式区分
+  - **OpenAI 双协议桥接**、日志轮转(UTC 日界 / 5MiB,可选 gzip)、`/api/metrics` Prometheus 端点
+  - **运行期日志清理(本版新增)** —— `responses` 归档目录与 `launchd.log` 此前**没人管**
+    (实测积到 4400+ 个目录 / 1.0GB 且仍在增长),新增 `mixctl gc` 与服务内定时清理,
+    默认保留 2 天;详见「运行期日志清理」一节
+  - **代码收敛**:两条协议翻译线的同构分支合成一处表驱动、游标错误码映射归位到抛出它的模块、
+    渠道库回包尾巴收成一个 helper
 - [x] **v3.3+ Claude 组渠道走 Chat Completions**(原列为「反向补齐」,已实现,详见
   「Claude 组渠道走 Responses」一节):渠道标 `wire_api: chat` 时由 `lib/wire-chat.js`
   进程内把 Anthropic 请求翻成 chat、响应/SSE 翻回来,消费方不必再挂本地转换代理

@@ -83,7 +83,7 @@ const { backupFile } = require('./lib/config-backup');
 const { testProvider } = require('./lib/provider-test');
 const codexToml = require('./lib/codex-toml');
 
-const VERSION = '3.5.2';
+const VERSION = '3.6.0';
 const ROOT = __dirname;
 const CODE_REVISION = codeRevision(ROOT);
 // 运行时数据(providers/routes/logs)目录可整体重定向(MIXR_DATA_DIR),测试用,避免碰真实配置
