@@ -575,6 +575,30 @@ async function runBackupsCmd(args) {
   }
 }
 
+// 运行期日志清理:清掉超过 N 天的 responses 归档目录与 launchd.log。
+// 与服务内定时器共用 lib/log-retention.js 的同一份逻辑,靠 .retention.lock 串行 ——
+// 服务在跑时执行本命令也安全(并发只会让其中一方本轮跳过)。
+// 默认只报数(--dry-run 是默认行为),加 --apply 才真删;天数为位置参数,默认走 MIXR_LOG_RETAIN_DAYS 或 2。
+// requests.jsonl 不归这里(它由 request-log 那套按天轮转管理),所以本命令不需要 --archives-only。
+function gc(args = []) {
+  const apply = args.includes('--apply');
+  const daysArg = args.find(a => /^[0-9]+$/.test(a));
+  const { sweepLogs, DEFAULT_RETAIN_DAYS } = require('./lib/log-retention');
+  const envDays = Number(process.env.MIXR_LOG_RETAIN_DAYS);
+  const retainDays = daysArg !== undefined ? Number(daysArg)
+    : (Number.isSafeInteger(envDays) && envDays >= 0 ? envDays : DEFAULT_RETAIN_DAYS);
+  // CLI 是一次性任务,不限单轮删除数(服务内定时器才需要把单次卡顿压到 1s 级)
+  const r = sweepLogs({ directory: path.join(process.env.MIXR_DATA_DIR || ROOT, 'logs'), retainDays, dryRun: !apply, maxRemovalsPerSweep: 0 });
+  if (r.skipped === 'disabled') return console.log(`日志保留已关闭(retainDays=${retainDays});不改动任何文件`);
+  if (r.skipped === 'no_dir') return console.log('logs/ 目录不存在,无需清理');
+  if (r.skipped === 'locked') return console.log('另一处清理正在进行(锁被占用),本轮跳过');
+  const mb = n => (Number(n || 0) / 1048576).toFixed(1) + 'MB';
+  console.log(`${apply ? '已清理' : '将清理(预览,--apply 才实删)'} 保留 ${retainDays} 天(截止 ${r.cutoff}):`);
+  if (r.launchd) console.log(`  launchd.log        删 ${r.launchd.dropped || 0} 行,留 ${r.launchd.kept || 0} 行`);
+  if (r.responses) console.log(`  responses 归档     删 ${r.responses.removed} 个目录(约 ${mb(r.responses.bytes)}),跳过无关项 ${r.responses.skipped || 0} 个`);
+  for (const e of r.errors) console.log(`  ⚠ 失败项 ${e}`);
+}
+
 const cmd = process.argv[2] || 'status';
 if (cmd === 'start') start();
 else if (cmd === 'stop') stop();
@@ -630,6 +654,7 @@ else if (cmd === 'backups') runBackupsCmd(process.argv.slice(3));
 else if (cmd === 'restore') runRestoreCmd(process.argv.slice(3), { root: ROOT, home: os.homedir(), env: process.env });
 else if (cmd === 'split') splitCmd(process.argv.slice(3));
 else if (cmd === 'logs') runLogs(process.argv.slice(3), { request: api }).then(code => { process.exitCode = code; });
+else if (cmd === 'gc') gc(process.argv.slice(3));
 else if (cmd === 'route') route(process.argv[3], process.argv[4] && !process.argv[4].startsWith('--') ? process.argv[4] : 'anthropic', process.argv.includes('--slots'));
 else if (cmd === 'open') execSync(`open http://127.0.0.1:${UI_PORT}`);
 else console.log(MAIN_USAGE);

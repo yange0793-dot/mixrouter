@@ -130,8 +130,9 @@ test('W1 只在 require.main 块里用 lifecycle;排空口径合规;导出面与
   });
   assert.equal(r.status, 0, r.stderr);
   const keys = JSON.parse(r.stdout.match(/KEYS=(.*)/)[1]);
-  assert.equal(keys.length, 82, `导出键数目变了(接线前 82,现在 ${keys.length})`);
-  for (const k of ['proxyHandler', 'apiHandler', 'listen', 'explainRoute', 'resolveRoute', '_state'])
+  assert.equal(keys.length, 86, `导出键数目变了(上次是 86,现在 ${keys.length})`);
+  for (const k of ['proxyHandler', 'apiHandler', 'listen', 'explainRoute', 'resolveRoute', '_state',
+    'sweepLogsNow', 'startLogRetention'])
     assert.ok(keys.includes(k), `导出面少了 ${k}`);
 });
 

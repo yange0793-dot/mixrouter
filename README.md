@@ -101,6 +101,7 @@ npm start                     # 或 ./mixctl start(后台常驻 + .run/mixrouter
 ./mixctl sessions set-slot <完整会话键> <槽名> <渠道ID> [--model <模型>] [--key-id <KeyID>] [--json]
 ./mixctl sessions clear-slot <完整会话键> <槽名> [--json]
 ./mixctl sessions reset <完整会话键> --yes [--json]
+./mixctl gc [<天数>] [--apply]
 ```
 
 `route` 的协议参数只用于 ZCode,省略时默认 `anthropic`;Claude Code 和 Codex 分别按各自协议接入。
@@ -593,7 +594,35 @@ Responses 转换线对 `deepseek-flash` 不发送 effort,Chat 线仍按其映射
   元数据区分 complete、partial 和 archive_error,截断或未解析不冒充完整记录。
 - 已知渠道 Key 和本次客户端凭据会被替换,但这是有限的凭据脱敏,
   **响应正文仍可能含其他敏感数据**(个人信息、业务内容或未登记的秘密)。
-  不要把归档目录当成可公开日志;启用前确认必要性,分享前逐份检查,保留和清理由使用者管理。
+  不要把归档目录当成可公开日志;启用前确认必要性,分享前逐份检查。
+
+### 运行期日志清理(responses 归档 / launchd.log)
+
+`requests.jsonl` 走上面那套**按天轮转 + 归档判龄**,不归这里管;
+但另外两类产物没人管就会无限增长,由 `lib/log-retention.js` 单独清理:
+
+- `logs/responses/<id>/` —— 返回归档目录。一个目录就是一次上游尝试,**写完即定型**,
+  按目录名里的毫秒时间戳判龄,不受目录内文件被补写刷新 mtime 的影响。
+  这是占用的大头(实测本机 4000+ 个目录 / 1.1GB)。
+- `logs/launchd.log` —— launchd 把服务的 stdout/stderr 重定向到这里,生命周期跨重启。
+  按**行首 ISO 时间戳**逐行过滤,并用**原地 ftruncate 回写**而不是原子替换:
+  launchd 在 spawn 时就把这个写 fd(O_APPEND)dup 给了子进程,rename 会让那个 fd
+  留在一个被丢弃的旧 inode 上,之后服务端的 stdout 静默写进一个看不见的文件。
+
+默认保留 2 天(`MIXR_LOG_RETENTION_DAYS`,设 `0` 关闭)。服务启动即清一次(处理停机期间
+攒下的旧日志),之后每 `MIXR_LOG_SWEEP_MS`(默认 6 小时)清一次。也可以手动:
+
+```bash
+./mixctl gc            # 预览:只报数,不动盘
+./mixctl gc --apply    # 真删
+./mixctl gc 7 --apply  # 按 7 天保留
+```
+
+服务内定时器与 `mixctl gc` 共用同一份逻辑,靠 `logs/.retention.lock` 串行 ——
+服务在跑时执行本命令也安全(并发只会让其中一方本轮跳过)。
+
+单轮最多删 2000 个归档目录:一次几万目录的积压会让单次删除循环把**服务进程的事件循环**
+占住十几秒,而请求正走在这个进程上。撞到上限时调度器改用 30 秒短周期追赶,清完回到常规周期。
 
 ## Codex 走代理(v3.1)
 
@@ -876,6 +905,7 @@ require 之后再改不生效。
 | `MIXR_DATA_DIR` | 仓库根 | providers / routes / slots / sessions / logs 的总目录 |
 | `MIXR_LOG_RETENTION_DAYS` | 30 | 新请求日志归档保留天数(0–36500);`0` 永久保留,按UTC日界清理,旧 `.old` 不清理 |
 | `MIXR_LOG_COMPRESS` | 关 | 仅 `on` 启用新请求日志归档 gzip 压缩,旧 `.old` 不压缩 |
+| `MIXR_LOG_RETAIN_DAYS` / `MIXR_LOG_SWEEP_MS` | 2 / 21600000 | **responses 归档目录与 launchd.log** 的保留天数与清理周期(`0`/`0` 分别表示关闭清理、关闭定时器)。与上面 `MIXR_LOG_RETENTION_DAYS` 管的**不是同一批文件**,见「运行期日志清理」 |
 | `MIXR_CLAUDE_SETTINGS` | `~/.claude/settings.json` | Claude Code 客户端配置 |
 | `MIXR_CODEX_CONFIG` | `~/.codex/config.toml` | Codex 客户端配置 |
 | `MIXR_ZCODE_CONFIG` | `~/.zcode/v2/config.json` | ZCode 客户端配置 |

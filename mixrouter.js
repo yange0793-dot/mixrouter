@@ -25,6 +25,9 @@ const zcodeConfig = require('./lib/zcode-config');
 // (同一个仓库不留两份逐字相同的实现),这里只把名字接过来,
 // 下面的调用点与注入 createSessionStore 的 deps 一字不用改。
 const { writeFileAtomic, writeJsonAtomic: saveJson } = require('./lib/atomic-write');
+// 运行期日志清理(responses 归档目录 + launchd.log)。requests.jsonl 由
+// request-log/log-files 那套按天轮转管,不归这里 —— 见该模块头注释。
+const { sweepLogs, DEFAULT_RETAIN_DAYS } = require('./lib/log-retention');
 // claude 客户端 + chat/responses 上游两条翻译线共用的收尾(原来各写一遍,见该模块头注释)
 const { createAnthropicTranslator } = require('./lib/wire-anthropic-translator');
 const wireResponses = require('./lib/wire-responses');
@@ -161,6 +164,11 @@ const DEFAULT_UA = 'claude-cli/2.1.219 (external, cli)';
 const DEFAULT_UA_CODEX = 'codex_cli_rs/0.154.0 (external, cli)';
 const LOG_ROTATE_BYTES = 5 * 1024 * 1024;
 const RING_SIZE = 500;
+// ---- 运行期日志清理 ----
+// responses 归档目录与 launchd.log 超过这么多天就清掉(requests.jsonl 走轮转,不在这里)。
+// 启动即清一次(处理停机期间攒下的旧日志),之后每 RETENTION_SWEEP_EVERY_MS 清一次。
+const LOG_RETAIN_DAYS = envInt('MIXR_LOG_RETAIN_DAYS', DEFAULT_RETAIN_DAYS, 0, 3650);
+const RETENTION_SWEEP_EVERY_MS = Math.max(60 * 1000, envInt('MIXR_LOG_SWEEP_MS', 6 * 3600 * 1000, 0));
 // 备份保留上限。**唯一定义在 lib/config-backup.js**,这里只把名字接过来:
 // mixctl backups 与 /api/backups 报的 keep 必须与真实备份逻辑同值(见那里的 DEFAULT_KEEP)。
 const BACKUP_KEEP = require('./lib/config-backup').DEFAULT_KEEP;
@@ -619,6 +627,37 @@ const requestLog = createRequestLog({
   compress: process.env.MIXR_LOG_COMPRESS === 'on',
   onError: (error, ctx) => console.error(`[log] ${ctx.op} 落盘失败(${ctx.file}): ${error.message}`),
 });
+
+// 运行期日志清理:启动即清一次(处理停机期间攒下的旧日志),之后周期性再清。
+// 清理逻辑全在 lib/log-retention.js(带锁,可与 `mixctl gc` 并发而不互撞);这里只负责调度。
+// 失败一律吞掉并告警一次:清理是后台维护,不该让一条清不掉的旧日志影响转发。
+function sweepLogsNow(trigger) {
+  if (LOG_RETAIN_DAYS <= 0) return null;
+  const r = sweepLogs({ directory: path.dirname(LOG_FILE), retainDays: LOG_RETAIN_DAYS });
+  if (r.errors && r.errors.length) console.error(`[retention] 日志清理有失败项(${trigger}): ${r.errors.join(', ')}`);
+  else if (r.responses && (r.responses.removed || r.responses.truncated)) console.log(`[retention] ${trigger}:清理 responses 归档 ${r.responses.removed} 个(约 ${Math.round((r.responses.bytes || 0) / 1048576)}MB,保留 ${LOG_RETAIN_DAYS} 天)${r.responses.truncated ? ',单轮限额已满,稍后继续' : ''}`);
+  return r;
+}
+let retentionTimer = null;
+// 命中单轮限额(启动时撞上几万目录的积压)时用短周期追赶,把积压尽快清完;
+// 追平后回到常规的长周期,不空转。
+const RETENTION_CATCHUP_MS = Math.min(RETENTION_SWEEP_EVERY_MS, 30 * 1000);
+function retentionTick() {
+  const r = sweepLogsNow('周期');
+  if (r && r.responses && r.responses.truncated) { scheduleRetention(RETENTION_CATCHUP_MS); return; }
+  scheduleRetention(RETENTION_SWEEP_EVERY_MS);
+}
+function scheduleRetention(ms) {
+  if (retentionTimer) clearTimeout(retentionTimer);
+  retentionTimer = setTimeout(retentionTick, ms);
+  if (retentionTimer.unref) retentionTimer.unref();   // 别用清理定时器钉住进程退出
+}
+function startLogRetention() {
+  if (LOG_RETAIN_DAYS <= 0 || retentionTimer) return;
+  const first = sweepLogsNow('启动');
+  // 积压未清完:短周期接着清;清完则按常规长周期走
+  scheduleRetention(first && first.responses && first.responses.truncated ? RETENTION_CATCHUP_MS : RETENTION_SWEEP_EVERY_MS);
+}
 
 // 内容分流(when.body)的匹配文本由 lib/session/identity.js 的 bodyRouteText 提供
 // (只看 system/instructions + 最后一条消息,历史不进匹配文本)
@@ -2550,6 +2589,9 @@ if (require.main === module) {
     // 兼容监听:best-effort。拿不到的口 lifecycle 已经按同样的措辞 warn 过,
     // 这里只补报拿到的那些(与现役一行一条的格式一致)。
     for (const entry of rep.alt) console.log(`  兼容监听 :${entry.port}(旧客户端指向的端口,同一份状态)`);
+    // 运行期日志清理:启动即清一次(处理停机期间攒下的旧日志),之后每 RETENTION_SWEEP_EVERY_MS 清一次。
+    // 清理由 lib/log-retention.js 执行,带锁可与 `mixctl gc` 并发;本调用只在进程启动时生效一次。
+    startLogRetention();
   }).catch(e => {
     console.error(`启动失败: ${e.message}(端口 ${PROXY_PORT}/${UI_PORT} 是否被占用?)`);
     process.exit(1);
@@ -2571,6 +2613,8 @@ module.exports = {
   VERSION, proxyHandler, apiHandler, listen,
   // 新增只读诊断导出;resolveRoute 与真实请求的选择入口保持不变。
   explainRoute,
+  // 运行期日志清理:一次性入口(给 `mixctl gc` 复用)与调度器(测试用临时 MIXR_DATA_DIR 注入)
+  sweepLogsNow, startLogRetention, LOG_RETAIN_DAYS, RETENTION_SWEEP_EVERY_MS,
   resolveRoute, applyModel, safeHeader, extractUsage, maskKey, tomlStr, validBaseUrl,
   switchClaude, switchCodex, switchClaudeRouter, switchCodexRouter, switchRouter,
   switchZcode, switchZcodeRouter, zcodeSpec, zcodeRouterSpec, liveZcodeState, joinUpstreamPath,

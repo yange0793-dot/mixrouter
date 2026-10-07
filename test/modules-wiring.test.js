@@ -461,8 +461,8 @@ test('接线:chat 上游的错误正文翻给客户端时是**纯截断**,与原
   } finally { upstream.close(); }
 });
 
-test('接线:导出面仍是 82 键(抽模块不改公开面)', () => {
-  assert.equal(Object.keys(mod).length, 82);
+test('接线:导出面仍是 86 键(抽模块不改公开面)', () => {
+  assert.equal(Object.keys(mod).length, 86);
 });
 
 test('本文件不许出现任何写客户端配置的路径(结构性保证不碰 ~/.claude 与 ~/.codex)', () => {
