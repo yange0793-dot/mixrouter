@@ -47,7 +47,7 @@ const { createResolver } = require('./lib/routing/resolve');
 const { createExplainer } = require('./lib/routing/explain');
 const { createSessionStore } = require('./lib/routing/sessions');
 const slotsLib = require('./lib/routing/slots');
-const { createRequestLog } = require('./lib/observability/request-log');
+const { createRequestLog, cursorHttpStatus } = require('./lib/observability/request-log');
 // 备份清点(只读)。这里只取 listBackups —— 差异预览(compareWithLive)是 mixctl backups --diff
 // 的事,不往常驻进程里接:控制台要的是"盘上有哪些备份、下一份顶掉谁",不是逐个解析配置正文。
 const { listBackups } = require('./lib/backup/inventory');
@@ -1361,14 +1361,27 @@ function proxyHandler(req, res) {
           }
           return;
         }
-        // claude 客户端 + chat 上游 = 现场翻译(响应/SSE 翻回 Anthropic,错误也翻成 Anthropic 形状)
-        const chatTranslator = createAnthropicTranslator({
-          convertError: wireChat.chatErrorOf,
-          convertMessage: wireChat.chatToAnthropic,
-        });
-        if (wire === 'chat' && ep.kind === 'messages') {
+        // claude 客户端 + 需翻译的上游 = 现场翻译(响应/SSE 翻回 Anthropic,错误也翻成 Anthropic 形状)。
+        // chat 与 responses 两条线**除下表三处外逐字节相同**,原来各写一遍靠注释提醒同步;
+        // 现在只有这张表不同:
+        //   relay       —— 把上游 SSE 喂给 AnthropicStream 的那个函数
+        //   convertXxx  —— 两条线各自的转换函数
+        //   afterRetry  —— 同渠道重试前的额外动作:chat 线没有,responses 线要换一代 cache key
+        // 判定顺序与拆分前一致:先 chat+messages,再 conv(此时只剩 responses+messages)。
+        const translateLine =
+          wire === 'chat' && ep.kind === 'messages'
+            ? { relay: wireChat.relayChatStream, convertError: wireChat.chatErrorOf, convertMessage: wireChat.chatToAnthropic, afterRetry: null }
+            : conv
+              ? { relay: wireResponses.relayAnthropicStream, convertError: wireResponses.responsesErrorOf, convertMessage: wireResponses.responsesToAnthropic,
+                  afterRetry: () => rotateConvCacheGen(sessKey, provider.id) }
+              : null;
+        if (translateLine) {
+          const translator = createAnthropicTranslator({
+            convertError: translateLine.convertError,
+            convertMessage: translateLine.convertMessage,
+          });
           if (cres.statusCode >= 400) {
-            collect.bufferText(cres, text => chatTranslator.replyUpstreamError({
+            collect.bufferText(cres, text => translator.replyUpstreamError({
               entry, res, headers: outHeaders, text, status: cres.statusCode, finishEntry, errLine, clip,
             }));
             return;
@@ -1377,67 +1390,27 @@ function proxyHandler(req, res) {
             // 客户端要非流:上游照发流式,收进内存攒成整包 JSON 再回(见 upstreamStream 注释)。
             // 心跳注释绝不能开:攒包期间真 res 还没写头,塞进一个字节就把非流响应毁了
             const sink = body.stream ? null : wireResponses.memorySink();
-            wireChat.relayChatStream(cres, sink ? sink.res : res, model, {
+            translateLine.relay(cres, sink ? sink.res : res, model, {
               mayRetry: !res.headersSent && convRetries < CONV_RETRIES, headers: outHeaders, tools: body.tools,
               onCommit: body.stream ? startKeepAlive : null, // 真提交给客户端了,从这一刻起补心跳
             }).then(r => {
               // 客户端已经走了就别再重打一遍:那是在为没人接收的请求烧渠道额度
               if (r && r.retryable && !clientClosed && !res.destroyed && !deadlineHit) {
-                convRetrying = true; convRetries++; entry.attempts = netAttempts;
+                convRetrying = true; convRetries++;
+                if (translateLine.afterRetry) translateLine.afterRetry();
+                entry.attempts = netAttempts;
                 clearAttemptTimers(); // 这一发上游已经交给别人的 res,别让它 240s 后再来改这条日志
                 return tryCandidate(i);
               }
-              // 收尾那一整段抽到 lib/wire-anthropic-translator.js:它与下面的 responses
-              // 转换分支逐字节同构,原来各写一遍、靠注释提醒"改动要同步"。此处只传本线
-              // 的两个转换函数,收尾逻辑两条线共用一份。
-              return chatTranslator.endBufferedStream({
+              // 收尾那一整段在 lib/wire-anthropic-translator.js,两条线共用一份
+              return translator.endBufferedStream({
                 entry, res, headers: outHeaders, model, clientClosed, sink, r,
                 finishEntry, disarmIdle, setResponseDone: () => { responseDone = true; }, collect,
               });
             });
             return;
           }
-          collect.bufferText(cres, text => chatTranslator.endWholeJson({
-            entry, res, headers: outHeaders, model, text, tools: body.tools,
-            bodyStream: body.stream, finishEntry, startKeepAlive,
-          }));
-          return;
-        }
-        // claude 客户端 + responses 上游 = 现场翻译(响应/SSE 翻回 Anthropic,错误也翻成 Anthropic 形状)
-        const responsesTranslator = createAnthropicTranslator({
-          convertError: wireResponses.responsesErrorOf,
-          convertMessage: wireResponses.responsesToAnthropic,
-        });
-        if (conv) {
-          if (cres.statusCode >= 400) {
-            collect.bufferText(cres, text => responsesTranslator.replyUpstreamError({
-              entry, res, headers: outHeaders, text, status: cres.statusCode, finishEntry, errLine, clip,
-            }));
-            return;
-          }
-          if (isSse) {
-            // 客户端要非流:上游照发流式,收进内存攒成整包 JSON 再回(见 upstreamStream 注释)。
-            // 心跳注释绝不能开:攒包期间真 res 还没写头,塞进一个字节就把非流响应毁了
-            const sink = body.stream ? null : wireResponses.memorySink();
-            wireResponses.relayAnthropicStream(cres, sink ? sink.res : res, model, {
-              mayRetry: !res.headersSent && convRetries < CONV_RETRIES, headers: outHeaders, tools: body.tools,
-              onCommit: body.stream ? startKeepAlive : null, // 真提交给客户端了,从这一刻起补心跳
-            }).then(r => {
-              // 客户端已经走了就别再换 key 重打一遍:那是在为没人接收的请求烧渠道额度
-              if (r && r.retryable && !clientClosed && !res.destroyed && !deadlineHit) {
-                convRetrying = true; convRetries++; rotateConvCacheGen(sessKey, provider.id); entry.attempts = netAttempts;
-                clearAttemptTimers(); // 这一发上游已经交给别人的 res,别让它 240s 后再来改这条日志
-                return tryCandidate(i);
-              }
-              // 与上面的 chat 转换分支共用同一份收尾(见 lib/wire-anthropic-translator.js)
-              return responsesTranslator.endBufferedStream({
-                entry, res, headers: outHeaders, model, clientClosed, sink, r,
-                finishEntry, disarmIdle, setResponseDone: () => { responseDone = true; }, collect,
-              });
-            });
-            return;
-          }
-          collect.bufferText(cres, text => responsesTranslator.endWholeJson({
+          collect.bufferText(cres, text => translator.endWholeJson({
             entry, res, headers: outHeaders, model, text, tools: body.tools,
             bodyStream: body.stream, finishEntry, startKeepAlive,
           }));
@@ -1901,6 +1874,24 @@ function apiHandler(req, res) {
   const readObject = () => httpBody.readObject(req, {
     limit: BODY_LIMIT, invalid: zcodeConfig.invalid, isObject: zcodeConfig.isObject,
   });
+  // 历史查询的游标类错误(map 定义在 lib/observability/log-history.js,与抛这些码的地方同一处)。
+  // 命中即回 4xx 并返回 true;不是游标错返回 false,由调用方原样抛出。
+  const sendCursorError = e => {
+    const status = cursorHttpStatus(e.code);
+    if (!status) return false;
+    send(status, { error: e.message, code: e.code });
+    return true;
+  };
+
+  // 写渠道库成功后的统一回包:**必须**先把预警取出来(它顺带清空暂存,连调两次第二次就
+  // 什么也拿不到了;不取的会把上一次的预警漏到下一次请求上)。
+  // 为什么要带出去:渠道库默认只留 5 份备份,而每建/改一次渠道就写一次库,池满之后
+  // **每次保存都在轮换** —— 用户的"渠道库有备份"这句话在这一次保存之后就只对最近 5 次
+  // 成立了,他得当场知道,不能只写进服务端日志。
+  const sendStoreOk = (extra = {}) => {
+    const w = drainStoreWarnings();
+    return send(200, { ok: true, ...extra, ...(w ? { warnings: w } : {}) });
+  };
 
   Promise.resolve().then(async () => {
     // ---- 路由预览(POST 只为携带上下文,仍过 readObject 与跨站闸门)
@@ -1937,11 +1928,7 @@ function apiHandler(req, res) {
       const query = Object.fromEntries(url.searchParams);
       if (query.history === '1' || query.cursor) {
         try { return send(200, await requestLog.listHistory(query)); }
-        catch (e) {
-          const status = { CURSOR_INVALID: 400, CURSOR_EXPIRED: 410, HISTORY_LIMIT: 422 }[e.code];
-          if (!status) throw e;
-          return send(status, { error: e.message, code: e.code });
-        }
+        catch (e) { if (!sendCursorError(e)) throw e; return; }
       }
       return send(200, requestLog.list(query));
     }
@@ -1951,11 +1938,7 @@ function apiHandler(req, res) {
       const query = Object.fromEntries(url.searchParams);
       if (query.history === '1') {
         try { return send(200, await requestLog.summaryHistory(query)); }
-        catch (e) {
-          const status = { CURSOR_INVALID: 400, CURSOR_EXPIRED: 410, HISTORY_LIMIT: 422 }[e.code];
-          if (!status) throw e;
-          return send(status, { error: e.message, code: e.code });
-        }
+        catch (e) { if (!sendCursorError(e)) throw e; return; }
       }
       const { reqs, ok, ok_rate, inTok, outTok, cache, by_app, by_provider, by_model, by_slot, scope, range } = requestLog.summary(query);
       return send(200, { reqs, ok, ok_rate, inTok, outTok, cache, by_app, by_provider, by_model, by_slot, scope, range });
@@ -2054,12 +2037,7 @@ function apiHandler(req, res) {
       try {
         withStoreRollback(() => store[app].push(prov));
       } catch (e) { return sendErr(500, '写入渠道库失败: ' + e.message); }
-      // 备份池轮换如实带出去(见 drainStoreWarnings):渠道库默认只留 5 份备份,
-      // 而每建/改一次渠道就写一次库,池满之后**每次保存都在轮换**。用户的"渠道库有备份"
-      // 这句话在这一次保存之后就只对最近 5 次成立了 —— 他得当场知道,不能只写进服务端日志。
-      // 取一次存进变量:它顺带清空暂存,连调两次第二次就什么也拿不到了。
-      const w = drainStoreWarnings();
-      return send(200, { ok: true, id, ...(w ? { warnings: w } : {}) });
+      return sendStoreOk({ id });
     }
     let m = p.match(/^\/api\/providers\/([^/]+)$/);
     if (m) {
@@ -2142,8 +2120,7 @@ function apiHandler(req, res) {
             Object.assign(prov, next);
           });
         } catch (e) { return sendErr(500, '写入渠道库失败: ' + e.message); }
-        const w = drainStoreWarnings();
-        return send(200, { ok: true, ...(w ? { warnings: w } : {}) });
+        return sendStoreOk();
       }
       if (req.method === 'DELETE') {
         const app = providerApp(prov.id);
@@ -2234,8 +2211,7 @@ function apiHandler(req, res) {
           }
           return sendErr(500, '删除渠道失败: ' + e.message);
         }
-        const w = drainStoreWarnings();
-        return send(200, { ok: true, ...(w ? { warnings: w } : {}) });
+        return sendStoreOk();
       }
     }
     // ---- 连通性测试
