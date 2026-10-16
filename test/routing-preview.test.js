@@ -26,6 +26,7 @@ const { createExplainer, sanitizeProvider, describeStrategy, PREVIEW_LIMITS, SAF
   require('../lib/routing/explain.js');
 const { createResolver, whenMissFields } = require('../lib/routing/resolve.js');
 const { pickMember } = require('../lib/routing/strategy.js');
+const { FIXED_PREFIX, COMPACT_RULES } = require('../lib/routing/compact-signature.js');
 
 // ---------------------------------------------------------------- fixture
 // 渠道:含 base_url / api_key / keys 等**敏感字段**,用来验证它们不会出现在预览结果里。
@@ -495,6 +496,41 @@ test('安全:bodyText 原文与 token 不回显,只回显长度与"有没有"', 
 });
 
 // ---------------------------------------------------------------- 错误分型
+test('预览:压缩 pin 无效时明确 503,不泄露凭据也不修改状态', () => {
+  const summary = FIXED_PREFIX + 'Your task is to create a detailed summary of this conversation.';
+  const patches = [
+    { key_id: 'missing' }, { key_id: null }, { key_id: 'k1', pool: ['pb'] },
+    { provider: 'gone', key_id: 'k1' }, { provider: 'pdead', key_id: 'k1' },
+  ];
+  for (const patch of patches) {
+    const routes = { rules: [rule({ app: 'claude', when: { body: COMPACT_RULES[0].body }, ...patch })], default: {} };
+    const store = structuredClone(STORE);
+    const deps = mkDeps({ routes, store });
+    const before = JSON.stringify({ routes, store, pools: deps._livePools, cooldowns: deps._liveCooldowns });
+    const r = createExplainer(deps)({ app: 'claude', model: 'x', context: { compactTexts: [summary] } });
+    assert.equal(r.ok, false);
+    assert.equal(r.error.code, 'provider_key_unavailable_error');
+    assert.equal(r.error.httpStatus, 503);
+    assert.equal(/sk-SECRET|LEAK-|api_key|base_url|active_key/.test(JSON.stringify(r)), false);
+    assert.equal(JSON.stringify({ routes, store, pools: deps._livePools, cooldowns: deps._liveCooldowns }), before);
+  }
+});
+
+test('预览:有效压缩 pin 仍给安全候选,普通请求不受坏 pin 影响', () => {
+  const summary = FIXED_PREFIX + 'Your task is to create a detailed summary of this conversation.';
+  const compact = rule({ app: 'claude', key_id: 'k1', when: { body: COMPACT_RULES[0].body } });
+  const routes = { rules: [compact], default: { provider: 'pb' } };
+  const ex = createExplainer(mkDeps({ routes }));
+  const valid = ex({ app: 'claude', model: 'x', context: { compactTexts: [summary] } });
+  assert.equal(valid.ok, true);
+  assert.equal(valid.selection.predicted.providerId, 'pa');
+  assert.equal(/sk-SECRET|LEAK-|api_key|base_url|active_key/.test(JSON.stringify(valid)), false);
+  compact.key_id = 'missing';
+  const ordinary = ex({ app: 'claude', model: 'x', context: { compactTexts: ['ordinary'] } });
+  assert.equal(ordinary.ok, true);
+  assert.equal(ordinary.selection.predicted.providerId, 'pb');
+});
+
 test('预览:单一目标渠道已停用 → provider_disabled 503(与实跑同型)', () => {
   const routes = { rules: [rule({ id: 'd', match: 'x', provider: 'pdead' })], default: {} };
   const r = createExplainer(mkDeps({ routes }))({ app: 'claude', model: 'x' });

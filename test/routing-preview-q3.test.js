@@ -27,6 +27,7 @@ process.env.MIXR_IMAGE_INBOX = path.join(TMP, 'img');
 
 const mod = require('../mixrouter.js');
 const { createExplainer } = require('../lib/routing/explain.js');
+const { FIXED_PREFIX, COMPACT_RULES } = require('../lib/routing/compact-signature.js');
 
 let proxy, upstream, upBase;
 const EXTERNAL_UPSTREAM = 'http://127.0.0.1:1';   // 刻意不可达:这些用例都在打上游**之前**就被拦下
@@ -86,7 +87,21 @@ function setState({ claude, codex = [], routes }) {
   mod._state.routes = routes;
 }
 
-// ---------------------------------------------------------------- 三个有实跑对应路径的码
+// ---------------------------------------------------------------- 有实跑对应路径的码
+test('Q3:provider_key_unavailable —— 压缩 pin 预览与实跑状态码/类型/文案相同', async () => {
+  const summary = FIXED_PREFIX + 'Your task is to create a detailed summary of this conversation.';
+  setState({ claude: [P('pa')], routes: { rules: [rule({ app: 'claude', provider: 'pa', key_id: 'removed',
+    when: { body: COMPACT_RULES[0].body } })], default: {} } });
+  const live = await req('/v1/messages', 'POST', { model: 'q3compact', max_tokens: 8,
+    messages: [{ role: 'user', content: summary }] });
+  const prev = createExplainer(explainDeps())({ app: 'claude', model: 'q3compact', context: { compactTexts: [summary] } });
+  assert.equal(live.status, 503);
+  assert.equal(live.json.error.type, 'provider_key_unavailable_error');
+  assert.equal(prev.error.httpStatus, live.status);
+  assert.equal(prev.error.code, live.json.error.type);
+  assert.equal(prev.error.message, live.json.error.message);
+});
+
 test('Q3:provider_disabled —— explain 与实跑的状态码/类型逐字相同(Claude 侧)', async () => {
   setState({ claude: [P('pdead', { enabled: false })], routes: { rules: [rule({ id: 'd', match: 'q3dead', provider: 'pdead' })], default: {} } });
   const live = await req('/v1/messages', 'POST', { model: 'q3dead', max_tokens: 8, messages: [{ role: 'user', content: 'hi' }] });
