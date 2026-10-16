@@ -37,6 +37,19 @@ test('JSON parsing preserves distinct syntax, depth and object errors', () => {
   });
 });
 
+test('optional object predicate adds validation but cannot admit arrays or primitives', async () => {
+  const error = { statusCode: 400, message: '请求体必须是 JSON 对象' };
+  for (const raw of ['null', '[]', '0']) {
+    assert.throws(() => parseJsonBody(raw, { invalid, isObject: () => true }), error);
+  }
+  assert.throws(() => parseJsonBody('{}', { invalid, isObject: () => false }), error);
+  assert.deepEqual(parseJsonBody('{"ok":true}', { invalid, isObject: value => value.ok === true }), { ok: true });
+  const req = new PassThrough();
+  const rejected = assert.rejects(readObject(req, { invalid, isObject: () => false }), error);
+  req.end('{}');
+  await rejected;
+});
+
 test('console readObject accepts an empty body but not whitespace or primitive JSON', async () => {
   assert.deepEqual(await readText(''), {});
   assert.deepEqual(await readText('{"ok":true}'), { ok: true });

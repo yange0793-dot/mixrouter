@@ -629,12 +629,18 @@ test('超长模型名不得把响应头撑爆(客户端会拿到 HPE_HEADER_OVER
     const modelHeader = r.headers['x-mixrouter-model'];
     if (modelHeader !== undefined) assert.ok(modelHeader.length <= 256, `响应头里的模型名必须被截断,实际 ${modelHeader.length}`);
   }
-  // 超长会话 id 走的是同一个 safeHeader
-  const r = await rawRequest(proxyPort, 'POST', '/v1/messages', {
-    headers: { 'x-claude-code-session-id': 's'.repeat(50000) },
-    body: { model: 'claude-conv', max_tokens: 8, messages: [{ role: 'user', content: 'hi' }] },
-  });
-  assert.ok(r.status >= 200 && r.status < 600, '超长会话 id 不能撑爆响应头');
+  // 请求头必须先通过 Node 的解析上限,否则 431/ECONNRESET 根本没有进入被测 handler。
+  // 8KB 从头传入;50KB 从 metadata 传入,两种身份来源都实际经过响应头处理。
+  for (const fromHeader of [true, false]) {
+    const r = await rawRequest(proxyPort, 'POST', '/v1/messages', {
+      headers: fromHeader ? { 'x-claude-code-session-id': 's'.repeat(8000) } : {},
+      body: { model: 'claude-conv', max_tokens: 8, messages: [{ role: 'user', content: 'hi' }],
+        ...(fromHeader ? {} : { metadata: { user_id: 's'.repeat(50000) } }) },
+    });
+    assert.strictEqual(r.status, 200, '会话 id 必须进入 handler 并正常转发,解析层拒绝不算通过');
+    assert.ok(r.headers['x-mixrouter-session'].startsWith('s'));
+    assert.ok(r.headers['x-mixrouter-session'].length <= 256, '会话响应头必须有界');
+  }
 });
 
 test('超深嵌套的请求体不能把请求挂死(JSON.parse 的 RangeError 不是 catch 得住的语法错)', async () => {

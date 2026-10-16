@@ -77,11 +77,15 @@ npm run smoke                      # 等价于 node scripts/smoke-offline.js;退
 监听关闭;临时目录 `rm -rf`。每一步清理都带**截止时间**,而且**清理失败会被记成一条 FAIL
 并让退出码非 0**——收不干净却打 `SMOKE PASS` 比不清理更误导。
 
-> 一个已知的**前提**,不是脚本的疏漏:`mixrouter.js` 自己**不创建** `logs/` 目录
-> (写日志是"有就追加、写不动就算了"),仓库自带的那份是 `scripts/launchd-run.sh` 里
-> `mkdir -p logs` 建的。所以 `MIXR_DATA_DIR` 指向干净目录时请求日志会**静默不落盘**,
-> 而控制台的内存 ring 照常有数据——只看 UI 看不出来。验收脚本显式 `mkdir` 了 `logs/`,
-> 把「日志落盘」当作被验收的行为而不是继承一个前提。
+> 一个**已经变过的前提**(曾经是脚本要补的疏漏):请求日志的落盘目录现在由
+> `lib/observability/request-log.js` 在**首次 append 时自己建**(`0700`,见
+> `test/request-log.test.js` 的「首次 append 才建目录与文件:目录 0700、文件 0600」),
+> `require` 它本身零副作用——不建目录、不起定时器,目录与文件推迟到第一次真写。
+> 所以 `MIXR_DATA_DIR` 指向干净目录时请求日志会照常落盘,不再像以前那样静默丢失、
+> 只剩控制台内存 ring 有数据(只看 UI 看不出来)。
+> `scripts/launchd-run.sh` 里那句 `mkdir -p ... logs` 现在只是装机习惯,不是日志能否落盘的
+> 唯一来源。验收脚本**仍然显式建一次** `logs/`:把「日志落盘」当作被验收的行为,
+> 而不是继承一个前提。
 
 ## 2. 环境变量
 
@@ -101,16 +105,34 @@ MIXROUTER_PORT=0 MIXUI_PORT=0 \
 node mixrouter.js
 ```
 
-`MIXROUTER_PORT=0` 让内核分配端口,但**服务自报的仍然是那个 `0`**,不是内核选中的真实端口:
-启动横幅打的是配置常量 `PROXY_PORT` / `UI_PORT`(`mixrouter.js:45`、`mixrouter.js:46`),
-`/api/state` 的 `proxy_port` / `ui_port` 也是同一对常量(`mixrouter.js:2162`),
-所以设成 0 时两处都会打 `:0`(已核源码,不是推断)。**不要指望从横幅或 `/api/state` 拿回
-真实监听端口。**
+`MIXROUTER_PORT=0` 让内核分配端口。**启动横幅现在打的是真实绑定端口**——监听与上报都交给
+`lib/server/lifecycle.js`,它的 `start()` 解析后给出 `{ proxy: { port }, ui: { port } }`,
+`mixrouter.js` 拿这两个值拼横幅(`rep.proxy.port` / `rep.ui.port`),不再是配置常量
+(端口要 bind 成功那刻就记下来:`close()` 之后 `address()` 立刻返回 null,而超时强清正好
+发生在那之后)。
 
-验收脚本因此不依赖服务自报端口:先 `listen(0)` 探一个空闲口再交给子进程,拿到端口后
-用 `/api/state` 的 `pid` 做**归属硬闸门**(pid 必须是本次拉起的子进程,端口也必须与预期一致),
-这套预探机制不能消除探口到子进程 bind 之间的竞态;校验失败时立即中止,不发送业务请求。
-服务启动路径尚未提供实际端口的读取接口。
+**但 `/api/state` 的 `proxy_port` / `ui_port` 仍然是配置常量 `PROXY_PORT` / `UI_PORT`**
+(`mixrouter.js` 的 `/api/state` 分支直接回这对常量)。所以设成 0 时:
+**横幅能拿到真实端口,`/api/state` 仍自报 `0`。** 两处口径不一致是有意的历史遗留——
+`apiHandler` 是个独立函数,拿不到 `lifecycle.start()` 的解析结果。
+
+推论:
+- **不要拿 `/api/state` 的 `proxy_port` / `ui_port` 当真实监听端口**;
+- 端口实际是多少,看**启动横幅**(它用的是绑定结果);
+- 测试里断言「路由目标端口」时要用模块导出的 `ROUTER_URL`(由 `PROXY_PORT` 拼出),
+  不能写死 `8787`——`test/codex.test.js` 就是这么处理的;`ROUTER_URL` 与 `/api/state`
+  的 `proxy_port` 同源(都是配置常量),但都**不等于**端口设 0 时的真实监听端口。
+
+验收脚本因此不依赖服务自报端口:先 `listen(0)` 探一个空闲口再交给子进程,**把探到的具体端口
+用 `MIXROUTER_PORT` / `MIXUI_PORT` 传给子进程**(不是传 0),再拿 `/api/state` 的 `pid` 做
+**归属硬闸门**——pid 必须是本次拉起的子进程,`proxy_port` / `ui_port` 也必须与预期一致
+(这两个值此时等于实际端口,因为脚本给的就是具体端口,与配置常量同值)。
+这套预探机制**不能消除**探口到子进程 bind 之间的竞态:端口可能在这中间被别的进程抢走,
+所以才有那条 pid 归属断言兜底;校验失败时立即中止,不发送任何业务请求。
+
+> 关于「读真实端口」:进程内路径(启动横幅)已能拿到绑定结果,但**没有 HTTP 接口**把它暴露出来
+> ——`/api/state` 回的是配置常量。脚本不依赖它是有意的:预探 + pid 归属这套在本轮各 Node 版本上
+> 都是可判定的,而"读服务自报端口"在端口设 0 时反而读不到真值。
 
 ## 3. 可选依赖与可选外壳(都不是启动必需)
 
@@ -164,9 +186,12 @@ npm run smoke            # → node scripts/smoke-offline.js
    (指向一个不存在的路径)。调用方环境里所有 `MIXR_` / `MIXROUTER_` / `MIXUI_` 前缀的变量
    **整个过滤掉**,不继承现役路由旋钮;`MIXROUTER_PORT` / `MIXUI_PORT` 显式设成 `'0'`,
    `MIXR_UPSTREAM_PROXY` 显式置空。跑完把整个临时根目录删掉。
-   > 注意 `MIXROUTER_PORT='0'` 在这套环境里的实际效果:见 §2,服务自报端口仍是 `0`。
-   > 所以测试里断言端口时要用模块导出的 `ROUTER_URL`,不能写死 `8787`
-   > (`test/codex.test.js` 就是这么处理的)。
+   > 注意 `MIXROUTER_PORT='0'` 在这套环境里的实际效果:见 §2,`ROUTER_URL` 与
+   > `/api/state` 的 `proxy_port` 都按配置常量算,等于 `0`。所以测试里断言端口相关的
+   > 契约(路由模式要指向哪个 base_url)时用模块导出的 `ROUTER_URL`,不能写死 `8787`
+   > (`test/codex.test.js` 就是这么处理的)。测试**不**起常驻监听,所以这条路径上不存在
+   > 「真实绑定端口」——那是 `lib/server/lifecycle.js` 的事,归 `npm run smoke` 那类
+   > 起真实进程的验收管。
 2. **按当前 Node 能力选 flag**:先跑 `node --help` 看有没有 `--test-timeout`,没有(Node 18)
    就自动不传,不靠 workflow 兜。
 3. **整套截止 300000ms(5 分钟)**。POSIX 平台将测试派生到独立进程组,超时或收到

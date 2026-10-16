@@ -71,6 +71,7 @@ async function waitForCount(count) {
 }
 
 test('所有协议及失败重试在公共响应入口归档，正文不混入请求日志', async t => {
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
   const upstream = http.createServer((req, res) => {
     const parts = [];
     req.on('data', c => parts.push(c));

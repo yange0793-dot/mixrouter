@@ -194,11 +194,11 @@ function chatReply(res, body, model, text) {
 }
 
 // ------------------------------------------------------------------ 临时配置
-// logs/ 这一层必须自己建。mixrouter.js 写请求日志是「有就追加、写不动就算了」
-// (logRequest 里 try/catch 吞掉),它**不会**创建 DATA_DIR/logs;仓库自带的那份是
-// scripts/launchd-run.sh 里 `mkdir -p ... logs` 建的,而 test/ 下几个用例也都是自己先
-// mkdir 好再断言。所以 MIXR_DATA_DIR 指向干净目录时请求日志会静默不落盘,控制台的内存
-// ring 却照常有数据——只看 UI 看不出来。这里显式建目录,把「日志落盘」当验收行为。
+// logs/ 这一层这里**仍然自己建**,但它已经不是"日志能不能落盘"的前提了:
+// 请求日志目录现在由 lib/observability/request-log.js 在首次 append 时自己建(0700,
+// 见 test/request-log.test.js「首次 append 才建目录与文件」),require 它零副作用。
+// 保留这句 mkdir 是为了把「日志落盘」当成**被验收的行为**——目录先摆好,后面
+// 「请求日志确实落在临时数据目录里」那条断言才是在验落盘本身,而不是在验建目录。
 function writeTmpConfig(dataDir, upstreamBase) {
   fs.mkdirSync(path.join(dataDir, 'logs'), { recursive: true });
   const providers = {
@@ -279,7 +279,15 @@ async function waitHealthy(port, child, state, logs, deadlineMs = 20000) {
 // 就继续往那个口发请求:如果那个口上跑的是别的实例(用户正在用的那个),后面的 POST 就会
 // 打到**别人的真渠道**上去,那正是这套隔离要防的事。所以这里是 throw 而不是 step()。
 // /healthz 回 200 只说明那个口上有个 mixrouter 在跑,说明不了是谁:freePort 探完就关,
-// 到子进程 bind 之间端口可能被抢走。pid 与自报端口三项全对才算这个口是本次这个 child 的。
+// 到子进程 bind 之间端口可能被抢走。
+//
+// 判据的分量并不一样,**别把后两条当成"独立读到了真实端口"**:
+//   · pid 对得上 —— 这是**真正的归属证据**:应答者就是本次拉起的那个 child。
+//   · proxy_port / ui_port 对得上 —— 这是**接线一致性**检查。本脚本把探到的具体端口经
+//     MIXROUTER_PORT/MIXUI_PORT 传给子进程,而 /api/state 回的正是这对配置常量,
+//     所以这里比的是"子进程有没有按我们给的口起";它**不会**在端口被抢走时救场
+//     (那种情况由 pid 那条拦下)。若脚本改传 0,这两条就恒真、等于没查(见 docs 的 §2)。
+// 预探 + pid 这套**不消除** TOCTOU:探到 bind 之间那个窗口真实存在,只是抢输了会被明确判 FAIL。
 async function assertPortsOwned(child, state, ports, logs) {
   if (state.spawnError) throw new Error(`子进程起不来:${state.spawnError.message}\n${logs()}`);
   const pid = child.pid;

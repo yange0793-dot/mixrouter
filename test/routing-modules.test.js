@@ -17,6 +17,7 @@ const poolLib = require(path.join(ROOT, 'lib/routing/pool.js'));
 const { createResolver } = require(path.join(ROOT, 'lib/routing/resolve.js'));
 const { createSessionStore } = require(path.join(ROOT, 'lib/routing/sessions.js'));
 const identity = require(path.join(ROOT, 'lib/session/identity.js'));
+const slotsLib = require(path.join(ROOT, 'lib/routing/slots.js'));
 
 // ---------------------------------------------------------------- 端点识别
 test('classifyProxyRequest:带查询串/末尾斜杠都认,未知路径返回 null', () => {
@@ -599,6 +600,61 @@ test('模块间不再重复定义:主文件里的公开接口与拆分模块是�
   assert.equal(require(path.join(ROOT, 'lib/routing/rules.js')).normalizeRule({ match: 'y' }).match, 'y');
 });
 
+// 槽位这一批的"同一实现"断言。写法与上面那条不同,这里说明为什么:
+//   - CLAUDE_SLOTS / CLAUDE_SLOT_ENV / CLAUDE_SLOT_KEYS / slotAlias / normalizeChannelSlots
+//     在主文件里是**解构赋值**(= slotsLib.X),所以对象同一性成立,可以直接 assert.equal。
+//   - resolveSlot / slotsPublic / claudeSplitPatch / validateSlotPut 在主文件里是**注入 slotMap 的
+//     薄包装**(模块签名多了首参 slotMap),包装本身必然是另一个函数对象 —— 对它们做 assert.equal(mod.X,
+//     slotsLib.X) 是恒假的,写上去只会红。这类要靠"哨兵注入"证明没有第二份实现:
+//     把模块产出的 createSlotTable 换成返回哨兵的版本,重新 require 主文件;主文件若真从模块取实现,
+//     它的槽位接口就必须吐哨兵;若本地又长回一份实现,则原样返回真结果,断言立刻红。
+test('槽位接口与 lib/routing/slots.js 是同一实现:常量同一 + 哨兵注入穿透', t => {
+  fixture(t);
+  const mod = require(path.join(ROOT, 'mixrouter.js'));
+
+  // (1) 解构型:直接对象同一性
+  for (const k of ['CLAUDE_SLOTS', 'CLAUDE_SLOT_ENV', 'CLAUDE_SLOT_KEYS', 'slotAlias', 'normalizeChannelSlots']) {
+    assert.equal(mod[k], slotsLib[k], `${k} 必须就是 slots 模块导出的那个对象/函数`);
+  }
+  // 内容也钉住:防"另写一份同值常量"绕过同一性(同值不同引用会同时被上面和这里挡住)
+  assert.deepEqual(mod.CLAUDE_SLOTS, ['main', 'opus', 'sonnet', 'haiku', 'subagent']);
+  assert.deepEqual(mod.CLAUDE_SLOT_KEYS, ['opus', 'sonnet', 'haiku', 'subagent']);
+  assert.deepEqual(Object.keys(mod.CLAUDE_SLOT_ENV).sort(), [...mod.CLAUDE_SLOTS].sort());
+
+  // (2) 包装型:哨兵注入。主文件 require 时才会调用 createSlotTable,
+  //     所以必须在 require 之前把导出换掉,并清掉主文件自己的 require 缓存。
+  const SENTINEL = 'slots-sentinel-4f2a';
+  const origCreate = slotsLib.createSlotTable;
+  let ctorCalls = 0;
+  try {
+    slotsLib.createSlotTable = () => {
+      ctorCalls++;
+      return {
+        resolveSlot: () => SENTINEL,
+        slotsPublic: () => SENTINEL,
+        claudeSplitPatch: () => SENTINEL,
+        validateSlotPut: () => SENTINEL,
+      };
+    };
+    delete require.cache[require.resolve(path.join(ROOT, 'mixrouter.js'))];
+    const wired = require(path.join(ROOT, 'mixrouter.js'));
+
+    assert.equal(ctorCalls, 1, '主文件应当且只应当用模块的 createSlotTable 建一次槽位表');
+    assert.equal(wired.resolveSlot('claude', 'mixr-main'), SENTINEL, 'resolveSlot 没走模块实现');
+    assert.equal(wired.slotsPublic(), SENTINEL, 'slotsPublic 没走模块实现');
+    assert.equal(wired.claudeSplitPatch({}), SENTINEL, 'claudeSplitPatch 没走模块实现');
+    assert.equal(wired.validateSlotPut({}), SENTINEL, 'validateSlotPut 没走模块实现');
+
+    // 反证上面四条不是"压根没人调用":同样这批名字在真实现下必须吐真值(非哨兵)
+    assert.notEqual(SENTINEL, wired.CLAUDE_SLOTS);
+    assert.equal(Array.isArray(wired.CLAUDE_SLOTS), true, '反证失败:常量本该是真数组');
+  } finally {
+    slotsLib.createSlotTable = origCreate;
+    delete require.cache[require.resolve(path.join(ROOT, 'mixrouter.js'))];
+    require(path.join(ROOT, 'mixrouter.js')); // 还原成真实现的缓存,不给后面的用例留脏状态
+  }
+});
+
 test('require 主模块不会自启服务:进程立即退出且不写 stdout', t => {
   const { TMP } = fixture(t);
   // 子进程拿到的是完整隔离 env,不是继承本进程的半套配置
@@ -611,4 +667,67 @@ test('require 主模块不会自启服务:进程立即退出且不写 stdout', t
   assert.equal(r.status, 0, r.stderr);
   assert.equal(r.stdout.trim(), 'ok');
   assert.equal(r.signal, null, '不得挂住(挂住说明 require 时起了服务)');
+});
+
+// ---------------------------------------------------------------- 会话落盘的三个失败面
+// 这三条都是**库层**的行为,所以在这里用 stub 的 saveJson 直接验,不走 HTTP。
+// 起因:并发跑全集时 audit-fixes 因为 `sessions.json...tmp` 的 EACCES 炸过一次
+// (那个 EACCES 是**测试夹具自己**造的,不是产品缺陷),但顺着查下去发现落盘这条路上
+// 有三个真的缺陷 —— 下面每条钉一个。
+
+test('落盘失败后这份改动必须还能重试(dirty 不许在写成功之前被清)', () => {
+  // 以前是 `dirty = false; saveJson(...)`:写失败时这份改动已经被记成"落过盘"了。
+  // 后果不是"这次没写进去",而是"**以后也不会再写**"——内存里那份改动还在,
+  // 于是控制台看着改了、重启就变回去,而且没有任何提示。
+  let fail = true;
+  const writes = [];
+  const { store } = mkStore({
+    deps: {
+      saveJson: (f, d) => {
+        writes.push(fail ? 'FAIL' : 'OK');
+        if (fail) throw Object.assign(new Error('EACCES'), { code: 'EACCES' });
+      },
+    },
+  });
+  store.sessions.set('a', { app: 'claude', lastUsed: 1 });
+  store.saveSoon();
+  // 直接调 flush 模拟"下一次落盘"(去抖那次是异步的,这里要的是同一个判据)
+  assert.throws(() => store.flush(), /EACCES/, '第一次落盘该抛出去');
+  assert.deepEqual(writes, ['FAIL'], '夹具:第一次必须真的试过写');
+  fail = false;
+  store.flush();
+  assert.deepEqual(writes, ['FAIL', 'OK'], '写失败过的那份改动必须还会被重试');
+});
+
+test('去抖落盘失败不许抛成 uncaughtException:走 onSaveError,且进程继续', async () => {
+  // saveSoon 的定时器回调没人接得住它抛的错。实测(探针让原子替换抛 EACCES):
+  // 异常从 Timeout._onTimeout 冒到顶层 —— 常驻进程里这是个 uncaughtException,
+  // 而这次改动还永远不会落盘(见上一条),两件事叠在一起最难查。
+  const seen = [];
+  const { store } = mkStore({
+    deps: {
+      saveJson: () => { throw Object.assign(new Error('磁盘满了'), { code: 'ENOSPC' }); },
+      onSaveError: e => seen.push(e.message),
+    },
+  });
+  store.sessions.set('a', { app: 'claude', lastUsed: 1 });
+  store.saveSoon();
+  await new Promise(ok => setTimeout(ok, 1300));   // 过掉 1s 去抖窗口
+  assert.deepEqual(seen, ['磁盘满了'], '失败要如实报给 onSaveError,而不是抛出去');
+});
+
+test('flush(force):内存刚被改过时,不靠 dirty 标记也必须真写一次', () => {
+  // 控制台的会话三扇门(清空/钉定/解绑)是**直接改内存**再落盘的,没有经过 saveSoon,
+  // 所以 dirty 还是 false。以前 flush 只看 dirty,于是它直接早退:
+  // 接口回 200「已清空」、内存空了、盘上一条不少。
+  // 实测(探针让原子替换抛 EACCES 之前的那次正常路径):`DELETE /api/sessions`
+  // → 200 `{"ok":true,"cleared":true}`,内存 2→0,盘上仍是 2 条。
+  const saved = [];
+  const { store } = mkStore({ deps: { saveJson: (f, d) => saved.push(d) } });
+  store.sessions.set('a', { app: 'claude', lastUsed: 1 });
+  store.flush();
+  assert.equal(saved.length, 0, '夹具:没改过也没 saveSoon 过,普通 flush 就该是空操作');
+  store.flush(true);
+  assert.equal(saved.length, 1, 'force 必须绕过 dirty,真写一次');
+  assert.ok(saved[0].bindings.a, '写进去的必须是内存里现在这份');
 });

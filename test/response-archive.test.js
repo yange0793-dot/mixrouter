@@ -15,7 +15,7 @@ function fixture(t) {
 }
 const read = (archive, file) => fs.readFileSync(path.join(archive.directory, file), 'utf8');
 const event = data => `data: ${typeof data === 'string' ? data : JSON.stringify(data)}\n\n`;
-const options = root => ({ directory: root, format: 'anthropic', stream: true, secrets: ['FAKE-SECRET'] });
+const options = root => ({ enabled: true, directory: root, format: 'anthropic', stream: true, secrets: ['FAKE-SECRET'] });
 async function archiveText(root, text, extra = {}, ending = {}) {
   const archive = createResponseArchive({ ...options(root), ...extra });
   const bytes = Buffer.from(text);
@@ -23,6 +23,61 @@ async function archiveText(root, text, extra = {}, ending = {}) {
   const meta = await archive.finish({ status: 200, complete: true, ...ending });
   return { archive, meta };
 }
+
+test('disabled by default performs no IO and does not call secret source', async t => {
+  const root = fixture(t);
+  const a = createResponseArchive({ directory: path.join(root, 'absent'), secrets: () => { throw new Error('must not call'); } });
+  assert.equal(a.write('private'), false);
+  assert.equal((await a.finish()).state, 'disabled');
+  assert.deepEqual(fs.readdirSync(root), []);
+});
+
+test('raw disk cap and archive admission cap stop archiving without deleting old files', async t => {
+  const root = fixture(t);
+  const a = createResponseArchive({ ...options(root), maxRawBytes: 32, maxArchives: 1 });
+  a.write(Buffer.alloc(64, 65));
+  const first = await a.finish({ complete: true });
+  assert.equal(first.state, 'archive_error');
+  assert.ok(first.errors.includes('raw_limit'));
+  assert.ok(fs.statSync(path.join(a.directory, 'raw-response.bin')).size <= 32);
+  const b = createResponseArchive({ ...options(root), maxArchives: 1 });
+  b.write('private');
+  assert.equal((await b.finish()).state, 'archive_error');
+  assert.equal(fs.readdirSync(root).length, 1);
+  assert.equal(fs.existsSync(a.directory), true);
+});
+
+test('derived bytes including source labels stay within the attempt limit', async t => {
+  const root = fixture(t);
+  const text = JSON.stringify({ stop_reason: 'end_turn', content: [{ type: 'thinking', thinking: 'x' }] });
+  const { archive, meta } = await archiveText(root, text, { stream: false, maxRawBytes: Buffer.byteLength(text) });
+  assert.ok(fs.statSync(path.join(archive.directory, 'returned-thinking.txt')).size <= meta.limits.derived_total_bytes);
+});
+
+test('unsafe root, admission lock and excessive secrets fail closed', async t => {
+  const root = fixture(t);
+  fs.chmodSync(root, 0o755);
+  const a = createResponseArchive(options(root)); a.write('PRIVATE');
+  assert.equal((await a.finish()).state, 'archive_error');
+  assert.deepEqual(fs.readdirSync(root), []);
+  fs.chmodSync(root, 0o700);
+  const lock = path.join(root, '.archive-admission.lock'); fs.writeFileSync(lock, 'existing');
+  const b = createResponseArchive(options(root)); b.write('PRIVATE');
+  assert.equal((await b.finish()).state, 'archive_error');
+  assert.equal(fs.readFileSync(lock, 'utf8'), 'existing');
+  const c = createResponseArchive({ ...options(root), secrets: ['x'.repeat(4097)] }); c.write('PRIVATE');
+  assert.ok((await c.finish()).errors.includes('secret_source'));
+  assert.deepEqual(fs.readdirSync(root), ['.archive-admission.lock']);
+});
+
+test('concurrent attempts cannot exceed admission cap', async t => {
+  const root = fixture(t);
+  const attempts = Array.from({ length: 5 }, () => createResponseArchive({ ...options(root), maxArchives: 1 }));
+  for (const a of attempts) a.write(event({ type: 'message_stop' }));
+  const results = await Promise.all(attempts.map(a => a.finish({ complete: true })));
+  assert.equal(results.filter(r => r.state === 'complete').length, 1);
+  assert.equal(fs.readdirSync(root).length, 1);
+});
 
 test('Anthropic SSE preserves raw bytes, Unicode thinking and terminal marker', async t => {
   const text = event({ type: 'content_block_start', index: 0, content_block: { type: 'thinking', thinking: '' } })
@@ -260,7 +315,7 @@ test('many small SSE events preserve raw beyond the per-record extraction bound'
   assert.equal(read(archive, 'raw-response.bin'), textParts.join(''));
   assert.equal(meta.state, 'complete');
   assert.match(read(archive, 'returned-thinking.txt'), /fragment-299/);
-  assert.equal(meta.limits.raw_total_bytes, null);
+  assert.equal(meta.limits.raw_total_bytes, 16 * 1024 * 1024);
 });
 
 test('derived record limit preserves complete raw and explicitly marks extraction partial', async t => {

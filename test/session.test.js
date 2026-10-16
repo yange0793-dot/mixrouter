@@ -589,3 +589,96 @@ test('池成员全被停用时报 no_route_error', async () => {
   assert.strictEqual(r.status, 503);
   assert.strictEqual(JSON.parse(r.text).error.type, 'no_route_error');
 });
+
+// ---------------------------------------------------------------- 会话绑定落盘:"说成功、却没落盘"那一族
+// 三扇门(清空/钉定/解绑)以前都是 `改内存 + saveSessionsSoon()` 然后**当场回 200**。
+// saveSoon 是 1s 去抖的后台定时器,所以接口说"已清空"的那一刻,盘上还一条不少;
+// 而那次落盘要是失败,谁都接不住 —— 库那边是裸 timer 抛错,实测直接是个 uncaughtException,
+// 内存里的改动却留着("控制台看着改了、重启就变回去")。
+// 现在三扇门都走 mutateSessions:改与落盘一起做,落盘失败整份回滚并如实回 5xx。
+//
+// 夹具:让 sessions.json 的**原子替换**抛 EACCES(只挡这一个目标,别的数据文件照写)。
+function blockSessionsWrite() {
+  const realRename = fs.renameSync;
+  fs.renameSync = (from, to) => {
+    if (String(to).endsWith('sessions.json')) throw Object.assign(new Error('EACCES: permission denied, open'), { code: 'EACCES' });
+    return realRename(from, to);
+  };
+  return () => { fs.renameSync = realRename; };
+}
+
+// 把绑定表摆成一个已知状态,并**同步**落盘(不经过去抖),好让"盘上变没变"有对照物。
+function seedSessions(bindings) {
+  _state.sessions.clear();
+  for (const [k, v] of Object.entries(bindings)) _state.sessions.set(k, v);
+  fs.writeFileSync(path.join(TMP, 'sessions.json'), JSON.stringify({ version: 1, bindings }, null, 0));
+}
+const sessionsOnDisk = () => JSON.parse(fs.readFileSync(path.join(TMP, 'sessions.json'), 'utf8')).bindings;
+
+test('清空会话:落盘失败时接口必须报错,且内存与盘上一个都不许少', async () => {
+  setRoutes([{ id: 'rsf', match: 'opus', pool: ['pa'], strategy: 'round_robin', enabled: true }]);
+  seedSessions({
+    'a-1': { app: 'claude', providerId: 'pa', model: '', lastUsed: Date.now() },
+    'b-2': { app: 'claude', providerId: 'pb', model: '', lastUsed: Date.now() },
+  });
+  const before = JSON.stringify(sessionsOnDisk());
+
+  const unblock = blockSessionsWrite();
+  let r;
+  try { r = await rawRequest(uiPort, 'DELETE', '/api/sessions'); }
+  finally { unblock(); }
+
+  assert.strictEqual(r.status, 500, `落盘失败就必须报错,不能回 200「已清空」;实得 ${r.status} ${r.text}`);
+  assert.match(r.text, /写入会话绑定失败/, `错误文案要能看出是落盘那一步;实得 ${r.text}`);
+  // 这是最要命的一条:接口说失败,内存里却已经清空了 —— 那就是"说失败、却已经生效"
+  assert.strictEqual(_state.sessions.size, 2, '内存里的会话必须退回原样');
+  assert.strictEqual(JSON.stringify(sessionsOnDisk()), before, '盘上本来就没变,回滚后当然还得是原样');
+});
+
+test('解绑会话:落盘失败时那条会话必须还在(内存与盘上都是)', async () => {
+  setRoutes([{ id: 'rsf2', match: 'opus', pool: ['pa'], strategy: 'round_robin', enabled: true }]);
+  seedSessions({ 'keep-me': { app: 'claude', providerId: 'pa', model: '', lastUsed: Date.now() } });
+  const before = JSON.stringify(sessionsOnDisk());
+
+  const unblock = blockSessionsWrite();
+  let r;
+  try { r = await rawRequest(uiPort, 'DELETE', '/api/sessions/keep-me'); }
+  finally { unblock(); }
+
+  assert.strictEqual(r.status, 500, `实得 ${r.status} ${r.text}`);
+  assert.strictEqual(_state.sessions.has('keep-me'), true, '解绑没落成,那条会话就该还在');
+  assert.strictEqual(JSON.stringify(sessionsOnDisk()), before);
+});
+
+test('钉定会话:落盘失败时钉定必须整体退回(不能"接口报错、内存里已经钉好了")', async () => {
+  setRoutes([{ id: 'rsf3', match: 'opus', pool: ['pa', 'pb'], strategy: 'round_robin', enabled: true }]);
+  seedSessions({ 'pin-me': { app: 'claude', providerId: 'pa', model: '', pinned: false, lastUsed: Date.now() } });
+  const before = _state.sessions.get('pin-me');
+  const diskBefore = JSON.stringify(sessionsOnDisk());
+
+  const unblock = blockSessionsWrite();
+  let r;
+  try { r = await rawRequest(uiPort, 'POST', '/api/sessions/pin-me/pin', { body: { provider: 'pb' } }); }
+  finally { unblock(); }
+
+  assert.strictEqual(r.status, 500, `实得 ${r.status} ${r.text}`);
+  // 钉定是**原地改对象**最容易漏回滚的一处:绑定表按引用整份退回时,
+  // 那个对象本身要是被原地改过,退回去的还是改过的它。所以实现里改的是副本。
+  const after = _state.sessions.get('pin-me');
+  assert.strictEqual(after.providerId, before.providerId, `钉定要退回,实得 providerId=${after.providerId}`);
+  assert.strictEqual(after.pinned, false, 'pinned 也要退回去');
+  assert.strictEqual(JSON.stringify(sessionsOnDisk()), diskBefore);
+});
+
+test('落盘成功时:接口回 200 的**同一刻**盘上就是新的(不靠 1s 去抖兜)', async () => {
+  // 反证上面三条不是"因为实现干脆不写盘了"才过的:落盘正常时必须真的写进去,
+  // 而且要在响应返回前写完 —— 否则"接口说已清空"和"重启后会话还在"之间始终有个窗口。
+  setRoutes([{ id: 'rsf4', match: 'opus', pool: ['pa'], strategy: 'round_robin', enabled: true }]);
+  seedSessions({ 'gone': { app: 'claude', providerId: 'pa', model: '', lastUsed: Date.now() } });
+
+  const r = await rawRequest(uiPort, 'DELETE', '/api/sessions');
+  assert.strictEqual(r.status, 200, r.text);
+  // 不 await 任何定时器:响应到手时盘上就该已经空了
+  assert.deepStrictEqual(sessionsOnDisk(), {}, '接口回 200 时盘上必须已经是新状态');
+  assert.strictEqual(_state.sessions.size, 0);
+});

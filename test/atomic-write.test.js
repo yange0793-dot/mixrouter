@@ -119,3 +119,90 @@ test('writeJsonAtomic:建目录、缩进 2 空格的 JSON、结尾换行', async
   assert.equal(fs.readFileSync(file, 'utf8'), JSON.stringify({ b: 1, a: [1, 2] }, null, 2) + '\n');
   assert.equal(fs.statSync(file).mode & 0o777, 0o600, '默认 0600');
 });
+
+// ---------------------------------------------------------------- 落盘前的备份与残留清理
+// 这两件事都在 writeJsonAtomic 的 backup 选项里。为什么它们必须在这里、而不是让调用方
+// 自己在外面 copy 一份:见 lib/atomic-write.js 里那个选项的注释。这里只钉行为。
+
+const { DEFAULT_BACKUP_KEEP } = require('../lib/atomic-write');
+const { DEFAULT_KEEP: CB_KEEP } = require('../lib/config-backup');
+const { TMP_RE } = require('../lib/atomic-write');
+
+const baksOf = (dir, base) => fs.readdirSync(dir).filter(f => f.startsWith(`${base}.bak-mixui-`)).sort();
+
+test('writeJsonAtomic:默认不备份(高频的 slots/sessions 不该被写放大拖累)', async t => {
+  const dir = fixture(t);
+  const file = path.join(dir, 'slots.json');
+  writeJsonAtomic(file, { a: 1 });
+  writeJsonAtomic(file, { a: 2 });
+  assert.deepEqual(baksOf(dir, 'slots.json'), [], '没开 backup 就一份都不该产生');
+});
+
+test('writeJsonAtomic:backup:true 时备份的是**写入前**的内容,权限只收紧不放松', async t => {
+  const dir = fixture(t);
+  const file = path.join(dir, 'providers.json');
+  writeJsonAtomic(file, { v: 'OLD' }, { backup: true });
+  // 第一次写:文件原本不存在,没有可备份的东西 —— 这是 backupFile 的既有约定(返回 null)
+  assert.deepEqual(baksOf(dir, 'providers.json'), [], '首次写入没有"旧内容"可备');
+
+  writeJsonAtomic(file, { v: 'NEW' }, { backup: true });
+  const baks = baksOf(dir, 'providers.json');
+  assert.equal(baks.length, 1);
+  const saved = JSON.parse(fs.readFileSync(path.join(dir, baks[0]), 'utf8'));
+  assert.deepEqual(saved, { v: 'OLD' }, '备份必须是**写入前**的那一份,不是刚写进去的');
+  assert.equal(JSON.parse(fs.readFileSync(file, 'utf8')).v, 'NEW', '活文件是新内容');
+  assert.equal(fs.statSync(path.join(dir, baks[0])).mode & 0o777, 0o600, '含密钥的文件备份必须 0600');
+});
+
+test('writeJsonAtomic:keep 生效,超限的按字典序顶掉最老的', async t => {
+  const dir = fixture(t);
+  const file = path.join(dir, 'providers.json');
+  for (let i = 0; i < 4; i++) writeJsonAtomic(file, { i }, { backup: true, keep: 2 });
+  const baks = baksOf(dir, 'providers.json');
+  assert.equal(baks.length, 2, '保留池收敛到 keep 份');
+});
+
+test('writeJsonAtomic:默认保留上限与 config-backup 同值(两处各写一份,必须钉住)', () => {
+  assert.equal(DEFAULT_BACKUP_KEEP, CB_KEEP);
+});
+
+test('writeJsonAtomic:备份前清掉本目标的临时残留 —— 它们会占池位,内容还是半截的', async t => {
+  const dir = fixture(t);
+  const file = path.join(dir, 'providers.json');
+  writeJsonAtomic(file, { v: 1 }, { backup: true });
+  // 造两份本模块会产出的残留名(进程被 SIGKILL 时 finally 不执行,它们就留在盘上)
+  const stale = [`${file}.1700000000000-${'ab'.repeat(16)}.tmp`, `${file}.1700000000001-${'cd'.repeat(16)}.tmp`];
+  for (const s of stale) fs.writeFileSync(s, '{"half":');
+  // 以及一份**别的**目标的残留,和一份人手命名的 .tmp:都不该被这次清理碰到
+  const foreign = path.join(dir, `routes.json.1700000000002-${'ef'.repeat(16)}.tmp`);
+  const handmade = `${file}.tmp`;
+  fs.writeFileSync(foreign, '{"other":');
+  fs.writeFileSync(handmade, 'by hand');
+
+  const said = [];
+  writeJsonAtomic(file, { v: 2 }, { backup: true, onWarn: m => said.push(m) });
+
+  for (const s of stale) assert.ok(!fs.existsSync(s), `残留 ${path.basename(s)} 必须被清掉`);
+  assert.ok(fs.existsSync(foreign), '别的目标的残留不归这次管');
+  assert.ok(fs.existsSync(handmade), '人手命名的 .tmp 不是本模块的产物,不许动');
+  assert.ok(said.some(m => m.includes('临时残留')), `清理要出声;实得 ${JSON.stringify(said)}`);
+  // 残留被清掉之后,它们不会混进备份池
+  assert.ok(baksOf(dir, 'providers.json').every(n => !n.endsWith('.tmp')));
+});
+
+test('writeJsonAtomic:不开 backup 就不清残留(别让高频路径多一堆删除)', async t => {
+  const dir = fixture(t);
+  const file = path.join(dir, 'slots.json');
+  const stale = `${file}.1700000000000-${'ab'.repeat(16)}.tmp`;
+  fs.writeFileSync(stale, '{"half":');
+  writeJsonAtomic(file, { v: 1 });
+  assert.ok(fs.existsSync(stale), '没开 backup 时清理不该发生 —— 那是顺手活,绑在备份这一步上');
+});
+
+test('TMP_RE 只认本模块产出的临时名(留成 public 是因为有两个读者)', () => {
+  assert.ok(TMP_RE.test(`providers.json.1700000000000-${'ab'.repeat(16)}.tmp`));
+  assert.ok(!TMP_RE.test('providers.json.tmp'), '固定名 .tmp 不是本模块的(那是人手/别的工具的)');
+  assert.ok(!TMP_RE.test(`providers.json.1700000000000-${'ab'.repeat(15)}.tmp`), '随机段短一位就不是它');
+  assert.ok(!TMP_RE.test(`providers.json.1700000000000-${'AB'.repeat(16)}.tmp`), '随机段是大写 hex 不是它');
+  assert.ok(!TMP_RE.test('providers.json.bak-mixui-20260927-120000-000-abcd'), '备份不是临时文件');
+});

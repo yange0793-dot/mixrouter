@@ -994,7 +994,7 @@ test('deps 名单:createExplainer 绝不解构会改会话表的键(resolveTarge
   // 名单本身也钉住:新增 dep 必须显式改这条(而不是悄悄多一个能改状态的入口)
   assert.deepEqual(names.slice().sort(),
     ['findProvider', 'getRoutes', 'healthEligible', 'inCooldown', 'listPools', 'providerApp',
-      'resolveSlot', 'sessionCounts', 'storeOf', 'uiPort'].sort(),
+      'resolveSlot', 'sessionCounts', 'sessionSnapshot', 'storeOf', 'uiPort'].sort(),
     'deps 名单变了:请确认新入口是纯读的,再更新这条断言');
 
   // 反思式交叉验证:真传进去也不会被调用(源码断言 + 行为断言,两条一起才叫钉死)

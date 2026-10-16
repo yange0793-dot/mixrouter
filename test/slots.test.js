@@ -231,46 +231,210 @@ test('删除渠道自动摘除引用它的槽位', async () => {
   assert.ok(slots.codex.some(s => s.provider === 'ca'), '只摘被删渠道的槽');
 });
 
-test('路由预览端点 /api/routing/preview:复用真实 resolver,只读不改状态', async () => {
-  mod._state.slotMap = { claude: { haiku: { provider: 'pa', model: 'deepseek-v4-flash' } }, codex: {} };
-  mod._state.routes = { rules: [], default: { provider: 'pa', model: '' } };
-  // 命中槽位:predicted 落点 = 槽位绑定
-  let r = await api('/api/routing/preview', { app: 'claude', model: 'mixr-haiku' }, 'POST');
-  assert.equal(r.status, 200);
-  assert.equal(r.data.ok, true);
-  assert.equal(r.data.matched.via, 'slot');
-  assert.equal(r.data.matched.slot, 'haiku');
-  assert.equal(r.data.selection.predicted.model, 'deepseek-v4-flash');
-  assert.equal(r.data.selection.predicted.providerName, '大渠道');
-  // 敏感字段不外泄
-  assert.equal(r.text.includes('key-a'), false);
-  // 像别名但没这个槽 → 落回兜底(default 有 provider 才有落点),并给出 slot_fell_through 提醒
-  r = await api('/api/routing/preview', { app: 'claude', model: 'mixr-opus' }, 'POST');
-  assert.equal(r.status, 200);
-  assert.equal(r.data.ok, true);
-  assert.equal(r.data.matched.via, 'default');
-  assert.ok((r.data.warnings || []).some(w => w.code === 'slot_fell_through'));
-  // 预览不改真实状态:slotMap 原样(只读 dry-run)
-  assert.deepEqual(Object.keys(mod._state.slotMap.claude), ['haiku']);
-});
-
-test('sanitizeClaudeSlots 丢弃已废弃/未知的 claude 槽位名(fable 等),保留其余绑定原样', () => {
-  const cleaned = mod.sanitizeClaudeSlots({
-    main: { provider: 'pa', model: 'm', pool: [{ provider: 'pb' }], strategy: 'priority' },
-    fable: { provider: 'pa', model: 'z' },   // 已移除的槽:必须丢弃
-    bogus: { provider: 'pa' },               // 未知槽名:同样丢弃
-    haiku: { provider: 'pa', model: 'h' },
-  });
-  assert.deepEqual(Object.keys(cleaned).sort(), ['haiku', 'main']);
-  assert.equal('fable' in cleaned, false);
-  // 保留的槽连 pool/strategy 一起原样带过,不被清理动到
-  assert.deepEqual(cleaned.main, { provider: 'pa', model: 'm', pool: [{ provider: 'pb' }], strategy: 'priority' });
-  // 空/非对象输入不抛
-  assert.deepEqual(mod.sanitizeClaudeSlots(null), {});
-  assert.deepEqual(mod.sanitizeClaudeSlots(undefined), {});
-  assert.deepEqual(mod.sanitizeClaudeSlots('nope'), {});
+test('冷启动清理废弃Claude槽但不改磁盘、客户端配置或Codex自定义槽', () => {
+  const { spawnSync } = require('node:child_process');
+  const file = path.join(TMP, 'slots.json');
+  const main = { provider: 'pa', model: 'm', pool: [{ provider: 'pb' }], strategy: 'priority', dropTools: ['Bash'] };
+  const raw = { version: 1, claude: { main, fable: { provider: 'pa' }, bogus: { provider: 'pa' } }, codex: { fable: { provider: 'ca' } } };
+  fs.writeFileSync(file, JSON.stringify(raw));
+  const settings = fs.readFileSync(process.env.MIXR_CLAUDE_SETTINGS, 'utf8');
+  const child = spawnSync(process.execPath, ['-e', `
+    const mod = require(${JSON.stringify(path.resolve(__dirname, '../mixrouter.js'))});
+    console.log(JSON.stringify(mod._state.slotMap));
+  `], { env: process.env, encoding: 'utf8', timeout: 10000 });
+  assert.equal(child.status, 0, child.stderr);
+  assert.deepEqual(JSON.parse(child.stdout), { claude: { main }, codex: raw.codex });
+  assert.equal(fs.readFileSync(file, 'utf8'), JSON.stringify(raw), '加载清理不擅自落盘');
+  assert.equal(fs.readFileSync(process.env.MIXR_CLAUDE_SETTINGS, 'utf8'), settings);
 });
 
 after(async () => {
   await Promise.all([ui, proxy, upstream].map(s => new Promise(ok => s.close(ok))));
+});
+
+// ---------------------------------------------------------------- 落盘失败时内存不许先动
+// PUT /api/slots 以前是边改 slotMap 边校验、最后 saveSlots()。落盘失败时接口回 500,
+// 而**内存里已经改了** —— 槽位解析读的正是内存,所以那次"失败"的保存其实当场生效了;
+// 重启之后盘上还是旧的,又"改回来"。实测(探针,让原子替换抛 EIO):HTTP 500,
+// 内存 subagent.model 已是新值,盘上还是旧值。
+test('PUT /api/slots 落盘失败:接口回 500,且内存与盘都不许变(此前内存会先动)', async () => {
+  const ch = await api('/api/providers', { app: 'claude', name: 'SLOT-RB', base_url: 'http://127.0.0.1:8999', api_key: 'sk-x', models: ['m'] });
+  const id = ch.data.id;
+  const put = await api('/api/slots', { claude: { subagent: { provider: id, model: 'ORIGINAL' } } }, 'PUT');
+  assert.equal(put.status, 200, `夹具:槽位写入失败 ${put.text}`);
+  const live = () => mod.slotsPublic().claude.find(s => s.name === 'subagent').model;
+  const onDisk = () => JSON.parse(fs.readFileSync(path.join(TMP, 'slots.json'), 'utf8')).claude.subagent.model;
+  assert.equal(live(), 'ORIGINAL');
+
+  const realRename = fs.renameSync;
+  fs.renameSync = (from, to) => {
+    if (String(to).endsWith('slots.json')) throw Object.assign(new Error('simulated'), { code: 'EIO' });
+    return realRename(from, to);
+  };
+  let r;
+  try { r = await api('/api/slots', { claude: { subagent: { provider: id, model: 'CHANGED' } } }, 'PUT'); }
+  finally { fs.renameSync = realRename; }
+
+  assert.equal(r.status, 500, `夹具:这次写入必须失败(实得 ${r.status} ${r.text})`);
+  assert.equal(live(), 'ORIGINAL', '内存必须回滚 —— 槽位解析读的是内存,不然"保存失败"当场就生效了');
+  assert.equal(onDisk(), 'ORIGINAL', '盘上当然也不能变');
+});
+
+test('PUT /api/routes 落盘失败:接口回 500,且内存与盘都不许变(此前内存会先动)', async () => {
+  const ch = await api('/api/providers', { app: 'claude', name: 'ROUTE-RB', base_url: 'http://127.0.0.1:8999', api_key: 'sk-x', models: ['m'] });
+  const id = ch.data.id;
+  const put = await api('/api/routes', { rules: [{ id: 'rb1', provider: id, match: 'ORIGINAL' }] }, 'PUT');
+  assert.equal(put.status, 200, `夹具:路由写入失败 ${put.text}`);
+  const live = () => (mod._state.routes.rules || []).find(x => x.id === 'rb1').match;
+  const onDisk = () => JSON.parse(fs.readFileSync(path.join(TMP, 'routes.json'), 'utf8')).rules.find(x => x.id === 'rb1').match;
+  assert.equal(live(), 'ORIGINAL');
+
+  const realRename = fs.renameSync;
+  fs.renameSync = (from, to) => {
+    if (String(to).endsWith('routes.json')) throw Object.assign(new Error('simulated'), { code: 'EIO' });
+    return realRename(from, to);
+  };
+  let r;
+  try { r = await api('/api/routes', { rules: [{ id: 'rb1', provider: id, match: 'CHANGED' }] }, 'PUT'); }
+  finally { fs.renameSync = realRename; }
+
+  assert.equal(r.status, 500, `夹具:这次写入必须失败(实得 ${r.status} ${r.text})`);
+  assert.equal(live(), 'ORIGINAL', '内存必须回滚 —— 转发读的是内存,不然"保存失败"的新规则已经在路由了');
+  assert.equal(onDisk(), 'ORIGINAL', '盘上当然也不能变');
+});
+
+// 把"在走路由"这件事退回直连态(内存与盘上 providers.json 一起改)。
+// 本文件里别的用例可能已经切过路由,而"失败后 current 要回到原值"在**原值就是 @router**
+// 时恒真 —— 这个坑在 claude-split 那边实测踩到过,这里显式把起点摆正。
+function resetCurrentToDirect() {
+  const pf = path.join(TMP, 'providers.json');
+  if (fs.existsSync(pf)) {
+    const raw = JSON.parse(fs.readFileSync(pf, 'utf8'));
+    raw.current = { ...raw.current, claude: null };
+    fs.writeFileSync(pf, JSON.stringify(raw, null, 2) + '\n');
+  }
+  mod._state.current = { ...mod._state.current, claude: null };
+  assert.notEqual(mod._state.current.claude, mod.ROUTER_ID, '夹具:起点必须是"没在走路由"');
+}
+
+// ---------------------------------------------------------------- 切换客户端失败时必须整体回退
+// 这条与 claude-split / 删渠道 / PUT /api/slots 是**同一个形状**,只是位置不同:
+// 写路径的先后顺序与它自己那句注释正好相反(注释写"切换失败不该写渠道库",代码是
+// 先写客户端、后 saveStore)。于是一旦渠道库落盘失败,接口回 500,而**用户的
+// ~/.claude/settings.json 已经被改成路由模式了** —— 他以为没切成。
+//
+// 这两扇门(直连与路由)是控制台的两个主按钮,所以两扇都要有一条,不能只验一扇。
+// 断言的是"客户端配置一个字节都没变",不是"接口回了 500":后者在缺陷存在时也是 500。
+function blockProvidersWrite() {
+  const real = fs.renameSync;
+  fs.renameSync = (from, to) => {
+    if (String(to).endsWith('providers.json')) throw Object.assign(new Error('simulated'), { code: 'EIO' });
+    return real(from, to);
+  };
+  return () => { fs.renameSync = real; };
+}
+// 反过来:让**客户端配置**那一步失败(渠道库那一步已经成功落盘)。
+function blockClientWrite() {
+  const real = fs.renameSync;
+  fs.renameSync = (from, to) => {
+    if (String(to).endsWith('settings.json')) throw Object.assign(new Error('simulated'), { code: 'EIO' });
+    return real(from, to);
+  };
+  return () => { fs.renameSync = real; };
+}
+
+test('切路由模式:渠道库落盘失败时,客户端配置一个字节都不许变', async () => {
+  const before = fs.readFileSync(process.env.MIXR_CLAUDE_SETTINGS, 'utf8');
+  resetCurrentToDirect();                       // 起点必须是"没在走路由",否则断言恒真
+  const currentBefore = mod._state.current.claude;
+  const restore = blockProvidersWrite();
+  let r;
+  try { r = await api('/api/router/claude', {}); } finally { restore(); }
+  assert.equal(r.status, 500, `夹具:这次切换必须失败(实得 ${r.status} ${r.text})`);
+  assert.match(r.data.error, /写入渠道库失败/, `要能看出是哪一步没成;实得 ${r.text}`);
+  assert.equal(fs.readFileSync(process.env.MIXR_CLAUDE_SETTINGS, 'utf8'), before,
+    '渠道库都没写进去,客户端就不该被指到本机代理上');
+  assert.equal(mod._state.current.claude, currentBefore, '内存 current 要回到原样(它根本没被改成 @router)');
+});
+
+test('直连切换:渠道库落盘失败时,客户端配置同样一个字节都不许变', async () => {
+  const before = fs.readFileSync(process.env.MIXR_CLAUDE_SETTINGS, 'utf8');
+  resetCurrentToDirect();
+  const restore = blockProvidersWrite();
+  let r;
+  try { r = await api('/api/switch/pa', { app: 'claude' }); } finally { restore(); }
+  assert.equal(r.status, 500, `夹具:这次切换必须失败(实得 ${r.status} ${r.text})`);
+  assert.match(r.data.error, /写入渠道库失败/, `要能看出是哪一步没成;实得 ${r.text}`);
+  assert.equal(fs.readFileSync(process.env.MIXR_CLAUDE_SETTINGS, 'utf8'), before,
+    '直连切换失败时,客户端的 BASE_URL/AUTH_TOKEN 不该被换成这个渠道的');
+  assert.equal(mod._state.current.claude, null);
+});
+
+test('切路由模式:客户端配置写不进去时,渠道库的 current 必须退回原样', async () => {
+  resetCurrentToDirect();
+  const currentBefore = mod._state.current.claude;
+  const liveBefore = fs.readFileSync(process.env.MIXR_CLAUDE_SETTINGS, 'utf8');
+  const restore = blockClientWrite();
+  let r;
+  try { r = await api('/api/router/claude', {}); } finally { restore(); }
+  assert.equal(r.status, 500, `夹具:这次切换必须失败(实得 ${r.status} ${r.text})`);
+  assert.match(r.data.error, /写入客户端配置失败/, `要能看出是哪一步没成;实得 ${r.text}`);
+  assert.equal(fs.readFileSync(process.env.MIXR_CLAUDE_SETTINGS, 'utf8'), liveBefore, '客户端没写成就该保持原样');
+  // 这一步最容易漏:客户端没切过去,而渠道库已经把 current 记成 @router 了 ——
+  // 那时控制台显示"走路由"、实际客户端直连,重启后两边也不会自己收敛。
+  assert.equal(mod._state.current.claude, currentBefore, '内存 current 要退回去');
+  const onDisk = JSON.parse(fs.readFileSync(path.join(TMP, 'providers.json'), 'utf8'));
+  assert.equal(onDisk.current.claude, currentBefore, 'current 是落过盘的,回退也必须写回盘上');
+});
+
+// ---------------------------------------------------------------- 切换门上的备份池轮换预警
+// /api/switch 与 /api/router 都会写渠道库(saveStore),池满时都会轮换掉最老那份备份。
+// 但两扇门都**没取走**暂存里的那句预警:用户点完"切换"只看到成功,而被清掉的那份备份
+// 不再有人提。控制台那两扇门本来就在用 toastWithBackupWarnings —— 是服务端没把话说出来。
+// 三扇门都要各验一次,不能只验一扇:它们是三条独立的返回语句(同一批里已经栽过一次)。
+function fillBackupPool() {
+  // 把 providers.json 的备份池垫满。两件事都要做,少一件这次切换就不会轮换、断言就是空的:
+  //   · 活文件本身要存在 —— `backupFile` 在源文件不存在时返回 null 直接不做(它的既有约定),
+  //     而本文件的 beforeEach 每次都把 TMP 整个删掉,所以每个用例的 providers.json 都是新的;
+  //   · 备份要够 keep 份以上,写这一次才会顶掉东西。
+  const dir = TMP;
+  const base = 'providers.json';
+  fs.writeFileSync(path.join(dir, base), JSON.stringify({ version: 2, current: { claude: null, codex: null, zcode: null }, claude: [], codex: [] }, null, 2) + '\n');
+  for (let i = 0; i < 6; i++) {
+    fs.writeFileSync(path.join(dir, `${base}.bak-mixui-2026010100000${i}-000-abcd`), 'x');
+  }
+  return () => fs.readdirSync(dir).filter(f => f.startsWith(base + '.bak-mixui-'));
+}
+// 一次写入会真删掉哪几份:写前写后各列一次目录,取差集 —— 不靠猜名字,靠盘上的事实。
+function rotationOf(write) {
+  const before = fs.readdirSync(TMP).filter(f => f.startsWith('providers.json.bak-mixui-')).sort();
+  return write().then(res => {
+    const after = fs.readdirSync(TMP).filter(f => f.startsWith('providers.json.bak-mixui-')).sort();
+    return { res, deleted: before.filter(n => !after.includes(n)) };
+  });
+}
+
+test('两扇切换门带回的备份轮换预警:要出现在响应体里,且说的就是真被删掉的那一份', async () => {
+  for (const [route, label] of [['/api/router/claude', '切路由模式'], ['/api/switch/pa', '直连切换']]) {
+    resetCurrentToDirect();
+    const cleanup = fillBackupPool();
+    const { res, deleted } = await rotationOf(() => api(route, route.startsWith('/api/switch') ? { app: 'claude' } : {}));
+    assert.equal(res.status, 200, `${label}: 切换本身要成功(实得 ${res.status} ${res.text})`);
+    assert.ok(deleted.length, `${label}: 夹具 —— 这次切换必须真的轮换掉一份备份(否则断言是空的)`);
+    const w = res.data.warnings;
+    assert.ok(Array.isArray(w) && w.length, `${label}: 响应体里必须带上轮换预警;实得 ${JSON.stringify(w)}`);
+    assert.ok(deleted.every(d => w.some(line => line.includes(d))),
+      `${label}: 预警里点名的必须就是真被删的那份(实删 ${deleted.join('、')},报 ${JSON.stringify(w)})`);
+    cleanup();
+  }
+});
+
+test('切换门不轮换时不出声(不能变成每次切换都喊一句)', async () => {
+  resetCurrentToDirect();
+  const before = fs.readdirSync(TMP).filter(f => f.startsWith('providers.json.bak-mixui-'));
+  const r = await api('/api/router/claude', {});
+  assert.equal(r.status, 200);
+  const after = fs.readdirSync(TMP).filter(f => f.startsWith('providers.json.bak-mixui-'));
+  assert.equal(after.length, before.length, '夹具:这次没有轮换');
+  assert.equal(r.data.warnings, undefined, '没有轮换就不该报 —— 否则每次切换都在喊,真出事那次会被淹掉');
 });

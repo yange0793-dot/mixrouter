@@ -80,6 +80,60 @@ test('mixctl route zcode sends protocol and describes registration rather than a
   assert.equal(requests.length, 0);
 });
 
+test('mixctl split --apply:服务端带回的备份轮换预警要打在终端上', async t => {
+  // /api/claude/split 的 warnings 里并着两份:渠道库那份(drainStoreWarnings)与客户端配置那份
+  // (switchClaudeRouter → backupWithWatch)。池满时最老那份在本次写入过程中已经被清掉,
+  // 只留在服务端日志里的话,命令行用户看不见 —— 而这条命令恰好就是"改客户端配置"的那条。
+  const WARN = '本次备份将顶掉 1 份 —— providers.json.bak-mixui-20260101-000000-000-abcd。';
+  const requests = [];
+  const server = http.createServer((req, res) => {
+    let body = '';
+    req.on('data', chunk => { body += chunk; });
+    req.on('end', () => {
+      requests.push({ path: req.url, body: JSON.parse(body) });
+      res.setHeader('Content-Type', 'application/json');
+      res.end(JSON.stringify({
+        ok: true, applied: true, warnings: [WARN],
+        slots: [{ name: 'main', provider_name: 'Alpha', model: 'm' }, { name: 'subagent', provider_name: 'Beta', model: 'm2' }],
+      }));
+    });
+  });
+  await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
+  t.after(() => new Promise(resolve => server.close(resolve)));
+  const port = server.address().port;
+
+  const applied = await run(['split', 'p1', 'm', 'p2', 'm2', '--apply'], port);
+  assert.equal(applied.code, 0);
+  assert.ok(applied.output.includes(WARN), `预警必须露面;实得 ${JSON.stringify(applied.output)}`);
+  assert.match(applied.output, /已写入 Claude Code 路由别名/, '成功那句不能被顶掉');
+  assert.deepEqual(requests.pop(), {
+    path: '/api/claude/split',
+    body: { main: { provider: 'p1', model: 'm' }, subagent: { provider: 'p2', model: 'm2' }, apply: true },
+  });
+});
+
+test('mixctl route:服务端带回的备份轮换预警要打在终端上(切换也会写渠道库)', async t => {
+  // /api/router 写渠道库(saveStore),池满时会轮换掉最老那份备份 —— 它带的 warnings
+  // 里既有客户端配置那份、也有渠道库那份。命令行不打印出来,用户就只看到"已切到路由模式"。
+  const WARN = '本次备份将顶掉 1 份 —— providers.json.bak-mixui-20260101-000000-000-abcd。';
+  const server = http.createServer((req, res) => {
+    let body = '';
+    req.on('data', chunk => { body += chunk; });
+    req.on('end', () => {
+      res.setHeader('Content-Type', 'application/json');
+      res.end(JSON.stringify({ ok: true, live: { base_url: 'http://127.0.0.1:8787' }, warnings: [WARN] }));
+    });
+  });
+  await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
+  t.after(() => new Promise(resolve => server.close(resolve)));
+  const port = server.address().port;
+  const r = await run(['route', 'claude'], port);
+  assert.equal(r.code, 0);
+  assert.ok(r.output.includes(WARN), `预警必须露面;实得 ${JSON.stringify(r.output)}`);
+  assert.match(r.output, /已切到路由模式/, '成功那句不能被顶掉');
+});
+
+
 test('mixctl explain 把模型名 POST 给 /api/routing/preview 并渲染预测落点/提醒', async t => {
   const requests = [];
   const server = http.createServer((req, res) => {
@@ -111,20 +165,20 @@ test('mixctl explain 把模型名 POST 给 /api/routing/preview 并渲染预测�
 
   const hit = await run(['explain', 'mixr-haiku'], port);
   assert.equal(hit.code, 0);
-  assert.deepEqual(requests.at(-1), { path: '/api/routing/preview', body: { app: 'claude', model: 'mixr-haiku', context: {} } });
-  assert.match(hit.output, /槽位别名/);
-  assert.match(hit.output, /大渠道 @ deepseek-v4-flash/);
+  assert.deepEqual(requests.at(-1), { path: '/api/routing/preview', body: { app: 'claude', model: 'mixr-haiku' } });
+  assert.match(hit.output, /命中: slot/);
+  assert.match(hit.output, /大渠道 \(pa\) @ deepseek-v4-flash/);
 
   const miss = await run(['explain', 'mixr-opus'], port);
   assert.equal(miss.code, 0);
-  assert.match(miss.output, /兜底路由/);
+  assert.match(miss.output, /命中: default \(兜底\)/);
   assert.match(miss.output, /slot_fell_through/);
 
   // 缺模型名 → 用法提示 + 非零退出,且不打服务端
   const before = requests.length;
   const usage = await run(['explain'], port);
   assert.equal(usage.code, 1);
-  assert.match(usage.output, /用法: mixctl explain/);
+  assert.match(usage.output, /mixctl explain/);
   assert.equal(requests.length, before, '缺参数时不应发预览请求');
 
   // 位置式解析:flag 值等于 'codex' 不得把预览的 app 翻成 codex
@@ -132,9 +186,15 @@ test('mixctl explain 把模型名 POST 给 /api/routing/preview 并渲染预测�
   assert.deepEqual(requests.at(-1).body, { app: 'claude', model: 'mixr-haiku', context: { ua: 'codex' } },
     "flag 值 'codex' 不能被当成组选择器");
   // 位置式解析:模型名正好等于某 flag 值时,仍能被识别为模型(不误报缺模型)
-  await run(['explain', 'mixr-haiku', '--session', 'mixr-haiku'], port);
-  assert.deepEqual(requests.at(-1).body, { app: 'claude', model: 'mixr-haiku', context: { session: 'mixr-haiku' } },
+  await run(['explain', 'mixr-haiku', '--body', 'mixr-haiku'], port);
+  assert.deepEqual(requests.at(-1).body, { app: 'claude', model: 'mixr-haiku', context: { bodyText: 'mixr-haiku' } },
     '与 flag 值同名的模型仍应被识别');
+  // 会话键按完整前缀键校验(cc:/cx:/fp:/cxf:),短 id 在本地就被拦下
+  const shortId = await run(['explain', 'mixr-haiku', '--session', 'mixr-haiku'], port);
+  assert.equal(shortId.code, 1);
+  assert.match(shortId.output, /完整会话键/);
+  await run(['explain', 'mixr-haiku', '--session', 'cc:full-key-here'], port);
+  assert.deepEqual(requests.at(-1).body, { app: 'claude', model: 'mixr-haiku', context: { session: 'cc:full-key-here' } });
 });
 
 test('mixctl gc:默认预览不动盘,--apply 才清理,且只碰 logs/ 下的本模块产物', async t => {

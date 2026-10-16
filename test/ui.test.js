@@ -115,10 +115,13 @@ async function harness(data = fixture()) {
   const requests = [];
   const slots = structuredClone(data.slots || { claude: [], codex: [] });
   let failState = false;
-  const windowListeners = new Map();
+  // windowListeners 供压缩窗口的 beforeunload 断言;intervals 让分槽统计的 5 秒自动刷新能被手动触发。
+  const windowListeners = new Map(), intervals = new Map();
+  let timerId = 0;
   const context = vm.createContext({
     document, window: { addEventListener(name, callback) { (windowListeners.get(name) || windowListeners.set(name, []).get(name)).push(callback); } }, console, URL, URLSearchParams, AbortController, structuredClone,
-    setTimeout() { return 1; }, clearTimeout() {}, setInterval() { return 1; }, clearInterval() {},
+    setTimeout() { return 1; }, clearTimeout() {},
+    setInterval(fn) { const id = ++timerId; intervals.set(id, fn); return id; }, clearInterval(id) { intervals.delete(id); },
     fetch: async (url, options = {}) => {
       const body = options.body ? JSON.parse(options.body) : undefined;
       requests.push({ url, method: options.method || 'GET', body });
@@ -174,7 +177,7 @@ async function harness(data = fixture()) {
   script.runInContext(context);
   await run('refreshTask');
   return {
-    data, get, run, requests, document, listeners, windowListeners, tabs,
+    data, get, run, requests, document, listeners, windowListeners, tabs, intervals,
     disconnect(value = true) { failState = value; },
     async confirm(code) { const result = run(code); run('finishConfirm(true)'); await result; },
   };
@@ -561,6 +564,171 @@ test('窗口面板事件不污染通用路由草稿，未保存窗口值阻止�
   assert.equal(event.returnValue, '');
 });
 
+test('渠道直连开关读取并提交布尔值，不触碰客户端配置', async () => {
+  const data = fixture(); data.providers.claude[0].direct = true;
+  const h = await harness(data);
+  assert.match(h.get('prov-grid').innerHTML, /<span class="tag">直连<\/span>/);
+  h.run("openProvider('a1')");
+  assert.equal(h.get('m-direct').checked, true);
+  h.get('m-direct').checked = false;
+  await h.run('saveProvider()');
+  assert.equal(h.requests.findLast(r => r.url === '/api/providers/a1' && r.method === 'PUT').body.direct, false);
+  h.run('openProvider()');
+  assert.equal(h.get('m-direct').checked, false);
+  h.get('m-name').value = 'Direct'; h.get('m-base').value = 'https://direct.example';
+  h.get('m-direct').checked = true;
+  await h.run('saveProvider()');
+  assert.equal(h.requests.findLast(r => r.url === '/api/providers' && r.method === 'POST').body.direct, true);
+  assert.equal(h.requests.some(r => /^\/api\/(switch|router)\//.test(r.url)), false);
+});
+
+test('失败分类筛选独立于状态，清空时同时移除 err_class', async () => {
+  const h = await harness();
+  h.get('f-errclass').value = 'stream_aborted';
+  await h.run('loadLogs()');
+  let query = new URL(h.requests.findLast(r => r.url.startsWith('/api/logs?')).url, 'http://localhost').searchParams;
+  assert.equal(query.get('err_class'), 'stream_aborted');
+  assert.equal(query.has('status'), false);
+  h.get('f-status').value = 'err';
+  await h.run('loadLogs()');
+  query = new URL(h.requests.findLast(r => r.url.startsWith('/api/logs?')).url, 'http://localhost').searchParams;
+  assert.equal(query.get('status'), 'err');
+  assert.equal(query.get('err_class'), 'stream_aborted');
+  h.run('clearFilters()');
+  assert.equal(h.get('f-errclass').value, '');
+  assert.equal(h.get('f-status').value, '');
+});
+
+function slotStatsFixture() {
+  return { reqs: 28, ok_rate: 100, inTok: 900, outTok: 90, cache: 7,
+    by_slot: {
+      subagent: { reqs: 23, in: 12345, out: 678, cache: 91 },
+      none: { reqs: 3, in: 10, out: 0, cache: 0 },
+      unknown: { reqs: 2, in: 20, out: 3, cache: 1 },
+    },
+    scope: { source: 'memory', timezone: 'UTC', capacity: 500, since: null, until: null, inclusive: true },
+    range: { from: '2026-09-28T23:30:00.000Z', to: '2026-09-29T01:15:00.000Z' },
+  };
+}
+function mockSlotStats(h, stats) {
+  h.run(`globalThis.slotStatsResponse = ${JSON.stringify(stats)};
+    globalThis.statsFetch = fetch;
+    fetch = async (url, options) => url === '/api/stats'
+      ? { ok: true, json: async () => structuredClone(slotStatsResponse) } : statsFetch(url, options);`);
+}
+
+test('请求日志页分槽表使用真实 stats.by_slot，不从日志、模型别名或当前配置重推', async () => {
+  const data = fixture();
+  data.stats.by_slot = { wrongStateSlot: { reqs: 999, in: 999, out: 999, cache: 999 } };
+  const h = await harness(data), stats = slotStatsFixture();
+  stats.by_slot['<img src=x onerror="bad()">'] = { reqs: 1, in: 2, out: 3, cache: 4 };
+  stats.by_slot.constructor = { reqs: 5, in: 6, out: 7, cache: 8 };
+  mockSlotStats(h, stats);
+  h.get('f-app').value = 'codex'; h.get('f-model').value = 'mixr-main';
+  await h.run('loadLogs(); loadStats()');
+  const rows = h.get('slot-stats-body').innerHTML;
+  assert.match(rows, /subagent<\/th><td>23<\/td><td>12345<\/td><td>678<\/td><td>91<\/td>/);
+  assert.match(rows, /未命中槽（none）/);
+  assert.match(rows, /旧日志未知（unknown）/);
+  assert.match(rows, /<th scope="row">constructor<\/th><td>5<\/td>/);
+  assert.match(rows, /&lt;img src=x onerror=&quot;bad\(\)&quot;&gt;/);
+  assert.doesNotMatch(rows, /<img|wrongStateSlot|mixr-main/);
+  assert.equal(h.get('logs-body').innerHTML, '', '空日志列表不能让服务器分槽统计归零');
+  assert.equal(h.get('slot-stats-table').hidden, false);
+  assert.match(h.get('slot-stats-scope').textContent, /内存.*500.*不是全天.*不是费用.*日志筛选.*独立/);
+  assert.match(h.get('slot-stats-scope').textContent, /2026-09-28T23:30:00.000Z.*2026-09-29T01:15:00.000Z.*UTC/);
+  assert.match(html, /id="slot-stats-title">分槽用量/);
+});
+
+test('分槽统计区分空窗口、字段未提供、陈旧快照和网络失败，不补假零', async () => {
+  const h = await harness();
+  await h.run('loadStats()');
+  assert.match(h.get('slot-stats-status').textContent, /未提供/);
+  assert.equal(h.get('slot-stats-table').hidden, true);
+  assert.equal(h.get('slot-stats-body').innerHTML, '');
+  const stats = slotStatsFixture();
+  stats.by_slot.subagent = { reqs: 23, in: 0, out: null };
+  mockSlotStats(h, stats); await h.run('loadStats()');
+  assert.match(h.get('slot-stats-body').innerHTML, /subagent<\/th><td>23<\/td><td>0<\/td><td>未提供<\/td><td>未提供<\/td>/);
+  const rows = h.get('slot-stats-body').innerHTML;
+  h.run('delete slotStatsResponse.by_slot'); await h.run('loadStats()');
+  assert.equal(h.get('slot-stats-body').innerHTML, rows);
+  assert.match(h.get('slot-stats-status').textContent, /未提供.*陈旧.*上次/);
+  h.run("fetch = async () => { throw new Error('simulated stats disconnect'); }");
+  await h.run('loadStats()');
+  assert.equal(h.get('slot-stats-body').innerHTML, rows);
+  assert.match(h.get('slot-stats-status').textContent, /读取失败.*陈旧/);
+  assert.match(h.get('logs-error').textContent, /统计读取失败/);
+  h.run(`fetch = async () => ({ ok: true, json: async () => (${JSON.stringify({ ...slotStatsFixture(), reqs: 0, by_slot: {}, range: { from: null, to: null } })}) });`);
+  await h.run('loadStats()');
+  assert.equal(h.get('slot-stats-body').innerHTML, '');
+  assert.equal(h.get('slot-stats-table').hidden, true);
+  assert.match(h.get('slot-stats-status').textContent, /当前内存窗口没有请求/);
+  assert.doesNotMatch(h.get('slot-stats-status').textContent, /陈旧/);
+  assert.equal(h.get('logs-error').classList.contains('show'), false);
+  const firstFail = await harness();
+  firstFail.run("fetch = async () => { throw new Error('offline'); }");
+  await firstFail.run('loadStats()');
+  assert.match(firstFail.get('slot-stats-status').textContent, /读取失败.*尚无/);
+  assert.equal(firstFail.get('slot-stats-body').innerHTML, '');
+});
+
+test('分槽统计忽略过期异步响应，刷新不更换编辑节点或丢草稿焦点', async () => {
+  const data = fixture();
+  data.compact = { key_selection_supported: true, revision: 'rev-one', mode: 'single', selection: { provider: 'a1', model: 'claude-special', key_id: '' }, providers: [data.providers.claude[0]], rules: [] };
+  const h = await harness(data); mockSlotStats(h, slotStatsFixture());
+  h.run("pickCompactModel('__custom__'); setCompactCustom('unfinished-model'); setWindowValue('300k'); routesDraft.rules[0].match = 'unfinished-rule'; markRoutesDirty()");
+  const field = h.get('compact-model-custom'); field.value = 'unfinished-model'; field.focus();
+  const rules = h.get('rules-box'), writes = rules.htmlWrites;
+  h.run('globalThis.pendingStats = []; fetch = () => new Promise(resolve => pendingStats.push(resolve))');
+  const first = h.run('loadStats()'), second = h.run('loadStats()');
+  h.run('pendingStats[1]({ ok: true, json: async () => slotStatsResponse })'); await second;
+  const currentRows = h.get('slot-stats-body').innerHTML;
+  h.run('pendingStats[0]({ ok: true, json: async () => ({ reqs: 0 }) })'); await first;
+  assert.equal(h.get('slot-stats-body').innerHTML, currentRows);
+  assert.doesNotMatch(h.get('slot-stats-status').textContent, /未提供|陈旧/);
+  h.run('fetch = statsFetch'); await h.run('refresh()');
+  assert.equal(h.get('compact-model-custom'), field);
+  assert.equal(h.document.activeElement, field);
+  assert.equal(field.value, 'unfinished-model');
+  assert.equal(h.get('window-value').value, '300k');
+  assert.equal(h.run('routesDraft.rules[0].match'), 'unfinished-rule');
+  assert.equal(rules.htmlWrites, writes);
+});
+
+test('日志页进入与五秒自动刷新都读取分槽统计，关闭刷新后不请求', async () => {
+  const h = await harness(); mockSlotStats(h, slotStatsFixture());
+  h.run('document.querySelector(\'nav a[data-view="logs"]\').click()');
+  await new Promise(resolve => setImmediate(resolve));
+  assert.match(h.get('slot-stats-body').innerHTML, /subagent<\/th><td>23<\/td>/);
+  const filter = h.get('f-model'); filter.value = 'unfinished-filter'; filter.focus();
+  h.run('slotStatsResponse.by_slot.subagent.reqs = 29');
+  h.intervals.get(h.run('logsTimer'))();
+  await new Promise(resolve => setImmediate(resolve));
+  assert.match(h.get('slot-stats-body').innerHTML, /subagent<\/th><td>29<\/td>/);
+  assert.equal(h.document.activeElement, filter);
+  assert.equal(filter.value, 'unfinished-filter');
+  h.get('logs-auto').checked = false;
+  h.run('slotStatsResponse.by_slot.subagent.reqs = 31');
+  h.intervals.get(h.run('logsTimer'))();
+  await new Promise(resolve => setImmediate(resolve));
+  assert.match(h.get('slot-stats-body').innerHTML, /subagent<\/th><td>29<\/td>/);
+});
+
+test('五个固定槽无 fable，模型编辑保持备池的部分更新语义', async () => {
+  const data = fixture();
+  data.slots.claude[0].pool = [{ provider: 'a2', model: 'backup-model' }];
+  data.slots.claude[0].strategy = 'priority';
+  const h = await harness(data);
+  assert.equal(h.run('Object.keys(SLOT_LABELS).length'), 5);
+  assert.equal(h.run('SLOT_LABELS.fable'), undefined);
+  assert.doesNotMatch(h.get('slots-rows').innerHTML, /mixr-fable/);
+  await h.run("setSlot('claude', 'main', 'model', 'new-model')");
+  const body = h.requests.findLast(r => r.url === '/api/slots' && r.method === 'PUT').body;
+  assert.deepEqual(body, { claude: { main: { provider: 'a1', model: 'new-model' } } });
+  assert.deepEqual(data.slots.claude[0].pool, [{ provider: 'a2', model: 'backup-model' }]);
+});
+
 test('ZCode is a client over two protocol stores; counts never duplicate the repository', async () => {
   const h = await harness();
   h.run("setApp('zcode'); setZcodeWire('anthropic')");
@@ -919,4 +1087,106 @@ test('路由绑了已删除的渠道时,控制台要把那个幽灵摆出来,而
   assert.equal((box().match(/渠道已删除（/g) || []).length, 1, '移除后池里不该再有幽灵项');
   assert.match(box(), /目标渠道<select[^>]*><option value="">未绑定<\/option><option value="pmu48wblh75h6" selected>⚠ 渠道已删除/,
     '第 1 条规则的单选幽灵仍在(它本来就该在,等用户自己改选)');
+});
+
+test('写入配置带回的备份池轮换:并进同一条提示显示,且用 warn 样式(不是 ok,也不是 err)', async () => {
+  // 服务端在备份池满时会把"这一份顶掉了谁"塞进响应体(mixrouter.js 的 backupWithWatch)。
+  // 前端要做对两件事:把那句话**显示出来**,以及别把基调定错——配置确实写成功了,用 err 会
+  // 让人以为失败,用 ok 又会盖掉"有东西被清出池了"。同一个 #toast 只能显示一条,所以并进去。
+  const h = await harness();
+  const warn = '保留池已满(5/5):本次备份将顶掉 1 份 —— settings.json.bak-mixui-20260101-000000-000-abcd。';
+  h.run(`api = async () => ({ ok: true, app: 'claude', live: {}, warnings: [${JSON.stringify(warn)}] })`);
+  await h.confirm("switchProvider('a1')");
+  const t = h.get('toast');
+  assert.equal(t.className, 'warn', '基调必须是 warn:成功但有轮换');
+  assert.ok(t.textContent.includes(warn), `轮换那句必须露面;实得 ${JSON.stringify(t.textContent)}`);
+  assert.ok(t.textContent.includes('已写入'), '成功那句不能被顶掉(同一条提示里两句并存)');
+});
+
+test('没有备份池轮换时保持原样:ok 基调,提示里不出现"顶掉"字样', async () => {
+  const h = await harness();
+  await h.confirm("switchProvider('a1')");
+  const t = h.get('toast');
+  assert.equal(t.className, 'ok', '没有轮换就是普通成功');
+  assert.ok(!t.textContent.includes('顶掉'), '不许无中生有一条轮换提示');
+});
+
+// ---------------------------------------------------------------- 渠道库备份轮换的出口
+// 渠道库(providers.json)只留 5 份备份,而**每次保存渠道都写一次库** —— 池满之后每一次
+// 保存都在顶掉最老的那一份。服务端把这件事放进响应体的 warnings(mixrouter.js 的
+// drainStoreWarnings),前端要做的是**把它显示出来**并保持成功基调。
+// 这四条钉的是四扇不同的门:保存、切换生效 Key、启停、删除。少接一扇,用户在那扇门上
+// 就还是"看着一切正常,备份却在悄悄少"。
+
+const ROTATION_WARN = '本次备份将顶掉 1 份 —— providers.json.bak-mixui-20260101-000000-000-abcd。';
+
+test('保存渠道带回备份轮换:并进同一条提示、warn 基调,且不报"失败"', async () => {
+  const h = await harness();
+  // 覆写 fetch:只要打到写渠道库的接口,就把轮换预警放进响应体(与真实服务端同形)。
+  h.run(`__realFetch = fetch; fetch = async (url, options = {}) => {
+    const res = await __realFetch(url, options);
+    if (String(url).startsWith('/api/providers')) {
+      const body = await res.json();
+      return { ok: true, json: async () => ({ ...body, warnings: [${JSON.stringify(ROTATION_WARN)}] }) };
+    }
+    return res;
+  }`);
+  h.run("openProvider('a1')");
+  await h.run('saveProvider()');
+  const t = h.get('toast');
+  assert.equal(t.className, 'warn', '保存成功但有轮换 —— 既不是 err(会以为失败)也不是 ok(会盖掉那句话)');
+  assert.ok(t.textContent.includes(ROTATION_WARN), `轮换那句必须露面;实得 ${JSON.stringify(t.textContent)}`);
+  assert.ok(t.textContent.includes('渠道已保存'), '成功那句不能被顶掉');
+});
+
+test('切换生效 Key / 启停 / 删除:三扇门都要带出备份轮换', async () => {
+  for (const [code, okWord] of [
+    ["setActiveKey('a1','k1')", '已切换生效 Key'],
+    ["toggleProvider('a1')", '渠道状态已更新'],
+    ["delProvider('a1')", '渠道已删除'],
+  ]) {
+    const h = await harness();
+    h.run(`__realFetch = fetch; fetch = async (url, options = {}) => {
+      const res = await __realFetch(url, options);
+      if (String(url).startsWith('/api/providers')) {
+        const body = await res.json();
+        return { ok: true, json: async () => ({ ...body, warnings: [${JSON.stringify(ROTATION_WARN)}] }) };
+      }
+      return res;
+    }`);
+    await h.confirm(code);
+    const t = h.get('toast');
+    assert.equal(t.className, 'warn', `${code}: 基调必须是 warn`);
+    assert.ok(t.textContent.includes(ROTATION_WARN), `${code}: 轮换那句必须露面;实得 ${JSON.stringify(t.textContent)}`);
+    assert.ok(t.textContent.includes(okWord), `${code}: 成功那句不能被顶掉`);
+  }
+});
+
+test('渠道接口不带 warnings 时保持 ok 基调(不能变成每次保存都喊一句)', async () => {
+  const h = await harness();
+  h.run("openProvider('a1')");
+  await h.run('saveProvider()');
+  const t = h.get('toast');
+  assert.equal(t.className, 'ok');
+  assert.ok(!t.textContent.includes('顶掉'), '不许无中生有一条轮换提示');
+});
+
+test('「应用槽位到客户端」带回备份轮换:并进同一条提示,且不报"失败"', async () => {
+  // 这一扇门走的是 POST /api/router/claude,而那条路径的 warnings 里除了客户端配置那份,
+  // 还并着**渠道库**那份(configureClaudeSplit 的 drainStoreWarnings)。此前这里用的是裸
+  // toast(),服务端辛苦带回来的轮换提示到这一扇门就断了 —— 而它恰好是最常点的那一个按钮。
+  const h = await harness();
+  h.run(`__realFetch = fetch; fetch = async (url, options = {}) => {
+    const res = await __realFetch(url, options);
+    if (String(url).startsWith('/api/router/')) {
+      const body = await res.json();
+      return { ok: true, json: async () => ({ ...body, warnings: [${JSON.stringify(ROTATION_WARN)}] }) };
+    }
+    return res;
+  }`);
+  await h.confirm('applySlotsClaude()');
+  const t = h.get('toast');
+  assert.equal(t.className, 'warn', '应用成功但有轮换 —— 既不是 err(会以为失败)也不是 ok(会盖掉那句话)');
+  assert.ok(t.textContent.includes(ROTATION_WARN), `轮换那句必须露面;实得 ${JSON.stringify(t.textContent)}`);
+  assert.ok(t.textContent.includes('槽位 env 已写入'), '成功那句不能被顶掉');
 });

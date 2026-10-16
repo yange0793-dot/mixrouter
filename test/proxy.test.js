@@ -269,6 +269,11 @@ test('灌到超出排空预算的请求被有界终止,不会一直收下去也�
       res.on('error', () => resolve(null));
     });
   });
+  // socket 级 no-op。req 上的 error 监听在请求 close 之后就不再兜底了:3MB 里没发完的那部分
+  // 接着撞上服务端的 RST/EPIPE 时,一个没人监听的 socket 'error' 会变成 uncaughtException
+  // ——CI 上就是这样偶发红的(Node 22 与 24 两条腿,同一 run 35510887003)。这里要的是"有界
+  // 终止",不是"客户端必须一个错都不报",所以吞掉。
+  req.on('socket', s => s.on('error', () => {}));
   req.write(Buffer.alloc(total, 120));
   req.end();
   const r = await withTimeout(settled, 5000, '终止(收到响应或连接被断开)');

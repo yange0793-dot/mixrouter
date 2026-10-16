@@ -204,11 +204,14 @@ function rawRequest(port, method, reqPath, { headers = {}, body } = {}) {
   });
 }
 // 带看门狗的请求:响应迟迟不结束直接判负(防测试本身挂死)
-function rawRequestGuarded(port, method, reqPath, opts, ms = 5000) {
-  return Promise.race([
-    rawRequest(port, method, reqPath, opts),
-    new Promise((_, rej) => setTimeout(() => rej(new Error(`响应 ${ms}ms 未结束`)), ms)),
-  ]);
+async function rawRequestGuarded(port, method, reqPath, opts, ms = 5000) {
+  let timer;
+  try {
+    return await Promise.race([
+      rawRequest(port, method, reqPath, opts),
+      new Promise((_, rej) => { timer = setTimeout(() => rej(new Error(`响应 ${ms}ms 未结束`)), ms); }),
+    ]);
+  } finally { clearTimeout(timer); }
 }
 const callWithSession = (sessionId, extra = {}) => rawRequestGuarded(proxyPort, 'POST', '/v1/messages', {
   headers: { 'Content-Type': 'application/json', 'x-claude-code-session-id': sessionId },
@@ -335,13 +338,19 @@ test('default 路由也吃配置的策略:priority 不再退回轮转', async ()
   assert.strictEqual(c.headers['x-mixrouter-provider'], 'provB', '首选进冷却后降级到下一个');
 });
 
-test('加权池:冷却中的成员退出轮转,恢复后能重新进轮转', async () => {
+test('加权池:冷却中的成员退出轮转,恢复后能重新进轮转', async t => {
   setRoutes([{ id: 'rw', match: 'opus', pool: [{ provider: 'pa', weight: 3 }, { provider: 'pb', weight: 1 }], strategy: 'weighted', enabled: true }]);
-  _state.cooldowns = { pa: Date.now() + 60000 }; // 先固定冷却状态,不要求四次 HTTP 在 60ms 内完成
+  // 每次请求前续期,不要求多次 HTTP 都在几十毫秒内完成。
+  const keepCold = () => { _state.cooldowns = { pa: Date.now() + 60000 }; };
   const during = [];
-  for (let i = 0; i < 4; i++) during.push((await callWithSession(`w-c-${i}`)).headers['x-mixrouter-provider']);
+  for (let i = 0; i < 4; i++) {
+    keepCold();
+    during.push((await callWithSession(`w-c-${i}`)).headers['x-mixrouter-provider']);
+  }
   assert.ok(during.every(x => x === 'provB'), '冷却期内全部落到 pb');
-  _state.cooldowns = { pa: Date.now() - 1 }; // 再明确置为已过期,仍走真实路由的到期判断
+  // 明确置为已过期,仍通过真实路由的到期判断恢复成员。
+  _state.cooldowns = { pa: Date.now() - 1 };
+  assert.strictEqual(mod.inCooldown('pa'), false, '过期时间戳必须走冷却判定的恢复分支');
   const after = [];
   for (let i = 0; i < 8; i++) after.push((await callWithSession(`w-r-${i}`)).headers['x-mixrouter-provider']);
   const nA = after.filter(x => x === 'provA').length;

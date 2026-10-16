@@ -327,6 +327,31 @@ test('duplicate key IDs never choose whichever duplicate happens to come first',
   assert.equal(compact.pinnedProvider({ ...makeRules().rules[0], key_id: 'compact' }, [p]), null);
 });
 
+test('preview uses direct compact texts and reports the same unavailable-pin error as forwarding', async () => {
+  await choose('compact');
+  const preview = context => api('POST', { app: 'claude', model: 'mixr-main', context }, '/api/routing/preview');
+  const state = JSON.stringify(mod._state.routes);
+  const r = await preview({ compactTexts: [SUMMARY], bodyText: 'irrelevant' });
+  assert.equal(r.status, 200);
+  assert.equal(r.data.matched.via, 'content');
+  assert.equal(r.data.selection.predicted.providerId, 'primary');
+  assert.equal(r.data.selection.predicted.model, 'chosen');
+  assert.equal(hits.length, 0, 'preview must never contact upstream');
+  assert.equal(JSON.stringify(mod._state.routes), state);
+  assert.equal(r.text.includes(COMPACT), false);
+  assert.equal(r.text.includes(SUMMARY), false, 'request text is not echoed');
+  const quoted = await preview({ bodyText: SUMMARY, compactTexts: [{ text: SUMMARY }, 'ordinary task'] });
+  assert.equal(quoted.data.matched.via, 'slot');
+  provider().keys.splice(1, 1);
+  const rejected = await preview({ compactTexts: [SUMMARY] });
+  const forwarded = await send();
+  assert.equal(rejected.status, 503);
+  assert.equal(rejected.status, forwarded.status);
+  assert.equal(rejected.data.error.code, forwarded.data.error.type);
+  assert.equal(rejected.data.error.message, forwarded.data.error.message);
+  assert.equal(hits.length, 0);
+});
+
 after(async () => {
   await Promise.all([ui, proxy, upstream].map(s => new Promise(ok => s.close(ok))));
   fs.rmSync(TMP, { recursive: true, force: true });
