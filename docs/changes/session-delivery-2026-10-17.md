@@ -57,3 +57,17 @@
 - 回退：`scripts/deploy-live.sh --rollback --apply`
 - 代码与 `public/` 必须**同一次**切换：控制台每请求读 `public/index.html`，新版引用 `/styles/base.css`、`/js/app.js`，只有新版 `console.js` 会服务它们。
 - 数据文件只备份不迁移；`MIXR_DATA_DIR` 契约未变，回退后旧代码照常读同一份数据。
+
+## 上线结果（已执行）
+
+- **推送**：分支 `refactor/phase1-reliability` → `origin`，三个提交（`22c054e` 代码、`1d80392` 文档、`7b05675` 切换脚本加固）。
+- **CI**：GitHub Actions 在 **Node 18 / 22 / 24** 三档全绿（`npm test` + `npm run smoke` + 制品内容校验）。本机是 Node 24，Node 18/22 由 CI 覆盖。
+- **上线**：`scripts/deploy-live.sh --apply` 八步全过 —— 预检 13/13 → 切到 `7b05675` → 健康就绪 → 自检 5/5 → `上线完成`。**未触发回退。**
+- **上线后核验**（实测）：
+  - 代理**正常出站**（`requests.jsonl` 里本会话请求 status=200）；健康端点 `{"ok":true}`
+  - 新版控制台在跑：`/`、`/styles/base.css`、`/js/app.js` 全 200，`index.html` 引用外置资源 2 处
+  - 数据三件套 sha256 **与上线前逐字节一致**；会话 14 条；三层 API（`required`/`bound`/`actual`/`actual_source`/`actual_text`）齐全
+  - headless Chrome 对**线上实例**实测 **18/18**：六页可切、概览零可写控件、会话三层列在、设置页预览出结果、**无控制台报错**
+- **线上目录状态**：`mixrouter-src` 已在分支 `refactor/phase1-reliability @ 7b05675`，跟踪已设。回退用 `scripts/deploy-live.sh --rollback --apply`。
+
+**遗留（如实）**：plist 未设 `MIXR_DATA_DIR` ⇒ 线上仍是"代码目录 = 数据目录"（第四期三类路径已定义但未启用迁移）；`docs/changes/` 内部记录会随 `lib/paths.js` 的 `RELEASE_ITEMS` 一起被本地安装脚本复制（发布 tarball 已排除它）。两者都不影响运行。
