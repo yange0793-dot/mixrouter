@@ -1,18 +1,19 @@
 #!/usr/bin/env node
 // mixctl — mixrouter 管理命令
-//   start | stop | restart | status | ls | sessions | slots | logs [n] | route [claude|codex|zcode] [--slots] | open | help
+//   start | stop | restart | status | ls | sessions | slots | explain <model> | logs [n] | route [claude|codex|zcode] [--slots] | open | help
 'use strict';
 const { spawn, execSync } = require('child_process');
 const http = require('http');
 const fs = require('fs');
 const path = require('path');
 const { codeRevision } = require('./lib/runtime-code');
+const { selectLogs, resolveCount, formatLogLine } = require('./lib/observability/log-tail');
 
 const ROOT = __dirname;
 const RUN_DIR = path.join(ROOT, '.run');
 const PID_FILE = path.join(RUN_DIR, 'mixrouter.pid');
 const SERVER_LOG = path.join(ROOT, 'logs', 'server.log');
-const REQ_LOG = path.join(ROOT, 'logs', 'requests.jsonl');
+const REQ_LOG = path.join(process.env.MIXR_DATA_DIR || ROOT, 'logs', 'requests.jsonl');
 const UI_PORT = process.env.MIXUI_PORT || 8788;
 // 常驻由 LaunchAgent 兜:装了它,start 就走 launchd,不另起一个不受监管的野进程。
 // label 按本机实际装的 plist 找(名字形如 *.mixrouter.plist),源码里不写死用户名。
@@ -146,7 +147,7 @@ async function sessions() {
 async function route(app, wire = 'anthropic', withSlots = false) {
   if (!['claude', 'codex', 'zcode'].includes(app)) return console.log('用法: mixctl route <claude|codex|zcode> [anthropic|responses|chat] [--slots]');
   if (app === 'zcode' && !['anthropic', 'responses', 'chat'].includes(wire)) return console.log('ZCode 协议必须为 anthropic、responses 或 chat');
-  if (withSlots && app !== 'claude') return console.log('--slots 只对 claude 有意义(Codex 槽位是路由别名,客户端无需写入)');
+  if (withSlots && app === 'zcode') return console.log('--slots 不适用于 ZCode');
   try {
     const r = await apiPost('/api/router/' + app, app === 'zcode' ? { wire_api: wire } : (withSlots ? { slots: true } : {}));
     const label = { claude: 'Claude Code', codex: 'Codex', zcode: 'ZCode' }[app];
@@ -201,15 +202,91 @@ async function splitCmd(args) {
   } catch (e) { console.log('双路配置失败:' + e.message); process.exitCode = 1; }
 }
 
-function logs(n = 20) {
-  try {
-    const lines = fs.readFileSync(REQ_LOG, 'utf8').trim().split('\n').slice(-Number(n));
-    for (const l of lines) {
-      const e = JSON.parse(l);
-      const tr = (e.wire === 'chat' && e.kind === 'responses') ? ' ⇄翻译' : '';
-      console.log(`${e.ts.slice(5, 19)}  ${(e.app === 'codex' ? 'Cx' : 'CC').padEnd(3)}${String(e.session || '-').padEnd(10)}${String(e.provider).padEnd(16)} ${e.model_in} → ${e.model_out}  in ${e.in} out ${e.out}  ${e.ms}ms  ${e.status}${e.failover ? ' ↷转移' : ''}${tr}${e.err ? '  ' + e.err : ''}`);
-    }
-  } catch { console.log('暂无请求日志'); }
+// 只读路由预览:给个模型名,说清它会走哪条规则/槽位、落到哪个渠道、为什么。
+// 用法: mixctl explain <模型名> [codex] [--kind <messages|count_tokens|responses|chat/completions>]
+//                       [--session <s>] [--ua <s>] [--body <文本>]
+async function explainCmd(argv) {
+  // 位置式解析:先把 `--flag 值` 成对消费掉,值不再参与 app/model 的判定——
+  // 否则 `--ua codex` 的值 'codex' 会把预览的 app 悄悄翻成 codex,或一个正好等于某 flag 值的
+  // 模型名被当作 flag 值丢掉、误报"缺模型名"。剩下的位置参数里 'codex' 选组,第一个非 codex 的是模型。
+  const FLAGS = ['--kind', '--session', '--ua', '--body'];
+  const opts = {}; const positionals = [];
+  for (let i = 0; i < argv.length; i++) {
+    const a = argv[i];
+    if (FLAGS.includes(a)) { opts[a] = argv[i + 1]; i++; continue; }
+    if (a.startsWith('--')) continue;   // 未知 flag:忽略,不当作模型名
+    positionals.push(a);
+  }
+  const app = positionals.includes('codex') ? 'codex' : 'claude';
+  const model = positionals.find(a => a !== 'codex');
+  if (model === undefined) {
+    console.log('用法: mixctl explain <模型名> [codex] [--kind <messages|count_tokens|responses|chat/completions>] [--session <s>] [--ua <s>] [--body <文本>]');
+    process.exitCode = 1; return;
+  }
+  const context = {};
+  if (opts['--session'] !== undefined) context.session = opts['--session'];
+  if (opts['--ua'] !== undefined) context.ua = opts['--ua'];
+  if (opts['--body'] !== undefined) context.bodyText = opts['--body'];
+  let r;
+  try { r = await apiPost('/api/routing/preview', { app, model, kind: opts['--kind'], context }); }
+  catch (e) { console.log('预览失败:' + e.message); process.exitCode = 1; return; }
+  const tgt = c => c ? `${c.providerName || c.providerId}${c.enabled ? '' : '(停用)'}${c.cooldown ? '(冷却中)' : ''} @ ${c.model || '(透传)'}` : '(无)';
+  console.log(`模型 "${model}"  (${app}${r.input && r.input.kind ? ' · ' + r.input.kind : ''})`);
+  if (!r.ok) {
+    console.log(`  预测结果: ✗ ${(r.error && r.error.code) || '错误'}  (HTTP ${(r.error && r.error.httpStatus) || '?'})`);
+    if (r.error && r.error.message) console.log(`            ${r.error.message}`);
+  } else {
+    const via = { content: '内容分流规则', slot: '槽位别名', rule: '普通规则', default: '兜底路由' }[r.matched.via] || r.matched.via;
+    console.log(`  命中方式: ${via}${r.matched.ruleId ? '  规则 ' + r.matched.ruleId : ''}${r.matched.slot ? '  槽位 ' + r.matched.slot : ''}`);
+    console.log(`  策略:     ${r.matched.strategy}`);
+    console.log(`  预测落点: ${r.selection && r.selection.deterministic ? tgt(r.selection.predicted) : '(策略不确定,候选见下)'}`);
+    const cands = r.effective && r.effective.length ? r.effective : (r.candidates || []);
+    if (cands.length) console.log(`  候选渠道: ${cands.map(tgt).join('  |  ')}`);
+  }
+  for (const w of r.warnings || []) console.log(`  ⚠ ${w.code}: ${w.message}`);
+  for (const g of r.ghosts || []) console.log(`  ⚠ 僵尸引用: ${g.where}=${g.id}`);
+}
+
+// 只读最后 n 条:从文件尾按块反读(log-tail),不再整个 readFileSync。
+// 每行独立 parse,坏行跳过而不是让整批日志被一条坏行吞掉。
+function logs(arg) {
+  let result;
+  try { result = selectLogs(REQ_LOG, resolveCount(arg)); }
+  catch { return console.log('暂无请求日志'); }
+  if (result.incomplete) console.error('日志尾读达到上限或文件在读取期间被截短,以下仅为已读到的完整记录。');
+  if (!result.entries.length) {
+    if (!result.incomplete) console.log('暂无请求日志');
+    return;
+  }
+  for (const e of result.entries) console.log(formatLogLine(e));
+}
+
+// 日志保留:清掉超过 N 天的运行期日志。与服务内定时器共用 lib/log-retention.js 的同一份逻辑,
+// 靠 .retention.lock 串行 —— 服务在跑时执行本命令也安全(并发只会让其中一方本轮跳过)。
+// 默认只报数(--dry-run),加 --apply 才真删;天数为位置参数,默认走 MIXR_LOG_RETAIN_DAYS 或 2。
+// --archives-only:只清 responses 归档目录,不动 requests.jsonl / .old / launchd.log。
+// 后三者被服务进程边写边清理(stat→rename / read→ftruncate 有 TOCTOU),清理者的锁挡不住生产者,
+// 拿不准写入时机时用本模式先清大头,零丢行风险。
+function gc(args = []) {
+  const apply = args.includes('--apply');
+  const archiveOnly = args.includes('--archives-only');
+  const daysArg = args.find(a => /^[0-9]+$/.test(a));
+  const { sweepLogs, DEFAULT_RETAIN_DAYS } = require('./lib/log-retention');
+  const envDays = Number(process.env.MIXR_LOG_RETAIN_DAYS);
+  const retainDays = daysArg !== undefined ? Number(daysArg)
+    : (Number.isSafeInteger(envDays) && envDays >= 0 ? envDays : DEFAULT_RETAIN_DAYS);
+  // CLI 是一次性任务,不限单轮删除数(服务内定时器才需要把单次卡顿压到 1s 级)
+  const r = sweepLogs({ directory: path.join(process.env.MIXR_DATA_DIR || ROOT, 'logs'), retainDays, dryRun: !apply, maxRemovalsPerSweep: 0, archiveOnly });
+  if (r.skipped === 'disabled') return console.log(`日志保留已关闭(retainDays=${retainDays});不改动任何文件`);
+  if (r.skipped === 'no_dir') return console.log('logs/ 目录不存在,无需清理');
+  if (r.skipped === 'locked') return console.log('另一处清理正在进行(锁被占用),本轮跳过');
+  const mb = n => (Number(n || 0) / 1048576).toFixed(1) + 'MB';
+  console.log(`${apply ? '已清理' : '将清理(预览,--apply 才实删)'} 保留 ${retainDays} 天(截止 ${r.cutoff})${archiveOnly ? '[仅 responses 归档]' : ''}:`);
+  if (r.requests) console.log(`  requests.jsonl     删 ${r.requests.dropped} 行,留 ${r.requests.kept} 行`);
+  if (r.rotation) console.log(`  requests.jsonl.old ${r.rotation.deleted ? '整份删除' : `删 ${r.rotation.dropped || 0} 行`}`);
+  if (r.launchd) console.log(`  launchd.log        删 ${r.launchd.dropped || 0} 行,留 ${r.launchd.kept || 0} 行`);
+  if (r.responses) console.log(`  responses 归档     删 ${r.responses.removed} 个目录(约 ${mb(r.responses.bytes)}),跳过无关项 ${r.responses.skipped || 0} 个`);
+  for (const e of r.errors) console.log(`  ⚠ 失败项 ${e}`);
 }
 
 const cmd = process.argv[2] || 'status';
@@ -220,8 +297,10 @@ else if (cmd === 'status') status();
 else if (cmd === 'ls') ls();
 else if (cmd === 'sessions' || cmd === 'sess') sessions();
 else if (cmd === 'slots') slotsCmd();
+else if (cmd === 'explain') explainCmd(process.argv.slice(3));
 else if (cmd === 'split') splitCmd(process.argv.slice(3));
 else if (cmd === 'logs') logs(process.argv[3]);
+else if (cmd === 'gc') gc(process.argv.slice(3));
 else if (cmd === 'route') route(process.argv[3], process.argv[4] && !process.argv[4].startsWith('--') ? process.argv[4] : 'anthropic', process.argv.includes('--slots'));
 else if (cmd === 'open') execSync(`open http://127.0.0.1:${UI_PORT}`);
-else console.log(`用法: mixctl <start|stop|restart|status|ls|sessions|slots|split <主渠道ID> <主模型> <子代理渠道ID> <子代理模型> [--apply]|split subagent <渠道ID> <模型> [--apply]|logs [n]|route <claude|codex|zcode> [anthropic|responses|chat] [--slots]|open>`);
+else console.log(`用法: mixctl <start|stop|restart|status|ls|sessions|slots|explain <模型名> [codex]|split <主渠道ID> <主模型> <子代理渠道ID> <子代理模型> [--apply]|split subagent <渠道ID> <模型> [--apply]|logs [n]|gc [天数] [--apply] [--archives-only]|route <claude|codex|zcode> [anthropic|responses|chat] [--slots]|open>`);
