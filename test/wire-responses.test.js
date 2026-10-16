@@ -121,6 +121,34 @@ test('anthropicToResponses:显式 effort 原样传递,不猜 thinking 预算或�
   }
 });
 
+test('anthropicToResponses:deepseek-flash 不收 reasoning.effort,只丢这一个字段;qwen3.8 照旧带', () => {
+  // 基元律动 deepseek-flash 带 effort 整包 400 UNKNOWN_FIELD(2026-09-23 直连对照)
+  for (const model of ['deepseek-flash', 'deepseek-flash[1m]']) {
+    const r = wire.anthropicToResponses({ model, output_config: { effort: 'low' }, messages: [{ role: 'user', content: 'hi' }] });
+    assert.strictEqual(r.reasoning, undefined);
+    assert.strictEqual(r.model, 'deepseek-flash');
+    assert.strictEqual(r.stream, true);
+    assert.ok(r.input.length > 0);
+  }
+  for (const model of ['qwen3.8-max', 'deepseek-v4-pro']) {
+    const r = wire.anthropicToResponses({ model, output_config: { effort: 'low' }, messages: [] });
+    assert.deepStrictEqual(r.reasoning, { effort: 'low' });
+  }
+});
+
+test('anthropicToResponses:Peach swe-2-max 拒顶层 reasoning,只丢 effort;include 与历史 item 不动', () => {
+  // 实测 2026-10-01 直连对照:带 {effort} 400 `reasoning is not supported by this provider adapter`,
+  // 同请求去掉 reasoning 即 200;include reasoning.encrypted_content 与历史 reasoning item 独立测均 200。
+  const r = wire.anthropicToResponses({ model: 'swe-2-max', output_config: { effort: 'xhigh' }, messages: [{ role: 'user', content: 'hi' }] });
+  assert.strictEqual(r.reasoning, undefined);
+  assert.deepStrictEqual(r.include, ['reasoning.encrypted_content']);
+  assert.ok(r.input.length > 0);
+  // 未登记模型不受影响,effort 照常上送
+  assert.deepStrictEqual(
+    wire.anthropicToResponses({ model: 'glm-5.3', output_config: { effort: 'xhigh' }, messages: [] }).reasoning,
+    { effort: 'xhigh' });
+});
+
 test('anthropicToResponses:客户端回传的 thinking 翻成 reasoning item(deepseek 系上游要求)', () => {
   // 不转就是整包 400:「The `reasoning_text` in the thinking mode must be passed back to the API.」
   const stats = {};
@@ -280,10 +308,70 @@ test('collectAnthropicMessage:整段 SSE 重建为非流整包,usage 以 message
   assert.throws(() => wire.collectAnthropicMessage(errorText), /broken/);
 });
 
+// ---------------------------------------------------------------- 可选参数空占位剪除
+// gpt-6-astra/sol 会把 schema 的每个属性都填上,不用的可选参数塞空值,Claude Code 校验失败死循环
+// (实测转录:Read pages:"" 约 40 次、Monitor ws:{protocols:[],url:""} 单会话 87 次)
+const PRUNE_TOOLS = [
+  { name: 'Read', input_schema: { type: 'object', required: ['file_path'], properties: { file_path: {}, limit: {}, offset: {}, pages: {} } } },
+  { name: 'Monitor', input_schema: { type: 'object', required: ['description'], properties: { command: {}, description: {}, timeout_ms: {}, ws: {} } } },
+  { name: 'Edit', input_schema: { type: 'object', required: ['file_path', 'old_string', 'new_string'], properties: { file_path: {}, old_string: {}, new_string: {}, replace_all: {} } } },
+];
+const READ_ARGS = { file_path: '/x/进度.md', limit: 240, offset: 1, pages: '' };
+const MONITOR_ARGS = { command: 'python3 -u watch.py', description: '看日志', timeout_ms: 1800000, ws: { protocols: [], url: '' } };
+const EDIT_ARGS = { file_path: '/x/a.js', old_string: 'foo', new_string: '', replace_all: false };
+
+test('responsesToAnthropic:可选参数的空占位剪掉,required 的空串/false/0 保留,未知工具不动', () => {
+  const call = (name, args) => ({ type: 'function_call', call_id: `c_${name}`, name, arguments: JSON.stringify(args) });
+  const msg = wire.responsesToAnthropic({
+    status: 'completed',
+    output: [call('Read', READ_ARGS), call('Monitor', MONITOR_ARGS), call('Edit', EDIT_ARGS), call('Mystery', { a: '', b: {} })],
+  }, 'gpt-6-astra', { tools: PRUNE_TOOLS });
+  const input = name => msg.content.find(b => b.name === name).input;
+  assert.deepStrictEqual(input('Read'), { file_path: '/x/进度.md', limit: 240, offset: 1 });
+  assert.deepStrictEqual(input('Monitor'), { command: 'python3 -u watch.py', description: '看日志', timeout_ms: 1800000 },
+    'ws 各字段全空 = 整个 ws 是占位,留着就是 exactly one of command or ws');
+  assert.deepStrictEqual(input('Edit'), EDIT_ARGS, 'new_string:"" 是 required 的合法值(删除),false 不是占位');
+  assert.deepStrictEqual(input('Mystery'), { a: '', b: {} }, '请求里没登记的工具不知道 schema,不剪');
+  // 不传 tools(老调用方)行为不变
+  const raw = wire.responsesToAnthropic({ status: 'completed', output: [call('Read', READ_ARGS)] }, 'm');
+  assert.deepStrictEqual(raw.content[0].input, READ_ARGS);
+});
+
+test('流式:工具参数物化前剪掉可选空占位,客户端收到的 partial_json 已是剪后的', async () => {
+  const { PassThrough } = require('node:stream');
+  const up = new PassThrough(); up.statusCode = 200;
+  const res = {
+    headersSent: false, writableEnded: false, destroyed: false, text: '',
+    writeHead() { this.headersSent = true; }, write(c) { this.text += String(c); return true; }, end() { this.writableEnded = true; },
+  };
+  const p = wire.relayAnthropicStream(up, res, 'gpt-6-astra', { tools: PRUNE_TOOLS });
+  const ev = o => up.write(`data: ${JSON.stringify(o)}\n\n`);
+  const args = [['Read', READ_ARGS], ['Monitor', MONITOR_ARGS], ['Edit', EDIT_ARGS], ['Mystery', { a: '' }]];
+  args.forEach(([name, a], i) => {
+    ev({ type: 'response.output_item.added', output_index: i, item: { type: 'function_call', call_id: `c${i}`, name } });
+    const s = JSON.stringify(a);
+    ev({ type: 'response.function_call_arguments.delta', output_index: i, delta: s.slice(0, 7) });
+    ev({ type: 'response.function_call_arguments.delta', output_index: i, delta: s.slice(7) });
+    ev({ type: 'response.output_item.done', output_index: i, item: { type: 'function_call', call_id: `c${i}`, name, arguments: s } });
+  });
+  ev({ type: 'response.completed', response: { status: 'completed', usage: { input_tokens: 1, output_tokens: 1 } } });
+  up.end();
+  const r = await p;
+  assert.strictEqual(r.aborted, false);
+  const msg = wire.collectAnthropicMessage(res.text);
+  assert.deepStrictEqual(msg.content.map(b => b.input), [
+    { file_path: '/x/进度.md', limit: 240, offset: 1 },
+    { command: 'python3 -u watch.py', description: '看日志', timeout_ms: 1800000 },
+    EDIT_ARGS,
+    { a: '' },
+  ]);
+  assert.strictEqual(msg.stop_reason, 'tool_use');
+});
+
 // ---------------------------------------------------------------- 端到端
 function createResponsesUpstream() {
   const requests = [];
-  let failTimes = 0, jsonAlways = false, abortMidStream = false, jsonBody = null, errorStreamTimes = 0;
+  let failTimes = 0, jsonAlways = false, abortMidStream = false, jsonBody = null, errorStreamTimes = 0, toolCalls = null;
   const server = http.createServer((req, res) => {
     const chunks = [];
     req.on('data', c => chunks.push(c));
@@ -321,6 +409,17 @@ function createResponsesUpstream() {
           return res.end();
         }
         sse({ type: 'response.created', response: { id: 'resp_1', model: body.model } });
+        // 流式工具调用(剪空占位的端到端用):按 [name, argsObject] 逐个发 function_call
+        if (toolCalls) {
+          toolCalls.forEach(([name, a], i) => {
+            const item = { type: 'function_call', id: `fc_${i}`, call_id: `call_${i}`, name };
+            sse({ type: 'response.output_item.added', output_index: i, item });
+            sse({ type: 'response.function_call_arguments.delta', output_index: i, delta: JSON.stringify(a) });
+            sse({ type: 'response.output_item.done', output_index: i, item: { ...item, arguments: JSON.stringify(a) } });
+          });
+          sse({ type: 'response.completed', response: { id: 'resp_1', status: 'completed', model: body.model, usage: { input_tokens: 5, output_tokens: 5 } } });
+          return res.end();
+        }
         sse({ type: 'response.output_item.added', output_index: 0, item: { type: 'message', id: 'msg_1' } });
         sse({ type: 'response.output_text.delta', delta: text });
         // 给出内容后直接掐断连接:没有 response.completed —— 上游夭折的真实形态
@@ -344,6 +443,7 @@ function createResponsesUpstream() {
     setAbortMidStream: v => { abortMidStream = v; },
     setJsonBody: v => { jsonBody = v; },
     setErrorStream: n => { errorStreamTimes = n; },
+    setToolCalls: v => { toolCalls = v; },
   };
 }
 
@@ -569,6 +669,33 @@ test('上游流中途夭折:客户端收到 error,不出现 message_stop', async
   assert.ok(r.text.includes('event: error'), '夭折要发协议级 error');
   assert.ok(!r.text.includes('event: message_stop'), '断流不得伪造正常结束');
   assert.strictEqual(lastRequestLog().err_class, 'stream_aborted');
+});
+
+// mixrouter.js 要把请求的 tools 交给转换层,剪空占位才有 schema 可对;三条回程路径都要覆盖:
+// 上游整包 JSON / 上游流式+客户端流式 / 上游流式+客户端非流(攒包)
+test('端到端:可选参数的空占位在三条回程路径上都被剪掉,required 空串保留', async () => {
+  const calls = [['Read', READ_ARGS], ['Monitor', MONITOR_ARGS], ['Edit', EDIT_ARGS]];
+  const want = [
+    { file_path: '/x/进度.md', limit: 240, offset: 1 },
+    { command: 'python3 -u watch.py', description: '看日志', timeout_ms: 1800000 },
+    EDIT_ARGS,
+  ];
+  const req = stream => rawRequest(proxyPort, 'POST', '/v1/messages', {
+    body: { model: 'claude-opus-5', max_tokens: 64, stream, tools: PRUNE_TOOLS, messages: [{ role: 'user', content: '读文件' }] },
+  });
+  up.setJsonBody({ id: 'resp_t', status: 'completed', model: 'gpt-6-astra', usage: { input_tokens: 5, output_tokens: 5 },
+    output: calls.map(([name, a], i) => ({ type: 'function_call', call_id: `call_${i}`, name, arguments: JSON.stringify(a) })) });
+  let r;
+  try { r = await req(false); } finally { up.setJsonBody(null); }
+  assert.strictEqual(r.status, 200);
+  assert.deepStrictEqual(JSON.parse(r.text).content.map(b => b.input), want, '上游整包 JSON');
+  up.setToolCalls(calls);
+  let rs, rn;
+  try { rs = await req(true); rn = await req(false); } finally { up.setToolCalls(null); }
+  assert.strictEqual(rs.status, 200);
+  assert.deepStrictEqual(wire.collectAnthropicMessage(rs.text).content.map(b => b.input), want, '上游流式 → 客户端流式');
+  assert.strictEqual(rn.status, 200);
+  assert.deepStrictEqual(JSON.parse(rn.text).content.map(b => b.input), want, '上游流式 → 客户端非流(攒包)');
 });
 
 test('上游 200 但 status=failed:翻成 Anthropic error,不回空消息', async () => {
