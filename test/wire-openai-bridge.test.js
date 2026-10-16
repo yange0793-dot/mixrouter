@@ -304,13 +304,14 @@ test('streamChatAsResponses:收尾只发生一次,[DONE] 之后的事件不再�
   up.write(F({ choices: [{ delta: { content: 'a' } }] }));
   up.emit('error', new Error('x')); up.end();
   await new Promise(r => setImmediate(r));
-  assert.strictEqual(types(res2.text).filter(t => t === 'response.completed').length, 1);
+  assert.strictEqual(types(res2.text).filter(t => t === 'response.failed').length, 1);
 });
 
 test('streamChatAsResponses:上游断流也要收尾,不能把客户端挂住', async () => {
   const { res } = await runStream([F({ choices: [{ delta: { content: 'x' } }] })], { error: true });
   assert.strictEqual(res.ended, true);
-  assert.strictEqual(types(res.text).filter(t => t === 'response.completed').length, 1);
+  assert.strictEqual(types(res.text).filter(t => t === 'response.failed').length, 1);
+  assert.strictEqual(types(res.text).filter(t => t === 'response.completed').length, 0);
 });
 
 test('streamChatAsResponses:usage 取最后一次并回报给调用方(统计靠它)', async () => {
