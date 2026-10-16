@@ -35,7 +35,7 @@
 ├── routes.json               # 路由规则(本地运行时状态,勿提交;模板见 routes.example.json)
 ├── sessions.json             # 会话→渠道绑定(运行时状态,含对话标签,勿提交)
 ├── slots.json                # 子代理槽位(运行时状态,勿提交)
-├── logs/                     # server.log + requests.jsonl(5MB 轮转;目录由 scripts/launchd-run.sh 建)
+├── logs/                     # server.log + requests.jsonl(5MB 轮转)+ responses/(响应归档);超期日志自动清理,见「日志保留」
 ├── scripts/
 │   ├── import-ccswitch.js    # 从 cc-switch 备份库导入渠道(claude + codex 两组)
 │   ├── smoke-offline.js      # 离线端到端验收:零 Key、不碰真配置、不占 8787/8788
@@ -73,7 +73,7 @@ npm start                     # 或 ./mixctl start(后台常驻 + .run/mixrouter
   服务端槽位接口只校验字符串,不比对渠道模型表。
   配置状态与库内记录不一致时显示漂移告警；另有路由编辑、会话列表与实时请求日志。
 - **切换(Claude Code)**:只改 `~/.claude/settings.json` 的 env 里 `ANTHROPIC_BASE_URL /
-  AUTH_TOKEN / MODEL`(+ 可选槽位 `ANTHROPIC_DEFAULT_OPUS/SONNET/FABLE/HAIKU_MODEL` 与
+  AUTH_TOKEN / MODEL`(+ 可选槽位 `ANTHROPIC_DEFAULT_OPUS/SONNET/HAIKU_MODEL` 与
   `CLAUDE_CODE_SUBAGENT_MODEL`——用的是渠道库里遗留的映射(早期导入的渠道可能带),
   控制台**不再**编辑渠道级模型映射:槽位改在「路由」页的槽位表里管),其余键原样保留。
   没填映射、而客户端当前还是 `mixr-*` 槽位别名的槽会一并清掉——否则直连之后客户端会把
@@ -135,6 +135,7 @@ open ~/Applications/Mixrouter.app
 ```bash
 ./mixctl route claude     # 等价于手改:ANTHROPIC_BASE_URL=http://127.0.0.1:8787
 ./mixctl route codex      # config.toml 顶层 model_provider 换成 mixr-router
+./mixctl route codex --slots # 显式应用 Codex main/reviewer 槽位到 model/review_model
 ```
 
 - Claude Code:`ANTHROPIC_BASE_URL` → `http://127.0.0.1:8787`,
@@ -172,8 +173,10 @@ ZCode 流量在路由、会话、日志中按所选协议归组，不单独冒�
 想让 Claude Code 的后台任务走便宜渠道、子代理走指定模型,或给 Codex 的多角色 worker 各配各的上游?
 给槽位绑定「渠道 @ 模型」,客户端拿别名当模型名发请求,代理按槽位精确分发,**优先于一切路由规则**:
 
-- **Claude Code 六个固定槽**:`main`(写 `ANTHROPIC_MODEL`)/ `opus` / `sonnet` / `fable` / `haiku`
+- **Claude Code 五个固定槽**:`main`(写 `ANTHROPIC_MODEL`)/ `opus` / `sonnet` / `haiku`
   (写对应 `ANTHROPIC_DEFAULT_*_MODEL`)/ `subagent`(写 `CLAUDE_CODE_SUBAGENT_MODEL`)。
+  (`fable` 槽已于 2026-09-27 移除:Claude Code 在当前接法下不消费 `ANTHROPIC_DEFAULT_FABLE_MODEL`,
+  留着只是一行永不生效的死槽。)
   在控制台「渠道」页配置后点**「应用槽位到客户端」**,env 写入别名(`mixr-opus` 等,自动备份;
   未配置槽的旧 `mixr-` 别名会被清掉,手设的真实模型名不动)。
   此后 CC 的 Haiku 槽请求(标题生成、后台小任务)与子代理请求就会落到你选的渠道+模型上。
@@ -202,7 +205,7 @@ ZCode 流量在路由、会话、日志中按所选协议归组，不单独冒�
 ./mixctl split subagent astra-b gpt-6-astra[1M] --apply
 ```
 
-- 一次请求里 `main/opus/sonnet/fable/haiku` 五个槽绑定同一个「渠道 @ 模型」,`subagent` 单独绑一个——
+- 一次请求里 `main/opus/sonnet/haiku` 四个槽绑定同一个「渠道 @ 模型」,`subagent` 单独绑一个——
   这样任一副槽漏配都不会悄悄回落到主链模型上。
 - **换来源只改槽位表**:已在运行的进程下一次请求就读到新落点(读内存槽表),不必重启;
   不带 `--apply` 时只落 `slots.json`,不碰客户端配置。
@@ -327,6 +330,25 @@ ZCode 流量在路由、会话、日志中按所选协议归组，不单独冒�
 - `count_tokens` 在这类上游没有对应端点,mixrouter 本地按请求体积估一个 `input_tokens` 回去。
 - 其余行为不变:`[1M]` 后缀照剥、会话粘性照旧、响应仍带 `x-mixrouter-provider` 等标头。
 
+## 思考强度(/effort)怎么落到上游
+
+Claude Code 把用户选的强度放在请求的 `output_config.effort`(`low`…`max`)。代理按线路各自落地,
+**每一档都要求生**:切了档而上游收到的请求一模一样,就等于这个开关是假的。
+
+| 线路 | 落点 | 口径 |
+| --- | --- | --- |
+| `wire_api` 缺省(Anthropic 直通) | `output_config.effort` 原样带上 | 不解释、不改值,交给上游 |
+| `wire_api: "responses"` | `reasoning: {effort}` | 只认 `low/medium/high/xhigh/max`;`NO_EFFORT_MODELS` 里登记过的模型**整字段不发**(实测基元律动的 `deepseek-flash` 带 `reasoning.effort` 回 400 `未知请求字段`) |
+| `wire_api: "chat"` | 顶层 `reasoning_effort` | `xhigh` 在 chat 口径里没有这个值,**夹到 `high`**;认不出的值不发明默认档 |
+
+`reasoning_effort` 的实测依据(2026-09-24):aitoken 的 `deepseek-flash` 带 `low/high/max` 全部 200,
+且思考量真的随档位走(不带 2388 reasoning tokens、low 1266、high 1277、max 1417);基元律动的
+`glm-5.3-flash` 收这个字段但量不动(那类模型自己决定想多久)——两种都不该 400,所以照发。
+responses 线同理可测:`qwen3.8-flash` 的明文思考量随 `low→max` 单调涨(约 1.5k→7k 字符)。
+
+`requests.jsonl` 里的 `effort` 字段记的是**真的发上去的那一档**(转换层报回来的),不是客户端想要的
+那一档:两者的差正是「切了档却没效果」的案发现场。客户端没选、或该渠道收不了这个字段时,它是空的。
+
 ## Codex 走代理(v3.1)
 
 Codex 只说 `/v1/responses`(0.153 起 `wire_api = "chat"` 已被上游客户端移除),所以代理做两件事:
@@ -356,18 +378,46 @@ Codex 只说 `/v1/responses`(0.153 起 `wire_api = "chat"` 已被上游客户端
   Codex 渠道自带模型名(`provider.model`),池成员/规则没写目标模型时就用它。
 - `when` 附加匹配条件(**全部**满足才命中,均为子串):`session`(会话 id)、`ua`(客户端 UA)、
   `token`(客户端带来的凭据)、`body`(请求体内容)。例:给某几个对话开小灶,或让不同工具走不同渠道。
-- **`when.body` = 内容分流**:带 `when.body` 的规则先于槽位别名与普通规则评估,
-  用来把"模型名相同、性质不同"的请求分开(典型:Claude Code 的上下文压缩请求走的还是主模型别名,
-  请求体里带着固定的摘要提示词)。`match` 留空的 `when.body` 规则不限模型。
-  命中的请求不参与会话粘性——只代表这一条请求走那条路,不代表这个对话换了渠道。
-  **匹配范围只到「system/instructions + 最后一条消息」,不含整段历史**:历史每轮都重发,
-  若拿整包 body 匹配,对话里偶然出现一次触发短语(实测:一条引用了规则原文的报告进了上下文)
-  就会让此后每条请求都改道、而且是永久的。压缩类请求的指令本就在最后一条消息里,照旧命中。
+- **压缩模型单独设置**：控制台「路由 → 压缩模型」选择渠道、模型及该渠道的 Key，一次同步两条压缩规则，替换旧备池，不修改主模型和普通路由。Key 默认「跟随渠道当前 Key」；固定选择按 `key_id` 绑定，只用于压缩请求，不切换渠道的 `active_key`。Key 删除、停用或不可用时返回 503 `provider_key_unavailable_error`，不偷偷换用当前 Key；固定 Key 暂不支持渠道池。下拉框仅显示标签与 ID，不显示密钥。旧服务不支持 Key 选择时控件禁用并提示更新，防止页面报成功但服务端没保存。识别压缩时只读最后一条 user 消息的直接文本块：必须以发行版 CLI 的压缩固定前导开头，并包含摘要模板；system、历史消息、工具结果或仅仅引用特征短语的编程任务都不算。当前判据核过 CLI 2.1.282 的发行代码和离线反例，未抓真实压缩请求包；CLI 更新后需重新核对。
+- **压缩上下文窗口**：控制台「路由 → 压缩上下文窗口」可选用户全局、项目或项目本地层；填写项目绝对路径后才会核对项目覆盖，未填写会明确标为「项目未检查」。若所选层被覆盖，保存前后都提示「保存本层不会改变该项目的有效磁盘值」；「编辑覆盖层」只切换并读取覆盖层，不自动写入。允许 `auto`（只删除所选层的 `autoCompactWindow` 键）或 100k–1M token。全局只改全局，不同步项目；先核版本再备份和原子写入。外部并发写入有极小的检查—替换竞争窗，备份不是文件锁。环境变量 `CLAUDE_CODE_AUTO_COMPACT_WINDOW`、托管策略和 `--settings` 可能覆盖这里；控件无法清除环境覆盖。外部保存不会热更新现有会话，项目层设置需新开会话，或退出后在该项目目录用 `claude --continue` 继续。会话内 `/autocompact <值>` 写用户层，仍可能被项目层或环境覆盖；新会话用 `/autocompact` 核对来源与模型上限，不能把磁盘保存成功当成旧会话已切换。
+- **返回正文归档**：每次上游尝试在 `MIXR_RESPONSE_ARCHIVE_DIR`（默认 `MIXR_DATA_DIR/logs/responses`）的私有归档目录保存经已知凭据脱敏的原始响应正文、返回的思考文本与元信息；重试按尝试分别留档。上游没返回的私有推理链无法取得，归档也不保存请求或 HTTP 头。归档写入失败时代理转发继续，元信息标注不完整。设置 `MIXR_RESPONSE_ARCHIVE=off` 可关闭。归档目录参与「日志保留」清理（默认保留 2 天），见下节。
+- **普通 `when.body` 内容分流**仍按当前请求的 system/instructions + 最后一条消息做子串匹配，不扫历史；压缩规则使用上一条更严格的专用判据。内容分流命中的请求不参与会话粘性。
+
 - 目标模型留空 = 透传请求模型;带 `[1M]` 后缀 = 自动剥离并附加
   `anthropic-beta: context-1m-2025-08-07` 头(仅 Claude 通路)。
 - 渠道可配自定义 UA(优先级:渠道 UA > 客户端 UA > 兜底);
   Claude 通路客户端未带 UA 时兜底 `claude-cli/…`,Codex 通路兜底 `codex_cli_rs/…`
   (agentrouter 一类网关校验 UA 形态,裸 curl 会 401)。
+
+## 日志保留
+
+运行期日志默认**只保留最近 2 天**,超期的自动清掉,覆盖:`logs/requests.jsonl`(及其 5MB 轮转
+`requests.jsonl.old`)、`logs/responses/` 里的每次尝试归档、`logs/launchd.log`。业务文件
+(providers/routes/slots/sessions)与 `logs/` 之外的路径一律不碰。
+
+判龄与做法按文件性质分开,不做"整体删文件"那种一刀切:
+
+- **请求审计**(`requests.jsonl`、`.old`)**按行内 `ts` 逐行过滤**,只丢超期行。文件是边写边清的活跃
+  文件,mtime 判龄会把整个文件一起留或一起删,两头都错。重写走「读→写临时→原子 rename」,
+  rename 前再 `stat` 一次比对大小,把与服务端并发追加的窗口收窄到微秒级;文件只剩空内容时也保留
+  空文件(活跃路径必须始终存在)。**审计有用的字段全部保留**,只是不再留超期那一部分。
+- **响应归档**(`responses/<id>/`)一次尝试一个目录,写入即定型,**按目录名里的毫秒时间戳判龄**,
+  整目录删除。目录名必须严格匹配 `^[0-9]{13}-[0-9a-f]{32}$`,其余名字(含别的工具放进来的)
+  一律跳过。
+- **`launchd.log` 用原地 `ftruncate` 回写,不 rename**:launchd 在 spawn 时已把它的写 fd 交给
+  子进程,rename 会让那个 fd 飘到被丢弃的旧 inode 上,之后服务端 stdout 静默写进看不见的文件。
+
+清理在**服务启动时**先跑一次(处理停机期间攒下的旧日志),之后每 6 小时一次;服务内定时器与
+`mixctl gc` 用 `logs/.retention.lock` 串行,二者并发时只会让其中一方本轮跳过,绝不并发删同一批。
+清不掉的项只告警、不影响转发。手动清理:
+
+```bash
+mixctl gc                 # 预览:报出将删多少行/多少目录,不动盘
+mixctl gc --apply         # 真正清理(默认保留 2 天)
+mixctl gc 7 --apply       # 改保留 7 天
+```
+
+关闭或调整:`MIXR_LOG_RETAIN_DAYS`(默认 2;设 `0` 完全关闭)与 `MIXR_LOG_SWEEP_MS`(周期,默认 6 小时)。
 
 ## 导入渠道(待用户确认后再执行)
 
@@ -508,8 +558,10 @@ require 之后再改不生效。
 | `MIXR_IMAGE_INBOX` | `~/.claude/vision-inbox` | 识图中继的图片落盘目录(保留 3 天);目录按 `0700` 创建、图片 `0600` |
 | `MIXR_VISION_HELPER` | `~/.claude/bin/grok-vision` | **可选外部依赖**:一个**可执行工具的文件路径**(支持 `~/` 前缀),不是任意 shell 片段。只有它确实存在且可执行时,指路文本才会给出该命令的调用指令;否则告诉模型"本机未配置识图工具" |
 | `MIXR_IMAGE_RELAY` | 开 | `off` 关掉识图中继 |
-| `MIXR_UPSTREAM_PROXY` / `MIXR_UPSTREAM_PROXY_BYPASS` | 空 | 出站 HTTP CONNECT 隧道;环回地址永不隧道,bypass 是逗号分隔的域名白名单 |
+| `MIXR_UPSTREAM_PROXY` / `MIXR_UPSTREAM_PROXY_BYPASS` | 空 | 出站 HTTP CONNECT 隧道;环回地址永不隧道,bypass 是逗号分隔的域名白名单。**单个渠道想永远直连**(国内站点不必绕出境)就在 providers.json 里标 `direct: true`,它压过本变量,见「已知环境坑」 |
 | `MIXR_BODY_LIMIT_MB` | 64 | 请求体上限 |
+| `MIXR_LOG_RETAIN_DAYS` | 2 | 运行期日志保留天数(requests.jsonl/轮转/responses 归档/launchd.log);`0` 关闭自动清理 |
+| `MIXR_LOG_SWEEP_MS` | 21600000 | 日志清理周期(毫秒,默认 6 小时;启动时另先跑一次) |
 | `MIXR_TOTAL_DEADLINE_MS` | 240000 | 端到端总预算(随请求体放大,见「上游健康」) |
 | `MIXR_FIRST_HEADER_TIMEOUT_MS` | 120000 | 等上游响应头 |
 | `MIXR_STREAM_FIRST_HEADER_TIMEOUT_MS` | 60000 | 恒流式形状的等响应头预算 |
@@ -552,6 +604,11 @@ require 之后再改不生效。
   这类网络里给 mixrouter 配上出站隧道:`MIXR_UPSTREAM_PROXY=http://127.0.0.1:7890`
   (HTTP CONNECT 代理,支持 `user:pass@`;转发与渠道探活都走它,隧道与 TLS 连接保持复用,
   隧道不通时渠道测试直接报「出站代理不可用」,不会用直连结果报"通")。
+- **但国内站点不该进这条隧道**:境外的隧道节点对它是绕远路,还多一层会被中间设备掐断的地方。
+  渠道编辑弹窗里勾「**直连国内网络**」(providers.json 的 `direct: true`)后,该渠道的转发与探活
+  一律拿直连 agent,`MIXR_UPSTREAM_PROXY` 设了也不进隧道——渠道怎么出网是渠道自己的属性,
+  不该跟着环境漂移。探活因此也跳过「先探隧道」那一跳,否则会因隧道不通而误报这个渠道失败。
+  字段只存 `true`(不勾就没有这个键)。
 - 响应头的值只能是 latin-1:渠道名里的非 ASCII 字符在 `x-mixrouter-*` 头里会被消洗(日志/控制台不受影响)。
 - **有网关校验客户端形态**:agentrouter.org 一类对 `User-Agent` 有硬要求(裸 `curl/…` 一律
   `401 unauthorized client detected`),而 Codex 型通道只认 `codex_cli_rs/…`。渠道的 **UA 字段**
