@@ -224,6 +224,52 @@
     #toast { right: 16px; bottom: 16px; }
   }
   @media (prefers-reduced-motion: reduce) { *, *::before, *::after { scroll-behavior: auto !important; transition: none !important; } }
+  @scope (body[data-client="codex"]) {
+  :scope { --bg:#171819; --sidebar:#1c1d1e; --card:#212324; --card2:#292c2d; --border:#3a3e40; }
+  * { letter-spacing:0 !important; }
+  .card, .metric, .panel, .apptabs, .protocol-panel, .banner { border-radius:8px; }
+  #view-providers { display:flex; flex-direction:column; }
+  #view-providers > .head { order:0; margin-bottom:20px; }
+  #view-providers > .section-label { display:none; }
+  #view-providers > .apptabs { order:1; align-self:flex-start; }
+  #view-providers > #agent-panel { order:2; }
+  #view-providers > .metrics { order:3; margin-top:28px; gap:0; border-top:1px solid var(--border); }
+  .metric { background:none; border:0; border-radius:0; padding:14px 16px; }
+  .metric b { font-size:20px; }
+  .current-config { display:grid; grid-template-columns:2fr 1.4fr 1fr; gap:20px; padding:20px 0; border-top:1px solid var(--border); border-bottom:1px solid var(--border); }
+  .current-config > div { min-width:0; }
+  .current-config dt { color:var(--dim); font-size:12px; margin-bottom:6px; }
+  .current-config dd { font-size:15px; overflow-wrap:anywhere; }
+  .current-config small { display:block; font-size:11px; color:var(--dim); margin-top:5px; overflow-wrap:anywhere; }
+  .codex-models { padding:16px 0; border-bottom:1px solid var(--border); }
+  .codex-models .model-fields { display:grid; grid-template-columns:repeat(2,minmax(0,1fr)); gap:16px; }
+  .codex-models label { display:block; min-width:0; }
+  .codex-models label strong { display:block; color:var(--text); font-size:14px; margin-bottom:8px; }
+  .codex-models select { max-width:100%; }
+  .codex-models .model-actions { display:flex; align-items:center; flex-wrap:wrap; gap:12px; margin-top:12px; }
+  .codex-models .config-facts { margin:16px 0 0; display:grid; grid-template-columns:repeat(2,minmax(0,1fr)); gap:10px 20px; }
+  .codex-models .config-facts dt { color:var(--dim); font-size:12px; }
+  .codex-models .config-facts dd { margin:4px 0 0; overflow-wrap:anywhere; font-size:13px; }
+  .codex-models .config-warnings { color:var(--dim); font-size:12px; line-height:1.7; padding-left:18px; }
+  .codex-models .reasoning-control { display:flex; align-items:center; gap:8px; }
+  .connection-details { margin-top:10px; }
+  summary { cursor:pointer; color:var(--dim); font-size:12px; padding:10px 0; }
+  summary:hover { color:var(--text); }
+  .mode-card, .mode-card.selected { background:none; border:0; border-radius:0; padding:8px 0; }
+  #agent-panel { display:flex; flex-direction:column; }
+  #agent-panel > * { order:0; }
+  #agent-panel > .advanced-slots { order:2; background:none; border:0; border-top:1px solid var(--border); border-radius:0; margin-top:24px; padding:0; }
+  .advanced-slots[open] { padding-bottom:16px; }
+  .grid { gap:10px; }
+  .card { padding:16px; gap:10px; }
+  .card .foot { flex-wrap:wrap; }
+  @media (max-width:640px) {
+    .current-config { grid-template-columns:1fr; gap:14px; }
+    .codex-models .model-fields { grid-template-columns:1fr; }
+    .metrics { grid-template-columns:repeat(2,minmax(0,1fr)); }
+    .apptabs button { padding:8px; gap:5px; }
+  }
+  }
 </style>
 </head>
 <body data-connection="connecting">
@@ -256,7 +302,7 @@
       <div class="banner offline" id="connection-banner" role="status"><span id="connection-message"></span><button class="small" onclick="refresh()">重新连接</button></div>
       <section id="view-providers" aria-labelledby="providers-title">
         <div class="head">
-          <div><div class="eyebrow">PROVIDERS / INTEGRATIONS</div><h1 id="providers-title">渠道管理</h1><div class="sub">管理上游与客户端接入。从直连到会话路由，在一个工作区中配置。</div></div>
+          <div><div class="eyebrow" id="providers-eyebrow">PROVIDERS / INTEGRATIONS</div><h1 id="providers-title">渠道管理</h1><div class="sub" id="providers-subtitle">管理上游与客户端接入。从直连到会话路由，在一个工作区中配置。</div></div>
           <div class="actions"><button id="btn-router" onclick="switchRouterMode()" disabled>路由模式</button><button class="primary" id="new-provider" onclick="openProvider()" disabled>＋ 新建渠道</button></div>
         </div>
         <div class="metrics" aria-label="工作区概览">
@@ -277,6 +323,12 @@
             <p id="zcode-group-hint"></p>
           </div>
           <div class="liveinfo" id="liveinfo"><div class="empty"><b>正在读取客户端配置</b>连接本地控制台后展示实际配置，不代表上游连通性。</div></div>
+          <div class="codex-models" id="codex-models" hidden>
+            <div class="model-fields" id="codex-model-fields"></div>
+            <div class="model-actions"><button class="small" id="codex-model-apply" onclick="applySlotsClaude()">应用到 Codex</button><span id="codex-model-status" role="status"></span></div>
+            <div id="codex-config-details"></div>
+            <div class="model-actions" id="codex-config-controls"></div>
+          </div>
           <div class="panel" id="slots-panel" hidden>
             <h2>子代理槽位</h2>
             <p class="hint" id="slots-hint"></p>
@@ -295,6 +347,27 @@
 
       <section id="view-routes" style="display:none" aria-labelledby="routes-title">
         <div class="head"><div><div class="eyebrow">TRAFFIC / RULES</div><h1 id="routes-title">路由规则</h1><div class="sub">按模型名子串匹配，逗号分隔、大小写不敏感。优先级大的先匹配，同优先级按从上到下。</div></div><div class="actions"><button onclick="reloadRoutes()">重新载入</button><button class="primary" id="save-routes" onclick="saveRoutes()" disabled>保存路由</button></div></div>
+        <div class="panel" id="compact-panel"><h2>压缩模型</h2>
+          <div class="hint">单独选择 Claude Code 压缩请求的渠道、模型和 Key；只更新两条压缩规则，不改普通主模型、子代理槽位或渠道当前 Key。保存会替换现有压缩备池为单一渠道。</div>
+          <div id="compact-current" class="hint" role="status">等待压缩路由配置</div>
+          <div class="rc-line"><label class="field">压缩渠道<select id="compact-provider" onchange="pickCompactProvider(this.value)"></select></label>
+            <label class="field">压缩模型<select id="compact-model" onchange="pickCompactModel(this.value)"></select><input id="compact-model-custom" type="text" placeholder="自定义模型名" hidden oninput="setCompactCustom(this.value)"></label>
+            <label class="field">压缩 Key<select id="compact-key" onchange="pickCompactKey(this.value)"></select></label></div>
+          <div id="compact-key-hint" class="hint">默认跟随渠道当前 Key；固定 Key 只影响压缩，不切换渠道当前账号。</div>
+          <div class="savebar"><button id="reload-compact" onclick="reloadCompact()">重新载入压缩选择</button><button id="save-compact" class="primary" onclick="saveCompact()" disabled>保存压缩模型</button><span id="compact-msg" class="msg" role="status"></span></div>
+        </div>
+        <div class="panel" id="compact-window-panel"><h2>压缩上下文窗口</h2>
+          <div class="hint">只修改所选磁盘文件的 <code>autoCompactWindow</code>：全局只改全局，不会同步项目。填写项目绝对目录才能检查项目与本地层覆盖；不自动查找项目。<code>auto</code> 只删除所选层的键并继承下层，不关闭自动压缩，也不清除环境覆盖。</div>
+          <div class="rc-line"><label class="field" for="window-scope">配置层<select id="window-scope" onchange="selectWindowScope()"><option value="global">用户全局</option><option value="project">项目</option><option value="local">项目本地</option></select></label>
+            <label class="field" for="window-project">项目绝对目录<input id="window-project" type="text" placeholder="/绝对路径/项目目录" oninput="windowProjectChanged()" spellcheck="false"></label>
+            <label class="field" for="window-value">窗口 token（auto 或 100k–1M）<input id="window-value" type="text" inputmode="text" placeholder="auto、300k、1m" oninput="setWindowValue(this.value)"></label></div>
+          <div id="window-current" class="hint" role="status">尚未读取磁盘配置</div>
+          <div id="window-coverage" class="banner show" role="status"><strong id="window-coverage-text">尚未检查配置层覆盖。</strong><button id="window-edit-override" class="small" hidden onclick="editWindowOverride()">编辑覆盖层</button></div>
+          <div id="window-layers" class="hint"></div>
+          <div id="window-warnings" class="hint" role="status">这里仅显示磁盘设置；不代表运行中会话的实际窗口或模型上限。</div>
+          <div id="window-restart" class="hint">外部保存不会热改运行中会话。项目层设置需新开会话，或退出后在该项目目录用 claude --continue 继续。当前会话可用 /autocompact &lt;值&gt; 调整，但它写用户层，仍可能被项目或环境覆盖；请核对窗口与 capped 提示。</div>
+          <div class="savebar"><button id="reload-window" onclick="loadCompactWindow()">读取所选配置层</button><button id="save-window" class="primary" onclick="saveCompactWindow()" disabled>保存压缩窗口</button><span id="window-msg" class="msg" role="status"></span></div>
+        </div>
         <div class="panel"><h2>匹配与分流</h2><div class="hint">单渠道直达，或使用渠道池按会话分配不同 key；同一对话保持渠道粘性。目标模型留空 = 透传；<code>[1M]</code> 后缀会剥离并附加 context-1m beta 头。<br>仅有 Claude / Anthropic 与 Codex / OpenAI 两个协议组；ZCode 流量按所选协议归组，不单独识别 ZCode 会话。</div>
           <div id="rules-box"><div class="empty"><b>等待路由配置</b>连接后即可编辑，自动刷新不会覆盖编辑草稿。</div></div>
           <div class="savebar"><button id="add-rule" onclick="addRule()" disabled>＋ 添加规则</button><span class="msg" id="save-msg" role="status">自动刷新不会覆盖编辑草稿</span></div>
@@ -310,13 +383,13 @@
       </section>
 
       <section id="view-logs" style="display:none" aria-labelledby="logs-title">
-        <div class="head"><div><div class="eyebrow">OBSERVABILITY / REQUESTS</div><h1 id="logs-title">请求日志</h1><div class="sub">内存保留最近 500 条，落盘 logs/requests.jsonl（5MB 轮转）；统计为内存窗口全量聚合。ZCode 请求按 Anthropic 或 OpenAI 协议归组。</div></div><label class="rc-mini"><input type="checkbox" id="logs-auto" checked>自动刷新（5 秒）</label></div>
+        <div class="head"><div><div class="eyebrow">OBSERVABILITY / REQUESTS</div><h1 id="logs-title">请求日志</h1><div class="sub">内存保留最近 500 条，落盘 logs/requests.jsonl（5MB 轮转，超 2 天自动清理）；统计为内存窗口全量聚合。ZCode 请求按 Anthropic 或 OpenAI 协议归组。</div></div><label class="rc-mini"><input type="checkbox" id="logs-auto" checked>自动刷新（5 秒）</label></div>
         <div class="banner" id="logs-error" role="status"></div>
         <div class="chips" id="stat-chips"></div>
         <div class="logbar">
           <label>协议组<select id="f-app"><option value="">全部</option><option value="claude">Claude / Anthropic</option><option value="codex">Codex / OpenAI</option></select></label>
           <label>渠道<input type="text" id="f-provider" placeholder="渠道名子串"></label><label>模型<input type="text" id="f-model" placeholder="模型名子串"></label><label>会话<input type="text" id="f-session" placeholder="会话短 id"></label>
-          <label>状态<select id="f-status"><option value="">全部</option><option value="ok">仅成功（2xx/3xx）</option><option value="err">仅失败（4xx/5xx/断连）</option></select></label><button class="small" onclick="loadLogs()">应用</button><button class="small" onclick="clearFilters()">清空</button>
+          <label>状态<select id="f-status"><option value="">全部</option><option value="ok">仅成功（2xx/3xx）</option><option value="err">仅失败（4xx/5xx/断连）</option></select></label><label>失败分类<select id="f-errclass"><option value="">全部</option><option value="stream_aborted">断流（status 记 200）</option><option value="cancelled">客户端取消</option><option value="econnreset">连接被重置</option><option value="upstream_server">上游故障</option><option value="upstream_request">上游拒绝</option><option value="budget_exhausted">额度耗尽</option><option value="rate_limit">限流</option><option value="authentication">认证失败</option><option value="network_error">网络错误</option></select></label><button class="small" onclick="loadLogs()">应用</button><button class="small" onclick="clearFilters()">清空</button>
         </div>
         <div class="table-wrap" tabindex="0" role="region" aria-label="请求日志表，可横向滚动"><table><caption class="sr-only">最近请求日志</caption><thead><tr><th scope="col">时间</th><th scope="col">会话</th><th scope="col">渠道 / 协议组</th><th scope="col">模型 入 → 出</th><th scope="col">输入</th><th scope="col">输出</th><th scope="col">缓存读</th><th scope="col">耗时</th><th scope="col">状态</th><th scope="col">错误</th></tr></thead><tbody id="logs-body"></tbody></table></div>
         <div class="empty" id="logs-empty" style="display:none"><b>暂无请求</b>通过本地路由发起调用后，请求会显示在这里。</div>
@@ -351,6 +424,7 @@
           <label class="chk" for="m-dropimg"><input type="checkbox" id="m-dropimg">纯文本渠道：转发时将 Responses 图片替换为文字说明</label>
         </div>
         <label for="m-note">备注</label><input type="text" id="m-note">
+        <label class="chk" for="m-direct"><input type="checkbox" id="m-direct">直连国内网络：本渠道永不走 MIXR_UPSTREAM_PROXY 出站隧道（国内站点绕出境只会更慢、更容易被掐断）</label>
         <label class="chk" for="m-enabled"><input type="checkbox" id="m-enabled" checked>启用渠道</label>
         <div class="foot"><button type="button" onclick="closeModal()">取消</button><button type="submit" class="primary" id="save-provider">保存渠道</button></div>
       </form>
@@ -367,7 +441,9 @@ const APPS = { claude: { label: 'Claude Code', cfg: '~/.claude/settings.json' },
 const GROUPS = { claude: 'Claude / Anthropic', codex: 'Codex / OpenAI' };
 const ZCODE_HELP = '保存后在 ZCode 模型选择器选择 Mixrouter · ...；如未出现请重启客户端，新会话生效';
 let state = null, view = 'providers', curApp = 'claude', zcodeWire = 'anthropic', editing = null, editingGroup = 'claude', keyDraft = [];
-let routesDraft = null, routesBase = '', routesDirty = false, routesRevision = 0, testResults = {}, logsTimer = null;
+let routesDraft = null, routesBase = '', routesBaseRevision = '', routesDirty = false, routesRevision = 0, testResults = {}, logsTimer = null;
+let compactDraft = null, compactBase = '', compactDirty = false, compactRevision = 0, compactCustom = false, savingCompact = false;
+let windowSnapshot = null, windowDirty = false, windowRevision = 0, windowSelectionRevision = 0, savingWindow = false, windowLoadTask = null;
 let online = false, lastSync = null, refreshTask = null, activeDialog = null, returnFocus = null, confirmResolve = null, savingProvider = false;
 const providerGroup = () => curApp === 'zcode' ? (zcodeWire === 'anthropic' ? 'claude' : 'codex') : curApp;
 const providers = (group = providerGroup()) => state?.providers?.[group] || [];
@@ -436,7 +512,9 @@ function setConnection(connected, error = '') {
   $('connection-banner').classList.toggle('show', !connected);
   $('connection-message').textContent = connected ? '' : `无法获取实时状态${error ? '：' + error : ''}。${lastSync ? '当前为 ' + lastSync.toLocaleTimeString('zh-CN', { hour12: false }) + ' 的最后快照，运行时长和指标已停止更新。' : '尚无可用快照。'}每 5 秒自动重试；路由草稿仍保留。`;
   $('new-provider').disabled = !state;
-  $('save-routes').disabled = !connected || !routesDraft || savingRoutes;
+  $('save-routes').disabled = !connected || !routesDraft || savingRoutes || savingCompact || compactDirty;
+  $('save-compact').disabled = !connected || !state?.compact || savingCompact || savingRoutes || routesDirty;
+  $('save-window').disabled = !connected || !windowSnapshot || !windowDirty || savingWindow || !!windowLoadTask;
   $('add-rule').disabled = !routesDraft;
 }
 function renderOverview() {
@@ -467,8 +545,10 @@ function refresh() {
       const next = await api('/api/state');
       if (!next.providers || !next.routes || !next.current || !next.live) throw new Error('状态数据不完整');
       state = next; lastSync = new Date();
-      if (!routesDraft) { routesDraft = structuredClone(state.routes); routesBase = JSON.stringify(state.routes); renderRoutes(); }
-      renderOverview(); setConnection(true); updateRouteStatus(); renderSlots();
+      if (!routesDraft) { routesDraft = structuredClone(state.routes); routesBase = JSON.stringify(state.routes); routesBaseRevision = state.routes_revision || ''; renderRoutes(); }
+      if (state.compact && !compactDraft) loadCompactDraft();
+      renderCompactCurrent(); renderCompactKeys();
+      renderOverview(); setConnection(true); updateRouteStatus(); updateCompactStatus(); renderSlots();
       if (view === 'providers') renderProviders();
       if (view === 'sessions' && !activeDialog && !$('sess-body').contains(document.activeElement)) renderSessions();
       return true;
@@ -491,6 +571,7 @@ document.querySelectorAll('nav a').forEach(a => a.onclick = e => {
   if (view === 'logs') { loadLogs(); loadStats(); restartLogsTimer(); } else { clearInterval(logsTimer); logsTimer = null; }
   if (view === 'providers') renderProviders();
   if (view === 'sessions') renderSessions();
+  if (view === 'routes' && !windowSnapshot && !windowLoadTask) loadCompactWindow();
   refresh();
 });
 function setApp(app) {
@@ -514,6 +595,7 @@ function routerBase(app = curApp) {
   const r = state?.router || {};
   return app === 'zcode' ? (r.zcode_base || r.url || '') : app === 'claude' ? (r.claude_base || r.url || '') : (r.codex_base || r.url || '');
 }
+const connectionExpanded = {};
 function liveLine() {
   const lv = state.live?.[curApp], cur = state.current?.[curApp];
   const selected = allProviders().find(p => p.id === cur);
@@ -521,13 +603,25 @@ function liveLine() {
   const inRouter = healthy && !!lv.router, direct = healthy && !!lv.base_url && !lv.router;
   const stateLabel = !online ? '离线 · 最后快照' : !lv ? '状态未提供' : lv.error ? '配置读取失败' : lv.base_url ? '已写入配置' : '尚未配置';
   const modeBadge = enabled => enabled ? '<span class="badge on">已写入配置</span>' : `<span class="badge off">${!healthy ? '待确认' : '未接入'}</span>`;
-  return `<div class="mode-grid">
+  const slot = (state.slots?.[curApp] || []).find(s => s.alias === lv?.model);
+  const configuredName = !healthy ? '待确认'
+    : inRouter ? slot?.provider_name || '按路由规则分发'
+    : lv?.match === true ? selected?.name || lv?.provider || '未配置' : lv?.provider || '自定义上游';
+  return `${curApp === 'codex' ? `<dl class="current-config">
+    <div><dt>配置供应商</dt><dd>${esc(configuredName)}</dd><small>${esc(stateLabel)}</small></div>
+    <div><dt>默认模型</dt><dd class="mono">${esc(slot?.model || lv?.model || '未配置')}</dd>${slot ? `<small>槽位 ${esc(lv.model)}</small>` : ''}</div>
+    <div><dt>接入方式</dt><dd>${!healthy ? '待确认' : inRouter ? '本地路由' : direct ? '直连' : '未接入'}</dd><small>${esc(lv?.wire_api || '')}</small></div>
+    </dl><details class="connection-details" ${connectionExpanded[curApp] ? 'open' : ''} ontoggle="connectionExpanded['${curApp}']=this.open"><summary>连接配置</summary>` : ''}<div class="mode-grid">
     <article class="mode-card ${direct ? 'selected' : ''}"><div class="top"><h2>直连渠道</h2>${modeBadge(direct)}</div><p>${direct ? esc(lv.match === true ? selected?.name || lv.provider || '自定义上游' : lv.provider || '自定义上游（配置未匹配）') : '客户端直接请求上游，不经过本地路由'}</p><p class="mono">${esc(lv?.base_url && !lv.router ? lv.base_url : '从下方渠道卡片选择接入')}</p></article>
     <article class="mode-card ${inRouter ? 'selected' : ''}"><div class="top"><h2>路由模式</h2>${modeBadge(inRouter)}</div><p>经本地代理按规则分发，按会话保持渠道粘性</p><p class="mono">${esc(inRouter ? lv.base_url || routerBase() : routerBase() || '等待后端提供路由地址')}</p></article>
     </div><p class="config-line">${esc(APPS[curApp].cfg)} · ${stateLabel}${lv?.wire_api ? ' · 协议 ' + esc(lv.wire_api) : ''}${lv?.model ? ' · 配置模型 ' + esc(lv.model) : ''}${cur ? ' · 库内选中 ' + esc(cur === (state.router?.id || '@router') ? '路由模式' : selected?.name || cur) : ''}</p>
-    <p class="integration-note">${curApp === 'zcode' ? esc(ZCODE_HELP) + '。以上仅表示集成配置，不代表当前运行会话已切换；写入时合并并保留其他 provider，不默认更改现有默认模型。' : '切换会写入客户端配置，原文件自动备份。' + (curApp === 'claude' ? 'Claude Code 需重启会话生效。' : 'Codex 需重启生效。')}</p>`;
+    <p class="integration-note">${curApp === 'zcode' ? esc(ZCODE_HELP) + '。以上仅表示集成配置，不代表当前运行会话已切换；写入时合并并保留其他 provider，不默认更改现有默认模型。' : '切换会写入客户端配置，原文件自动备份。' + (curApp === 'claude' ? 'Claude Code 需重启会话生效。' : 'Codex 需重启生效。')}</p>${curApp === 'codex' ? '</details>' : ''}`;
 }
 function renderProviders() {
+  document.body.dataset.client = curApp;
+  $('providers-title').textContent = curApp === 'codex' ? '供应商' : '渠道管理';
+  $('providers-eyebrow').hidden = curApp === 'codex';
+  $('providers-subtitle').hidden = curApp === 'codex';
   const isZcode = curApp === 'zcode', group = providerGroup();
   $('btn-router').textContent = isZcode ? '接入路由' : '路由模式';
   $('btn-router').disabled = !online || !state || (isZcode && !zcodeSupported());
@@ -545,7 +639,9 @@ function renderProviders() {
   $('empty-hint').textContent = ps.length ? '尝试其他名称、URL 或模型，或清除启用状态筛选。' : `新建一个${isZcode ? '共享' : ''}渠道，填写上游地址与模型后即可配置直连或路由。`;
   $('empty-action').textContent = ps.length ? '清除筛选' : '＋ 新建渠道';
   $('empty-action').onclick = ps.length ? () => { $('provider-search').value = ''; $('provider-filter').value = 'all'; renderProviders(); $('provider-search').focus(); } : () => openProvider();
-  $('liveinfo').innerHTML = liveLine();
+  const liveHtml = liveLine();
+  if ($('liveinfo').innerHTML !== liveHtml && !$('liveinfo').contains(document.activeElement))
+    $('liveinfo').innerHTML = liveHtml;
   const lv = state.live?.[curApp], curId = state.current?.[curApp];
   let warning = '';
   if (isZcode && !zcodeSupported()) warning = '当前后端尚未提供 ZCode 集成状态，已禁用接入操作以免旧接口误写其他客户端。共享渠道仍可管理；请接入支持 ZCode 的后端后重试。';
@@ -560,11 +656,11 @@ function renderProviders() {
     const models = group === 'claude' ? (p.models || []) : [p.model].filter(Boolean);
     const wire = group === 'claude' ? (p.wire_api === 'responses' ? 'responses（转换）' : p.wire_api === 'chat' ? 'chat（转换）' : 'anthropic') : p.wire_api || 'responses';
     // responses/chat 渠道只挂 Codex/OpenAI 型通道,直连写进客户端必然失败(服务端也会拒),按钮直接封掉
-    const convOnly = group === 'claude' && (p.wire_api === 'responses' || p.wire_api === 'chat');
+    const convOnly = (group === 'claude' && (p.wire_api === 'responses' || p.wire_api === 'chat')) || (curApp === 'codex' && p.wire_api === 'chat');
     const arg = handlerArg(p.id), locked = !online || (isZcode && !zcodeSupported()) || convOnly;
     return `<article class="card ${p.enabled ? '' : 'off'} ${verified ? 'cur' : ''}">
       <div class="top"><span class="cdot" aria-hidden="true"></span><h3 class="name">${esc(p.name)}</h3>${isCur ? `<span class="badge ${verified ? 'on' : 'off'}">${verified ? '已写入配置' : '库内选中'}</span>` : ''}${drift && online ? '<span class="badge drift">配置不一致</span>' : ''}<span class="badge ${p.enabled ? 'info' : 'off'}">${p.enabled ? '启用' : '停用'}</span></div>
-      <div class="mono endpoint">${esc(p.base_url)}</div><div class="tags"><span class="tag">${esc(wire)}</span>${models.map(m => `<span class="tag">${esc(m)}</span>`).join('')}${p.drop_images ? '<span class="tag">纯文本</span>' : ''}</div>
+      <div class="mono endpoint">${esc(p.base_url)}</div><div class="tags"><span class="tag">${esc(wire)}</span>${models.map(m => `<span class="tag">${esc(m)}</span>`).join('')}${p.drop_images ? '<span class="tag">纯文本</span>' : ''}${p.direct ? '<span class="tag">直连</span>' : ''}</div>
       <div class="mono keyrow">API key · ${(p.keys || []).length
         ? `<select class="keypick" data-provider="${esc(p.id)}" data-action="key" aria-label="${esc(p.name)} 当前账号" onchange="setActiveKey(${arg},this.value)">${p.keys.map(k => `<option value="${esc(k.id)}" ${k.id === p.active_key ? 'selected' : ''}>${esc(k.label)} · ${esc(k.key_masked)}</option>`).join('')}</select><span class="muted">（${(p.keys || []).length} 个账号）</span>`
         : esc(p.key_masked || '未配置')}</div>${p.note ? `<p class="note">${esc(p.note)}</p>` : ''}
@@ -607,6 +703,7 @@ function openProvider(id) {
   renderModelDraft();
   $('m-wire-claude').value = editing?.wire_api === 'responses' ? 'responses' : editing?.wire_api === 'chat' ? 'chat' : 'anthropic';
   $('m-note').value = editing?.note || ''; $('m-enabled').checked = editing ? !!editing.enabled : true;
+  $('m-direct').checked = !!editing?.direct;
   showDialog('mask', 'm-name');
 }
 function closeModal() { if (savingProvider) return toast('正在保存，请稍候'); hideDialog(); $('m-key').value = ''; keyDraft = []; modelDraft = []; }
@@ -668,7 +765,7 @@ async function saveProvider() {
   if (savingProvider) return;
   if (!online) return toast('控制台离线，表单已保留，请连接后保存', 'err');
   if (!$('provider-form').reportValidity()) return;
-  const body = { app: editingGroup, name: $('m-name').value.trim(), base_url: $('m-base').value.trim(), api_key: keyDraft.length ? '' : $('m-key').value, note: $('m-note').value, enabled: $('m-enabled').checked };
+  const body = { app: editingGroup, name: $('m-name').value.trim(), base_url: $('m-base').value.trim(), api_key: keyDraft.length ? '' : $('m-key').value, note: $('m-note').value, enabled: $('m-enabled').checked, direct: $('m-direct').checked };
   if (editingGroup === 'codex') { body.model = $('m-model').value.trim(); body.wire_api = $('m-wire').value; body.drop_images = $('m-dropimg').checked; }
   else { body.models = [...new Set(modelDraft.map(r => String(r.value || '').trim()).filter(Boolean))]; body.wire_api = $('m-wire-claude').value; }
   if (!body.name || !body.base_url) return toast('名称与 Base URL 必填', 'err');
@@ -746,7 +843,7 @@ async function testProvider(id) {
 // ---------------- 子代理槽位 ----------------
 // 槽位 = 别名(mixr-…)→「渠道 @ 模型」。Claude 四个固定槽写进客户端 env;
 // Codex 槽名自拟,客户端用 codex -m mixr-<槽名> 选用。别名请求优先于一切路由规则。
-const SLOT_LABELS = { main: '主模型 main', opus: 'Opus 槽', sonnet: 'Sonnet 槽', fable: 'Fable 槽', haiku: 'Haiku 槽', subagent: 'Subagent 槽' };
+const SLOT_LABELS = { main: '主模型 main', opus: 'Opus 槽', sonnet: 'Sonnet 槽', haiku: 'Haiku 槽', subagent: 'Subagent 槽' };
 const SLOT_MODEL_CUSTOM = '__custom__';
 const slotModelEdit = { claude: null };        // {name, value} 正在手写模型名的槽位（下拉切输入框）
 function onSlotModelPick(app, name, value) {
@@ -831,7 +928,87 @@ function codexSlotRow(s) {
     ${s.provider ? `<button class="iconbtn" aria-label="删除 ${esc(s.name)} 槽" onclick="clearSlot('codex','${s.name}')">×</button>` : ''}
   </div>`;
 }
+let codexModelSaving = false;
+let codexConfigSaving = false;
+let codexReasoningDraft = null;
+let codexConfigRevisionDraft = '';
+function renderCodexConfig(force) {
+  const live = state?.live?.codex || {};
+  const main = live.main || {}, reviewer = live.reviewer || {};
+  const context = live.model_context_window || main.context_window;
+  const facts = [
+    ['配置中的主模型', `${live.model || '未设置'}${main.target && main.target !== live.model ? ' → ' + main.target : ''}`],
+    ['配置中的审查模型', `${live.review_model || '跟随主模型'}${reviewer.target && reviewer.target !== live.review_model ? ' → ' + reviewer.target : ''}`],
+    ['上下文窗口', context ? `${Number(context).toLocaleString()} tokens${live.model_context_window ? '（显式配置）' : '（本地模型目录）'}` : '未声明，由 Codex 决定'],
+    ['自动压缩阈值', live.model_auto_compact_token_limit ? `${Number(live.model_auto_compact_token_limit).toLocaleString()} tokens` : 'Codex 自动（未覆写）'],
+    ['模型能力目录', live.model_catalog_json || 'Codex 内置目录'],
+    ['配置文件', live.config_path || APPS.codex.cfg],
+  ];
+  $('codex-config-details').innerHTML = `<dl class="config-facts">${facts.map(([label, value]) => `<div><dt>${esc(label)}</dt><dd>${esc(value)}</dd></div>`).join('')}</dl><ul class="config-warnings">${(live.warnings || []).map(warning => `<li>${esc(warning)}</li>`).join('')}</ul><p class="hint">这里读取本机全局默认配置，不代表已运行会话；命令行、profile 和项目覆盖需另行确认。修改后重启 Codex 生效，不改 Claude 配置。</p>`;
+  const disabled = !online || !live.revision || !!live.error || !!live.profile || codexConfigSaving;
+  const effort = codexReasoningDraft === null ? live.model_reasoning_effort || '' : codexReasoningDraft;
+  const levels = [...new Set([...(main.reasoning_levels || []), ...(effort ? [effort] : [])])];
+  const controls = `<label class="reasoning-control" for="codex-reasoning">推理档位<select id="codex-reasoning" onchange="codexReasoningDraft=this.value;codexConfigRevisionDraft=state.live.codex.revision" ${disabled ? 'disabled' : ''}><option value="" ${!effort ? 'selected' : ''}>自动</option>${levels.map(level => `<option value="${esc(level)}" ${level === effort ? 'selected' : ''}>${esc(level)}</option>`).join('')}</select></label><button class="small" id="codex-reasoning-save" onclick="saveCodexConfig('reasoning')" ${disabled ? 'disabled' : ''}>保存推理设置</button><button class="small" id="codex-catalog-sync" onclick="saveCodexConfig('sync_catalog')" ${disabled || !live.model_catalog_json ? 'disabled' : ''}>同步模型能力目录</button>`;
+  const container = $('codex-config-controls');
+  if (container.innerHTML !== controls && (force || !container.contains(document.activeElement))) container.innerHTML = controls;
+}
+async function saveCodexConfig(action) {
+  if (curApp !== 'codex' || !online || codexConfigSaving || !state?.live?.codex?.revision) return;
+  const live = state.live.codex;
+  const effort = $('codex-reasoning').value;
+  const body = { action, revision: action === 'reasoning' && codexConfigRevisionDraft ? codexConfigRevisionDraft : live.revision,
+    ...(action === 'reasoning' ? { model_reasoning_effort: effort || null } : {}) };
+  const message = action === 'sync_catalog'
+    ? '从你现有的模型目录复制已知落点的能力到 mixr 别名，保留原目录；未知模型不猜测。Codex 需重启生效。'
+    : `仅把 Codex 全局推理档位改为「${effort || '自动'}」，保留模型、MCP、插件和权限设置。原文件自动备份，Codex 需重启生效。`;
+  if (!await askConfirm(action === 'sync_catalog' ? '同步 Codex 模型目录' : '保存 Codex 推理设置', message, '保存')) return;
+  codexConfigSaving = true; renderCodexConfig(true);
+  try {
+    const result = await api('/api/codex/config', { method: 'POST', body: JSON.stringify(body) });
+    if (result?.codex) state.live.codex = result.codex;
+    codexReasoningDraft = null; codexConfigRevisionDraft = '';
+    toast('Codex 配置已保存；重启 Codex 后生效', 'ok');
+    await refresh();
+  } catch (error) { toast('Codex 配置未保存：' + error.message, 'err'); }
+  finally { codexConfigSaving = false; if (curApp === 'codex') renderCodexConfig(true); }
+}
+function renderCodexModels(force) {
+  $('codex-models').hidden = !state || curApp !== 'codex';
+  if (!state || curApp !== 'codex') return;
+  renderCodexConfig(force);
+  const rows = ['main', 'reviewer'].map(name => {
+    const slot = (slotsOf().codex || []).find(s => s.name === name);
+    const selected = slot?.provider || '';
+    const options = providers('codex').filter(p => p.enabled || p.id === selected).map(p =>
+      `<option value="${esc(p.id)}" ${p.id === selected ? 'selected' : ''} ${!p.enabled ? 'disabled' : ''}>${esc(p.name)} · ${esc(p.model || '未配置模型')}${p.enabled ? '' : '（停用）'}</option>`).join('');
+    return `<label for="codex-model-${name}"><strong>${name === 'main' ? 'main · 主模型' : 'reviewer · 审查模型'}</strong><select id="codex-model-${name}" onchange="switchCodexModel('${name}',this.value)" ${!online || codexModelSaving ? 'disabled' : ''}><option value="" disabled ${!selected ? 'selected' : ''}>选择渠道与模型</option>${selected && !providers('codex').some(p => p.id === selected) ? `<option selected disabled value="${esc(selected)}">原渠道已删除</option>` : ''}${options}</select></label>`;
+  }).join('');
+  const fields = $('codex-model-fields');
+  const focused = fields.contains(document.activeElement) ? document.activeElement.id : '';
+  if (fields.innerHTML !== rows && (force || !focused)) {
+    fields.innerHTML = rows;
+    if (focused) $(focused)?.focus();
+  }
+  $('codex-model-apply').disabled = !online || codexModelSaving || !['main', 'reviewer'].every(name =>
+    (slotsOf().codex || []).some(s => s.name === name && s.provider && s.enabled && s.model));
+}
+async function switchCodexModel(name, provider) {
+  if (codexModelSaving || !online || !['main', 'reviewer'].includes(name)) return;
+  const p = providers('codex').find(p => p.id === provider && p.enabled && p.model);
+  if (!p) { renderCodexModels(true); return; }
+  codexModelSaving = true;
+  $('codex-model-status').textContent = '保存中…';
+  renderCodexModels(true);
+  try {
+    const saved = await putSlot('codex', name, { provider });
+    $('codex-model-status').textContent = saved ? `${name} 已保存：${p.name}` : '保存失败，选择未确认';
+  } finally {
+    codexModelSaving = false;
+    renderCodexModels(true);
+  }
+}
 function renderSlots(force) {
+  renderCodexModels(force);
   const panel = $('slots-panel');
   if (!state || curApp === 'zcode') { panel.hidden = true; return; }
   panel.hidden = false;
@@ -839,12 +1016,12 @@ function renderSlots(force) {
   $('slots-hint').textContent = isClaude
     ? '把每个槽位绑定到「渠道 @ 模型」：应用后客户端 env 写入别名（mixr-…），该槽的所有请求——含子代理与后台任务——按槽位落点分发，优先于路由规则。落点模型从渠道模型列表里挑，要写渠道没登记的模型名就选「自定义模型…」。'
     : 'Codex 槽位是路由别名：客户端处于路由模式后，codex exec -m mixr-<槽名> 即按槽位落点分发；GET /v1/models 也会列出这些别名。';
-  $('slots-apply').hidden = !isClaude;
+  $('slots-apply').hidden = false;
   $('slots-apply').disabled = !online;
   const list = slotsOf()[curApp] || [];
   const rows = isClaude
     ? list.map(claudeSlotRow).join('')
-    : list.map(codexSlotRow).join('') + `<div class="rc-line">
+    : list.filter(s => !['main', 'reviewer'].includes(s.name)).map(codexSlotRow).join('') + `<div class="rc-line">
         <label class="field" style="flex:0 0 auto;min-width:170px">新槽位<span class="mono">别名 mixr-&lt;槽名&gt;</span></label>
         <label class="field" style="flex:1">槽位名<input id="slot-new-name" placeholder="如 worker" autocomplete="off" spellcheck="false"></label>
         <label class="field" style="flex:2">渠道<select id="slot-new-provider">${slotChannelOptions('', 'codex')}</select></label>
@@ -888,6 +1065,20 @@ async function addCodexSlot() {
   if (await putSlot('codex', name, { provider })) { toast(`槽位 ${name} 已添加，别名 mixr-${name}`, 'ok'); $('slot-new-name').value = ''; }
 }
 async function applySlotsClaude() {
+  if (curApp === 'codex') {
+    if (!canConnect('codex')) return;
+    const slots = slotsOf().codex || [];
+    const selected = ['main', 'reviewer'].map(name => slots.find(s => s.name === name));
+    if (selected.some(s => !s?.provider || !s.enabled || !s.model))
+      return toast('请先配置 main 和 reviewer 槽位', 'err');
+    const lines = selected.map(s => `${s.alias} → ${s.provider_name} @ ${s.model}`).join('\n');
+    if (!await askConfirm('应用 Codex 槽位', `${lines}\n将写入 model / review_model，原配置自动备份。重启 Codex 后生效。`, '应用并切路由')) return;
+    try {
+      await api('/api/router/codex', { method: 'POST', body: JSON.stringify({ slots: true, revision: state.live?.codex?.revision }) });
+      toast('Codex 槽位已写入；请重启 Codex 生效', 'ok'); await refresh();
+    } catch (e) { toast('应用失败：' + e.message, 'err'); }
+    return;
+  }
   if (!canConnect('claude')) return;
   const configured = slotsOf().claude.filter(s => s.provider);
   const lines = configured.length
@@ -901,6 +1092,237 @@ async function applySlotsClaude() {
   } catch (e) { toast('应用失败：' + e.message, 'err'); }
 }
 
+// ---------------- 压缩模型 ----------------
+function loadCompactDraft() {
+  if (!state?.compact) return;
+  compactDraft = { provider: '', model: '', key_id: '', ...state.compact.selection };
+  compactBase = state.compact.revision; compactDirty = false; compactCustom = false;
+  renderCompactEditor(); updateCompactStatus();
+}
+function renderCompactCurrent() {
+  const c = state?.compact;
+  if (!c) { $('compact-current').textContent = '当前服务端不支持压缩选择'; return; }
+  $('compact-current').innerHTML = (c.mode === 'mixed' ? '<b>当前为混合落点或未完整配置，不代表单一模型。</b><br>' : '')
+    + (c.rules.map(r => `${esc(r.id)}${r.enabled ? '' : '（规则停用）'}：${r.targets.map(t => `${esc(t.name)} / ${esc(t.model || '透传请求模型')} / ${t.key_id ? '固定 Key ' + esc(t.key_label || t.key_id) + '（' + esc(t.key_id) + '）' : '跟随渠道当前 Key'}${t.key_available === false ? '（Key 不可用）' : ''}${t.enabled ? '' : '（渠道停用）'}`).join(' → ') || '无可用目标'}${r.has_pool ? '（渠道池）' : ''}`).join('<br>') || '尚无压缩规则；保存时创建两条规则。');
+}
+function renderCompactEditor() {
+  if (!compactDraft) return;
+  const list = state.compact.providers;
+  $('compact-provider').innerHTML = '<option value="">（选择渠道）</option>' + list.map(p => `<option value="${esc(p.id)}">${esc(p.name)}</option>`).join('');
+  $('compact-provider').value = compactDraft.provider;
+  const models = list.find(p => p.id === compactDraft.provider)?.models || [];
+  const custom = compactCustom || !!compactDraft.model && !models.includes(compactDraft.model);
+  $('compact-model').innerHTML = '<option value="">（选择模型）</option>' + models.map(m => `<option value="${esc(m)}">${esc(m)}</option>`).join('') + '<option value="__custom__">自定义模型…</option>';
+  $('compact-model').value = custom ? '__custom__' : compactDraft.model;
+  $('compact-model').disabled = !compactDraft.provider;
+  $('compact-model-custom').hidden = !custom;
+  $('compact-model-custom').value = compactDraft.model;
+  renderCompactKeys();
+}
+function compactKeySupported(c = state?.compact) {
+  return c?.key_selection_supported === true && Array.isArray(c.providers)
+    && c.providers.every(p => Array.isArray(p.keys)) && (!c.selection || Object.hasOwn(c.selection, 'key_id'));
+}
+function renderCompactKeys() {
+  if (!compactDraft) return;
+  if (!compactKeySupported()) {
+    $('compact-key').innerHTML = `<option value="${esc(compactDraft.key_id)}">${compactDraft.key_id ? '未保存的固定 Key（' + esc(compactDraft.key_id) + '）' : '当前服务端不支持指定 Key'}</option>`;
+    $('compact-key').value = compactDraft.key_id; $('compact-key').disabled = true;
+    $('compact-key-hint').textContent = '当前服务端尚不支持指定Key，更新服务后可用。' + (compactDraft.key_id ? '原固定 Key 草稿保留，不能提交给旧服务；可重新载入放弃草稿。' : '渠道和模型仍可保存，本次不会提交 Key 选择。');
+    return;
+  }
+  const provider = state.compact.providers.find(p => p.id === compactDraft.provider);
+  const keys = provider?.keys || [], selected = keys.find(k => k.id === compactDraft.key_id);
+  const active = keys.find(k => k.id === provider?.active_key);
+  const missing = compactDraft.key_id && !selected;
+  const options = '<option value="">跟随渠道当前 Key</option>'
+    + keys.map(k => `<option value="${esc(k.id)}"${k.enabled === false ? ' disabled' : ''}>${esc(k.label || k.id)}（${esc(k.id)}）${k.enabled === false ? ' · 不可用' : ''}</option>`).join('')
+    + (missing ? `<option value="${esc(compactDraft.key_id)}" disabled>已失效 Key（${esc(compactDraft.key_id)}）· 保留原选择</option>` : '');
+  if ($('compact-key').innerHTML !== options) $('compact-key').innerHTML = options;
+  $('compact-key').value = compactDraft.key_id;
+  $('compact-key').disabled = !compactDraft.provider;
+  $('compact-key-hint').textContent = missing || selected?.enabled === false
+    ? '原固定 Key 已不可用，选择仍保留；请明确改选可用 Key 或跟随渠道当前 Key，不会自动替换。'
+    : compactDraft.key_id ? '固定 Key 只影响两条压缩规则，不切换渠道当前账号。'
+      : `跟随渠道当前 Key${active ? '：' + (active.label || active.id) + '（' + active.id + '）' : ''}；渠道切换当前账号后压缩也会跟随。`;
+}
+function updateCompactStatus() {
+  if (!compactDraft) return;
+  $('compact-msg').textContent = state?.compact?.revision !== compactBase ? '服务端路由已变化；压缩草稿保留，请重新载入后保存。'
+    : routesDirty ? '通用路由有未保存草稿；先保存或重新载入通用路由。'
+      : compactDirty ? '有未保存的压缩选择；自动刷新不会覆盖。' : '压缩选择与上次载入一致。';
+}
+function markCompactDirty() { compactDirty = true; compactRevision++; updateCompactStatus(); setConnection(online); }
+function pickCompactProvider(provider) {
+  compactDraft.provider = provider; compactDraft.model = ''; compactDraft.key_id = ''; compactCustom = false;
+  markCompactDirty(); renderCompactEditor();
+}
+function pickCompactModel(model) {
+  compactCustom = model === '__custom__';
+  if (!compactCustom) compactDraft.model = model;
+  markCompactDirty(); renderCompactEditor();
+}
+function pickCompactKey(key_id) {
+  if (!compactKeySupported()) return;
+  compactDraft.key_id = key_id; markCompactDirty(); renderCompactKeys();
+}
+function setCompactCustom(value) { compactDraft.model = value; markCompactDirty(); }
+async function reloadCompact() {
+  if (savingCompact) return;
+  if (compactDirty && !await askConfirm('重新载入压缩选择', '丢弃未保存的压缩选择，使用服务端当前落点？', '重新载入')) return;
+  if (await refresh()) loadCompactDraft();
+}
+async function saveCompact() {
+  if (!online || !compactDraft || savingCompact || savingRoutes) return;
+  if (routesDirty) return toast('通用路由有未保存草稿，请先保存或重新载入；压缩选择未提交', 'err');
+  const provider = compactDraft.provider, model = compactDraft.model.trim(), key_id = compactDraft.key_id, keySupported = compactKeySupported();
+  if (!provider || !model) return toast('请选择压缩渠道和非空模型名', 'err');
+  if (key_id && !keySupported) return toast('当前服务端尚不支持指定Key，更新服务后可用；固定 Key 草稿未提交', 'err');
+  const key = state.compact.providers.find(p => p.id === provider)?.keys?.find(k => k.id === key_id);
+  if (key_id && (!key || key.enabled === false)) return toast('固定 Key 已不可用；请明确改选可用 Key 或跟随渠道当前 Key', 'err');
+  if (compactBase !== state.compact.revision) return toast('服务端路由已变化，请重新载入压缩选择', 'err');
+  const revision = compactRevision, routeRevision = routesRevision, expected_revision = compactBase;
+  const keyText = !keySupported ? '服务端不支持指定 Key，本次只保存渠道与模型' : key_id ? `固定 Key ${key.label || key.id}（${key.id}）` : '跟随渠道当前 Key';
+  if (!await askConfirm('保存压缩模型', `只将两条压缩规则同步改为 ${provider} / ${model} / ${keyText}，并替换现有压缩备池为单一渠道。普通模型、普通路由、子代理槽位和渠道当前 Key（active_key）均不变。`, '保存压缩模型')) return;
+  if (routesDirty || savingRoutes || savingCompact) return toast('路由草稿已变化，请先处理通用路由', 'err');
+  if (keySupported && !compactKeySupported()) return toast('服务端 Key 支持状态已变化，请重新确认；选择未提交', 'err');
+  savingCompact = true; setConnection(online);
+  try {
+    const result = await api('/api/compact', { method: 'POST', body: JSON.stringify({ provider, model, ...(keySupported ? { key_id } : {}), expected_revision }) });
+    if (!result.compact || !result.routes) throw new Error('服务端未返回完整压缩配置');
+    if (keySupported && (!compactKeySupported(result.compact) || result.compact.selection?.key_id !== key_id)) {
+      state.compact = result.compact; state.routes = result.routes; state.routes_revision = result.compact.revision;
+      compactDirty = true; renderCompactCurrent(); renderCompactKeys(); updateCompactStatus(); updateRouteStatus();
+      throw new Error('服务端未确认 Key 选择；渠道和模型可能已写入，固定 Key 草稿保留，请更新服务并重新读取核对');
+    }
+    state.compact = result.compact; state.routes = result.routes; state.routes_revision = result.compact.revision;
+    compactBase = result.compact.revision;
+    if (compactRevision === revision) loadCompactDraft();
+    if (!routesDirty && routesRevision === routeRevision) {
+      routesDraft = structuredClone(result.routes); routesBase = JSON.stringify(result.routes); routesBaseRevision = result.compact.revision; renderRoutes();
+    }
+    renderCompactCurrent(); updateCompactStatus(); updateRouteStatus();
+    toast('压缩模型已保存；两条规则的旧备池已替换', 'ok');
+  } catch (e) { toast('压缩选择保存失败：' + e.message, 'err'); }
+  finally { savingCompact = false; setConnection(online); }
+}
+
+// ---------------- 压缩上下文窗口 ----------------
+const windowLabel = { global: '用户全局', project: '项目', local: '项目本地', auto: '下层继承' };
+function invalidateWindowSelection(message) {
+  windowSelectionRevision++; $('window-msg').textContent = message;
+  $('window-coverage-text').textContent = '配置层或项目目录已变化，当前选择的覆盖情况尚未检查；请读取所选配置层。';
+  $('window-coverage').classList.add('offline'); $('window-edit-override').hidden = true; setConnection(online);
+}
+function windowProjectChanged() { invalidateWindowSelection('项目目录已变化，请读取所选配置层；未保存窗口值暂保留。'); }
+function selectWindowScope() { invalidateWindowSelection('配置层已变化，请读取所选配置层；未保存窗口值暂保留。'); }
+function setWindowValue(value) { $('window-value').value = value; windowDirty = true; windowRevision++; $('window-msg').textContent = '窗口草稿未保存；状态刷新不会覆盖。'; setConnection(online); }
+function windowSelection() {
+  const scope = $('window-scope').value || 'global', project = $('window-project').value.trim();
+  if (project && !project.startsWith('/')) throw new Error('项目目录须为绝对路径');
+  if (scope !== 'global' && !project) throw new Error('请填写项目绝对路径');
+  return { scope, project };
+}
+function windowSelectionMatches(selected) {
+  return ($('window-scope').value || 'global') === selected.scope && $('window-project').value.trim() === selected.project;
+}
+function windowQuery({ scope, project }) {
+  const query = new URLSearchParams({ scope });
+  if (project) query.set('project', project);
+  return '/api/compact/window?' + query.toString();
+}
+function windowCoverage(w) {
+  if (w.coverage) return w.coverage;
+  const order = ['global', 'project', 'local'];
+  return { project_checked: !!w.project,
+    overridden_by: order.indexOf(w.configured.source) > order.indexOf(w.scope) ? w.configured.source : null,
+    environment_override: w.layers.some(layer => layer.env_override) };
+}
+function windowCoverageText(w, saved = false) {
+  const coverage = windowCoverage(w), notes = [];
+  if (!coverage.project_checked) notes.push('项目未检查：未指定项目，尚未核对项目与本地层覆盖，不能判断某个项目的有效窗口。');
+  if (coverage.overridden_by) notes.push(`${saved ? '仍被' : '所选层被'}${windowLabel[coverage.overridden_by]}层覆盖：${w.configured.value} token；保存本层不会改变该项目的有效磁盘值。`);
+  else if (coverage.project_checked) notes.push('已检查指定项目：所选层未被更高磁盘层覆盖；这不是运行中会话的实测值。');
+  if (coverage.environment_override) notes.push('存在环境覆盖：本控件不能清除，改值或设 auto 均不会删除它，不能据此确认会话窗口。');
+  return notes.join(' ');
+}
+function renderCompactWindow(w, preserveValue = false) {
+  if (!preserveValue) $('window-value').value = String(w.value);
+  $('window-current').textContent = `所选 ${windowLabel[w.scope]}：${w.value} token · ${w.target}；磁盘配置优先层 ${windowLabel[w.configured.source] || w.configured.source}：${w.configured.value} token（非运行中会话实测）。`;
+  $('window-coverage-text').textContent = windowCoverageText(w);
+  const coverage = windowCoverage(w);
+  $('window-coverage').classList.toggle('offline', !coverage.project_checked || !!coverage.overridden_by || coverage.environment_override);
+  $('window-edit-override').hidden = !coverage.overridden_by;
+  $('window-layers').innerHTML = w.layers.map(layer => `${esc(windowLabel[layer.scope] || layer.scope)}：${esc(layer.value)} · ${esc(layer.file)}${layer.exists ? '' : '（文件不存在）'}${layer.env_override ? '（存在环境覆盖）' : ''}`).join('<br>');
+  $('window-warnings').textContent = (w.warnings || []).join('\n') || '当前没有额外警告；这里只显示磁盘配置。';
+  $('window-restart').textContent = '外部保存不会热改运行中会话。项目层设置需新开会话，或退出后在该项目目录用 claude --continue 继续。当前会话可用 /autocompact <值> 调整，但它写用户层，仍可能被项目或环境覆盖；请核对窗口与 capped 提示。';
+}
+async function editWindowOverride() {
+  if (!windowSnapshot || savingWindow || windowLoadTask) return;
+  const scope = windowCoverage(windowSnapshot).overridden_by;
+  if (!scope) return;
+  let selected;
+  try { selected = windowSelection(); } catch (e) { $('window-msg').textContent = e.message; return; }
+  if (selected.scope !== windowSnapshot.scope || selected.project !== windowSnapshot.project) return $('window-msg').textContent = '配置层或目录已变化，请先读取，不能使用旧覆盖信息。';
+  const revision = windowRevision, selectionRevision = windowSelectionRevision;
+  if (windowDirty && !await askConfirm('编辑覆盖层', '丢弃尚未保存的窗口草稿，读取覆盖层？这一步不会写入或删除任何配置。', '读取覆盖层')) return;
+  if (revision !== windowRevision || selectionRevision !== windowSelectionRevision || savingWindow || windowLoadTask) return;
+  windowDirty = false; $('window-scope').value = scope; selectWindowScope();
+  await loadCompactWindow();
+}
+async function loadCompactWindow() {
+  if (windowLoadTask || savingWindow) return;
+  let selected;
+  try { selected = windowSelection(); } catch (e) { $('window-msg').textContent = e.message; return; }
+  const loadRevision = windowRevision, selectionRevision = windowSelectionRevision;
+  if (windowDirty && !await askConfirm('重新读取压缩窗口', '丢弃尚未保存的窗口值，读取磁盘上的所选配置层？', '重新读取')) return;
+  if (windowRevision !== loadRevision || windowSelectionRevision !== selectionRevision || savingWindow || windowLoadTask) return;
+  windowLoadTask = api(windowQuery(selected)); setConnection(online);
+  try {
+    const { window: w } = await windowLoadTask;
+    if (!w || typeof w.revision !== 'string') throw new Error('服务端未返回窗口版本');
+    if (windowSelectionRevision !== selectionRevision || !windowSelectionMatches(selected)) return;
+    if (w.project !== selected.project) $('window-project').value = w.project;
+    windowSnapshot = w;
+    if (windowRevision === loadRevision) { windowDirty = false; renderCompactWindow(w); $('window-msg').textContent = '已从磁盘读取；尚未更改配置。'; }
+    else { renderCompactWindow(w, true); $('window-msg').textContent = '读取期间改动的窗口草稿仍保留；保存将使用读取时的版本号。'; }
+  } catch (e) { $('window-msg').textContent = '读取失败：' + e.message; }
+  finally { windowLoadTask = null; setConnection(online); }
+}
+async function saveCompactWindow() {
+  if (!online || !windowSnapshot || !windowDirty || savingWindow || windowLoadTask) return;
+  let selected;
+  try { selected = windowSelection(); } catch (e) { $('window-msg').textContent = e.message; return; }
+  if (selected.scope !== windowSnapshot.scope || selected.project !== windowSnapshot.project) return $('window-msg').textContent = '配置层或目录已变化，请重新读取。';
+  const raw = $('window-value').value.trim().toLowerCase();
+  const match = raw.match(/^(\d+(?:\.\d+)?)(k|m)?$/);
+  const numeric = match ? Number(match[1]) * (match[2] === 'm' ? 1000000 : match[2] === 'k' ? 1000 : 1) : NaN;
+  if (raw !== 'auto' && (!Number.isSafeInteger(numeric) || numeric < windowSnapshot.min || numeric > windowSnapshot.max)) {
+    $('window-msg').textContent = '请输入 auto 或 100k–1M token 的整数值'; return;
+  }
+  const value = raw === 'auto' ? 'auto' : numeric;
+  const revision = windowRevision, selectionRevision = windowSelectionRevision, expected_revision = windowSnapshot.revision;
+  const meaning = raw === 'auto' ? '只删除这一层的 autoCompactWindow 并继承下层，不删除其他层或环境设置' : `只将这一层设为 ${value} token`;
+  if (!await askConfirm('保存压缩窗口', `${meaning}，目标文件：${windowSnapshot.target}。全局只改全局，不同步项目。${windowCoverageText(windowSnapshot)} 外部保存不会热改运行中会话；项目设置需新开会话，或退出后在该项目目录用 claude --continue 继续并核对。`, '保存窗口')) return;
+  if (savingWindow || windowLoadTask || windowSelectionRevision !== selectionRevision || !windowSelectionMatches(selected)) return;
+  if (windowRevision !== revision) { $('window-msg').textContent = '确认期间窗口值已变化；请重新确认当前值。'; return; }
+  savingWindow = true; setConnection(online);
+  try {
+    const result = await api('/api/compact/window', { method: 'POST', body: JSON.stringify({ ...selected, value, expected_revision }) });
+    if (!result.window) throw new Error('服务端未返回窗口配置');
+    const resultText = `窗口已保存到所选磁盘文件。${windowCoverageText(result.window, true)} 外部保存不会热改运行中会话。`;
+    if (windowSelectionRevision === selectionRevision && windowSelectionMatches(selected)) {
+      windowSnapshot = result.window;
+      if (windowRevision === revision) windowDirty = false;
+      renderCompactWindow(result.window, windowDirty);
+      $('window-msg').textContent = resultText + (windowDirty ? ' 后续编辑仍在草稿中。' : ' 需新开会话核对。');
+    } else $('window-msg').textContent = resultText + ' 配置层或目录已变化，当前选择与草稿保留，请重新读取。';
+    const coverage = windowCoverage(result.window);
+    toast(resultText, !coverage.project_checked || coverage.overridden_by || coverage.environment_override ? 'err' : 'ok');
+  } catch (e) { $('window-msg').textContent = '保存失败：' + e.message; }
+  finally { savingWindow = false; setConnection(online); }
+}
+
 // ---------------- 路由 ----------------
 const STRAT_LABEL = { priority: '主备(按池序,主挂了才降级)', round_robin: '轮询(新对话依次分配)', weighted: '加权(按权重比例)', least_used: '最少会话优先', random: '随机' };
 function blankRule() {
@@ -912,10 +1334,11 @@ function updateRouteStatus() {
   const changed = state && JSON.stringify(state.routes) !== routesBase;
   $('save-msg').textContent = changed ? '服务端配置已变化；草稿保留，重新载入可获取最新配置。' : routesDirty ? '有未保存更改 · 自动刷新不会覆盖草稿' : '草稿与上次载入一致 · 自动刷新不重绘表单';
 }
-function markRoutesDirty() { routesDirty = true; routesRevision++; updateRouteStatus(); }
-$('view-routes').addEventListener('input', e => { if (e.target.matches('input, select')) markRoutesDirty(); });
-$('view-routes').addEventListener('change', e => { if (e.target.matches('input, select')) markRoutesDirty(); });
-window.addEventListener('beforeunload', e => { if (routesDirty || (activeDialog?.id === 'mask')) { e.preventDefault(); e.returnValue = ''; } });
+function markRoutesDirty() { routesDirty = true; routesRevision++; updateRouteStatus(); updateCompactStatus(); setConnection(online); }
+const routeInput = e => { if (!$('compact-panel').contains(e.target) && !$('compact-window-panel').contains(e.target) && e.target.matches('input, select')) markRoutesDirty(); };
+$('view-routes').addEventListener('input', routeInput);
+$('view-routes').addEventListener('change', routeInput);
+window.addEventListener('beforeunload', e => { if (routesDirty || compactDirty || windowDirty || (activeDialog?.id === 'mask')) { e.preventDefault(); e.returnValue = ''; } });
 function renderRoutes() {
   if (!routesDraft) return;
   const focused = document.activeElement;
@@ -1007,21 +1430,25 @@ function delRule(i) { routesDraft.rules.splice(i, 1); markRoutesDirty(); renderR
 async function reloadRoutes() {
   if (routesDirty && !await askConfirm('重新载入路由', '丢弃未保存草稿，使用服务端的最新路由配置？', '重新载入')) return;
   if (!await refresh()) return;
-  routesDraft = structuredClone(state.routes); routesBase = JSON.stringify(state.routes); routesDirty = false;
-  renderRoutes(); updateRouteStatus(); toast('已载入最新路由', 'ok');
+  routesDraft = structuredClone(state.routes); routesBase = JSON.stringify(state.routes); routesBaseRevision = state.routes_revision || ''; routesDirty = false;
+  renderRoutes(); updateRouteStatus(); updateCompactStatus(); setConnection(online); toast('已载入最新路由', 'ok');
 }
 let savingRoutes = false;
 async function saveRoutes() {
-  if (!routesDraft || !online || savingRoutes) return;
+  if (!routesDraft || !online || savingRoutes || savingCompact) return;
+  if (compactDirty) return toast('压缩选择有未保存草稿，请先保存或重新载入压缩选择', 'err');
   if (JSON.stringify(state.routes) !== routesBase && !await askConfirm('覆盖服务端路由', '服务端路由已变化。保存将以当前草稿覆盖服务端配置，是否继续？', '保存草稿')) return;
+  if (compactDirty || savingCompact) return toast('压缩草稿已变化，请先处理压缩选择', 'err');
   const payload = JSON.stringify(routesDraft), revision = routesRevision;
-  savingRoutes = true; $('save-routes').disabled = true;
+  const expected = JSON.stringify(state.routes) === routesBase ? routesBaseRevision : state.routes_revision;
+  savingRoutes = true; setConnection(online);
   try {
-    await api('/api/routes', { method: 'PUT', body: payload });
-    routesBase = payload; routesDirty = routesRevision !== revision;
+    const result = await api('/api/routes', { method: 'PUT', body: JSON.stringify({ ...routesDraft, ...(expected ? { expected_revision: expected } : {}) }) });
+    routesBase = payload; routesBaseRevision = result.routes_revision || ''; routesDirty = routesRevision !== revision;
     toast(routesDirty ? '已保存提交时的路由；后续编辑仍在草稿中' : '路由已保存', 'ok'); await refresh(); updateRouteStatus();
+    if (!compactDirty) loadCompactDraft();
   } catch (e) { toast('保存失败：' + e.message, 'err'); }
-  finally { savingRoutes = false; $('save-routes').disabled = !online; }
+  finally { savingRoutes = false; setConnection(online); }
 }
 
 // ---------------- 会话 ----------------
@@ -1123,6 +1550,7 @@ async function loadLogs() {
     if ($('f-model').value.trim()) q.set('model', $('f-model').value.trim());
     if ($('f-session').value.trim()) q.set('session', $('f-session').value.trim());
     if ($('f-status').value) q.set('status', $('f-status').value);
+    if ($('f-errclass').value) q.set('err_class', $('f-errclass').value);
     q.set('limit', '200');
     const { logs } = await api('/api/logs?' + q.toString());
     if (sequence !== logsSequence) return;
@@ -1147,7 +1575,7 @@ async function loadLogs() {
   } catch (e) { if (sequence === logsSequence) setLogError('logs', '日志读取失败：' + e.message); }
 }
 function clearFilters() {
-  $('f-app').value = ''; $('f-provider').value = ''; $('f-model').value = ''; $('f-session').value = ''; $('f-status').value = '';
+  $('f-app').value = ''; $('f-provider').value = ''; $('f-model').value = ''; $('f-session').value = ''; $('f-status').value = ''; $('f-errclass').value = '';
   loadLogs();
 }
 function restartLogsTimer() { clearInterval(logsTimer); logsTimer = setInterval(() => { if ($('logs-auto').checked) { loadLogs(); loadStats(); } }, 5000); }
