@@ -24,6 +24,9 @@ slots.json.bak*
 *.bak-*
 *.bak.*
 
+# 归档的历史备份(内含明文 key 与渠道配置;只在本地留存,绝不入库)
+/backups/
+
 # 运行时产物
 logs/
 .run/
