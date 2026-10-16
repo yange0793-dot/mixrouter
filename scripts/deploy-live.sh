@@ -61,7 +61,14 @@ restore_and_die() {
 # ---------------------------------------------------------------- 只读取证
 step "1/8 取证(只读)"
 REMOTE="$(git -C "$LIVE_DIR" remote | head -1)"
-[ -n "$REMOTE" ] && git -C "$LIVE_DIR" fetch --quiet "$REMOTE" || die "fetch 失败(网络?)"
+[ -n "$REMOTE" ] || die "线上目录没有配置远端"
+# **显式抓取目标分支**,不依赖仓库里配的 fetch refspec。线上目录的 refspec 被收窄成
+# `+refs/heads/main:refs/remotes/origin/main`(只跟 main),照默认 `git fetch` 的话
+# origin/refactor/* 这些 ref 永远不更新 —— 表面上 fetch 成功,实际拿到的还是旧引用,
+# 于是"目标提交解析不了"或更糟:解析到一个旧提交还以为是最新的。
+# 写成 src:dst 形式把该分支落到它自己的 remote-tracking ref,与 refspec 配置无关。
+git -C "$LIVE_DIR" fetch --quiet "$REMOTE" "+refs/heads/$BRANCH:refs/remotes/$REMOTE/$BRANCH" \
+  || die "fetch 失败(网络?)"
 OLD_COMMIT="$(git -C "$LIVE_DIR" rev-parse HEAD)"
 if [ "$MODE" = "rollback" ]; then
   [ -f "$STATE_FILE" ] || die "没有 $STATE_FILE,不知道回退到哪里"
@@ -143,21 +150,32 @@ step "4/8 切换代码 + 静态资源(同一次)"
 # `git status`/`git pull` 语义不变;分支路径任何一步不成立就退回切提交(照样能跑)。
 SWITCHED=0
 if [ "$MODE" != "rollback" ] && [ -z "$TARGET" ]; then
-  if git -C "$LIVE_DIR" checkout --quiet "$BRANCH" 2>/dev/null \
-     && git -C "$LIVE_DIR" merge --ff-only --quiet "$NEW_COMMIT" 2>/dev/null; then SWITCHED=1; fi
+  if git -C "$LIVE_DIR" show-ref --verify --quiet "refs/heads/$BRANCH"; then
+    # 本地已有该分支:切过去再快进
+    git -C "$LIVE_DIR" checkout --quiet "$BRANCH" 2>/dev/null \
+      && git -C "$LIVE_DIR" merge --ff-only --quiet "$NEW_COMMIT" 2>/dev/null && SWITCHED=1
+  else
+    # 本地没有该分支:按刚抓到的 remote-tracking ref 建一个并跟踪它。
+    # 这样线上目录留在**分支**上(而不是分离头),以后 git status / git pull 语义正常。
+    git -C "$LIVE_DIR" checkout --quiet --track -b "$BRANCH" "$REMOTE/$BRANCH" 2>/dev/null && SWITCHED=1
+  fi
 fi
 [ "$SWITCHED" -eq 1 ] || git -C "$LIVE_DIR" checkout --quiet "$NEW_COMMIT" || restore_and_die "checkout 失败"
-say "已到 $(git -C "$LIVE_DIR" rev-parse --short HEAD) $(git -C "$LIVE_DIR" log -1 --format=%s)"
+say "已到 $(git -C "$LIVE_DIR" rev-parse --short HEAD) $(git -C "$LIVE_DIR" log -1 --format=%s) [$(git -C "$LIVE_DIR" rev-parse --abbrev-ref HEAD)]"
 [ -f "$LIVE_DIR/public/js/app.js" ] || restore_and_die "public/js/app.js 不存在,静态资源没跟上"
 [ -f "$LIVE_DIR/public/styles/base.css" ] || restore_and_die "public/styles/base.css 不存在"
 say "public/ 已含 app.js 与 base.css"
 
 # ---------------------------------------------------------------- 重启
 restart_service() {
-  launchctl bootout "gui/$(id -u)/$LABEL" 2>/dev/null || true
-  sleep 1
-  launchctl bootstrap "gui/$(id -u)" "$HOME/Library/LaunchAgents/$LABEL.plist" 2>/dev/null || true
-  launchctl kickstart -k "gui/$(id -u)/$LABEL" 2>/dev/null || true
+  # 只用 `kickstart -k`(与 mixctl start 用的是同一条),**不** bootout/bootstrap。
+  # 理由:bootout 会把作业整个卸下,万一随后的 bootstrap 失败,服务就是"没装载、不会自愈、
+  # 也没有东西再拉起它"的完全下线状态;而这里要的只是"重启",不是"重装"。
+  # kickstart -k 全程让作业保持已装载,launchd 负责停旧起新 —— 失败模式温和得多。
+  if launchctl kickstart -k "gui/$(id -u)/$LABEL" 2>/dev/null; then return 0; fi
+  # 没有该 launchd 作业时退回 mixctl(它自己会挑 launchd 或直接起进程)
+  say "kickstart 未生效,退回 mixctl restart"
+  ( cd "$LIVE_DIR" && ./mixctl restart ) 2>/dev/null || true
 }
 healthy() { curl -fsS --max-time 5 "http://127.0.0.1:$UI_PORT/healthz" >/dev/null 2>&1; }
 wait_healthy() {
