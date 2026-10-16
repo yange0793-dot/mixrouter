@@ -115,9 +115,9 @@ test('白名单与 mixrouter.js 的 entry 字段实际集合双向相等', () =>
   const extra = LOG_FIELDS.filter(f => !used.has(f)).sort();
   assert.deepEqual(missing, [], `白名单漏了源码里实际使用的字段: ${missing.join(', ')}`);
   assert.deepEqual(extra, [], `白名单里有源码根本没用的字段: ${extra.join(', ')}`);
-  assert.equal(LOG_FIELDS.length, 26);
-  // 先建后挂的三个字段只能靠赋值扫出来(不在字面量里),这里单独钉住扫描有效性
-  for (const f of ['think', 'reasoning', 'tools_dropped']) {
+  assert.equal(LOG_FIELDS.length, 27);
+  // 先建后挂的字段只能靠赋值扫出来(不在字面量里),这里单独钉住扫描有效性
+  for (const f of ['think', 'reasoning', 'tools_dropped', 'effort']) {
     assert.ok(assigned.has(f), `${f} 应由赋值扫描命中(它是先建后挂的)`);
   }
 });
@@ -535,6 +535,37 @@ test('list 过滤矩阵:app/provider/model/session/status/since 各一正一反'
   assert.equal(parseSince('not-a-date'), null);
   // 组合:DATE + app 同时收窄
   assert.equal(log.list({ app: 'codex', status: 'err' }).matched, 1);
+});
+
+test('err_class 单独一维:status 记 200 的断流也能被筛出来(status 与它是正交的)', t => {
+  const root = tmpDir();
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const log = createRequestLog({ file: path.join(root, 'logs', 'requests.jsonl') });
+  // 成功、断流、普通 5xx 各一条。断流那条 status=200 且 err 非空 —— 就是 requests.jsonl
+  // 里"客户端看着成功、实际流没跑完"的那类,只按 status 筛一颗都捞不到。
+  log.append(entry({ ts: '2026-09-19T10:00:00.000Z', provider: 'Alpha', status: 200 }));
+  log.append(entry({ ts: '2026-09-19T11:00:00.000Z', provider: 'Beta', status: 200, err: 'Responses 流式调用失败', err_class: 'stream_aborted' }));
+  log.append(entry({ ts: '2026-09-19T12:00:00.000Z', provider: 'Gamma', status: 502, err: 'ECONNRESET', err_class: 'econnreset' }));
+
+  // status 那两档把断流和 5xx 混在同一桶里:两者都落进 err,分不开是断流还是上游挂了。
+  assert.equal(log.list({ status: 'ok' }).matched, 1, '断流带 err,本就不算 ok');
+  assert.equal(log.list({ status: 'err' }).matched, 2, '断流与 5xx 同归 err —— 这一档分不出谁是谁');
+  // err_class 的价值就在于从 err 桶里把具体某一类摘出来
+  assert.equal(log.list({ err_class: 'stream_aborted' }).matched, 1);
+  assert.equal(log.list({ err_class: 'econnreset' }).matched, 1);
+  assert.equal(log.list({ err_class: 'stream_aborted' }).logs[0].provider, 'Beta');
+  // 大小写不敏感
+  assert.equal(log.list({ err_class: 'STREAM_ABORTED' }).matched, 1);
+  // 子串匹配(与 provider/model 同口径)
+  assert.equal(log.list({ err_class: 'stream' }).matched, 1);
+  assert.equal(log.list({ err_class: 'nope' }).matched, 0);
+  // 不带该参数时不过滤,三条都在
+  assert.equal(log.list({}).matched, 3);
+  assert.equal(log.list({ err_class: '' }).matched, 3, '空串当没给');
+  // 与 status 叠加:两维各自独立收窄
+  assert.equal(log.list({ err_class: 'stream_aborted', status: 'err' }).matched, 1);
+  assert.equal(log.list({ err_class: 'stream_aborted', status: 'ok' }).matched, 0, '断流不是 ok,叠加后互斥');
+  assert.equal(log.list({ err_class: 'econnreset', status: 'err' }).matched, 1);
 });
 
 test('summary 旧字段名与语义不变', t => {
