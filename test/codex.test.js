@@ -560,6 +560,33 @@ test('路由模式(Codex):顶层 model_provider 换 mixr-router、model 与用�
   assert.strictEqual(live.codex.model, 'gpt-6-astra');
 });
 
+test('Codex slot application validates bindings and syncs main/reviewer without changing other settings', async () => {
+  const f = process.env.MIXR_CODEX_CONFIG;
+  const original = fs.readFileSync(f, 'utf8');
+  const missing = await rawRequest(uiPort, 'POST', '/api/router/codex', { body: { slots: true } });
+  assert.strictEqual(missing.status, 400);
+  assert.strictEqual(fs.readFileSync(f, 'utf8'), original);
+  const put = await rawRequest(uiPort, 'PUT', '/api/slots', {
+    body: { codex: { main: { provider: 'k1' }, reviewer: { provider: 'k2' } } },
+  });
+  assert.strictEqual(put.status, 200);
+  fs.writeFileSync(f, original.replace('approval_policy = "never"', 'approval_policy = "never"\nreview_model = "old-review"'));
+  for (let i = 0; i < 2; i++) {
+    const applied = await rawRequest(uiPort, 'POST', '/api/router/codex', { body: { slots: true } });
+    assert.strictEqual(applied.status, 200);
+  }
+  const text = fs.readFileSync(f, 'utf8');
+  assert.strictEqual(mod.codexTopLevel(text, 'model'), 'mixr-main');
+  assert.strictEqual(mod.codexTopLevel(text, 'review_model'), 'mixr-reviewer');
+  assert.strictEqual(text.match(/^review_model\s*=/gm).length, 1);
+  assert.ok(text.includes('approval_policy = "never"'));
+  assert.ok(text.includes('[model_providers.custom]'));
+  const r = await callCodex('cx-main-slot', { model: 'mixr-main' });
+  assert.strictEqual(r.hit.headers.authorization, 'Bearer sk-k1');
+  await rawRequest(uiPort, 'PUT', '/api/slots', { body: { codex: { main: null, reviewer: null } } });
+  fs.writeFileSync(f, original);
+});
+
 test('路由模式(Claude):把 ANTHROPIC_BASE_URL 指向代理,模型与其余键保持', () => {
   const f = process.env.MIXR_CLAUDE_SETTINGS;
   fs.writeFileSync(f, JSON.stringify({ env: { ANTHROPIC_MODEL: 'claude-opus-5', ANTHROPIC_BASE_URL: 'https://api.anthropic.com', OTHER: 1 }, permissions: { allow: ['x'] } }, null, 2));

@@ -481,6 +481,23 @@ test('日志过滤与统计聚合', async () => {
   assert.ok(modelLogs.logs.length >= 1);
   assert.ok(modelLogs.logs.every(l => ((l.model_in || '') + (l.model_out || '')).includes('downmodel')));
 
+  // err_class 维度:这一条走真实 HTTP,覆盖的才是 mixrouter.js 里那套内联过滤
+  // (request-log.js 的模块版另由 request-log.test.js 覆盖);只测模块版会漏掉生产路径。
+  // 不写死具体分类:渠道不同落在 econnrefused / network_error / upstream_server 都可能,
+  // 先读实际产生的那一个再按它筛,断言才不挑环境。
+  const allForCls = JSON.parse((await rawRequest(uiPort, 'GET', '/api/logs?limit=500')).text);
+  const someClass = (allForCls.logs.find(l => l.err_class) || {}).err_class;
+  assert.ok(someClass, '这一轮应留下带 err_class 的记录');
+  const clsLogs = JSON.parse((await rawRequest(uiPort, 'GET', '/api/logs?err_class=' + encodeURIComponent(someClass))).text);
+  assert.ok(clsLogs.logs.length >= 1, '按该分类应能捞到');
+  assert.ok(clsLogs.logs.every(l => (l.err_class || '').toLowerCase().includes(someClass.toLowerCase())));
+  // 大小写不敏感(与 provider/model 同口径)
+  const clsUpper = JSON.parse((await rawRequest(uiPort, 'GET', '/api/logs?err_class=' + encodeURIComponent(someClass.toUpperCase()))).text);
+  assert.strictEqual(clsUpper.logs.length, clsLogs.logs.length, 'err_class 应大小写不敏感');
+  // 不存在的分类给空,而不是退回全量
+  const clsNone = JSON.parse((await rawRequest(uiPort, 'GET', '/api/logs?err_class=zzz_nope')).text);
+  assert.strictEqual(clsNone.logs.length, 0, '无匹配就该是空,不得退化成不过滤');
+
   const stats = JSON.parse((await rawRequest(uiPort, 'GET', '/api/stats')).text);
   const all = JSON.parse((await rawRequest(uiPort, 'GET', '/api/logs?limit=500')).text);
   assert.strictEqual(stats.reqs, all.logs.length, '统计总数须与全量日志一致');
@@ -508,6 +525,46 @@ test('控制台 API:PUT /api/routes 持久化并生效', async () => {
 const mkClaudeProvider = async (name, key) => JSON.parse((await rawRequest(uiPort, 'POST', '/api/providers', {
   body: { app: 'claude', name, base_url: `http://127.0.0.1:${mockPort}`, api_key: key, models: ['claude-opus-5'] },
 })).text).id;
+
+test('402 额度耗尽在多候选池里会换渠道重打(单候选时仍如实转发)', async () => {
+  // 语义:402 = 这家池子的额度跑干了(AgentRouter 等聚合站按放量窗口计费,窗口外恒 402)。
+  // 它与本次载荷无关、只跟渠道有关,和 429 同类 —— 错峰的另一家此刻可能有量。
+  // 修复前 402 不在重试条件里,池里明明有第二条渠道也不换,直接把 402 抛给客户端。
+  const poolA = await mkClaudeProvider('额池渠道A', 'sk-402-a-0001');
+  const poolB = await mkClaudeProvider('额池渠道B', 'sk-402-b-0002');
+  const rulesSave = mod._state.routes;
+  const slotsSave = structuredClone(mod._state.slotMap);
+  const mockSave = mock.requests.length;
+  // 优先级策略把 A 放前面,B 作后备。清掉槽位与会话,免得上一条用例的状态渗进来
+  mod._state.routes = { rules: [{ id: 'r402', match: 'q402probe',
+    pool: [{ provider: poolA, model: 'claude-opus-5' }, { provider: poolB, model: 'claude-opus-5' }],
+    strategy: 'priority', enabled: true }], default: { provider: '', model: '' } };
+  mod._state.slotMap = { claude: {}, codex: {} };
+  mod._state.resetPools();
+  mod._state.sessions.delete('cc:q402probe1');
+
+  // A 只失败一次,B 正常 —— 若 failover 生效,客户端拿到的是 200 而不是 402
+  mock.setSseWrappedError(402, 'Budget pool quota has been exhausted.', 1);
+  const r = await rawRequest(proxyPort, 'POST', '/v1/messages', {
+    headers: { 'Content-Type': 'application/json', 'x-claude-code-session-id': 'cc:q402probe1' },
+    body: { model: 'q402probe', max_tokens: 8, messages: [{ role: 'user', content: 'hi' }] },
+  });
+  assert.strictEqual(r.status, 200, '402 应触发换渠道,客户端不该看到 402');
+  const used = mock.requests.slice(mockSave).map(x => x.headers['x-api-key']);
+  assert.ok(used.includes('sk-402-a-0001'), '第一条应打在被耗尽的渠道 A 上');
+  assert.ok(used.includes('sk-402-b-0002'), '402 之后应换到渠道 B 重打');
+  const logs = JSON.parse((await rawRequest(uiPort, 'GET', '/api/logs')).text);
+  const entry = logs.logs.find(l => l.model_in === 'q402probe');
+  assert.ok(entry, '这一轮要留下请求日志');
+  assert.strictEqual(entry.failover, true, '日志要记下这次是失败转移来的');
+
+  mod._state.routes = rulesSave;
+  mod._state.slotMap = slotsSave;
+  mod._state.sessions.delete('cc:q402probe1');
+  mod._state.resetPools();
+  await rawRequest(uiPort, 'DELETE', `/api/providers/${poolA}`);
+  await rawRequest(uiPort, 'DELETE', `/api/providers/${poolB}`);
+});
 const claudeSend = (model, sessionId) => rawRequest(proxyPort, 'POST', '/v1/messages', {
   headers: { 'Content-Type': 'application/json', 'x-claude-code-session-id': sessionId },
   body: { model, max_tokens: 4, messages: [{ role: 'user', content: 'hi' }] },
@@ -611,4 +668,71 @@ test('探活:models[0] 无 1m 后缀时不发 beta 头', async () => {
   assert.strictEqual(r.ok, true);
   assert.strictEqual(mock.requests[before].headers['anthropic-beta'], undefined);
   await rawRequest(uiPort, 'DELETE', `/api/providers/${created.id}`);
+});
+
+test('槽位备池:主渠道 402 时换池里下一个渠道(修复前槽位是单点,没得换)', async () => {
+  // 槽位命中在 resolve.js 里"优先于一切规则"且直接 return,所以备池只能在 resolveSlot
+  // 里进 rule.pool。修复前 slot.rule.pool 恒为 [],即使池里配了渠道也不会被使用。
+  const slotA = await mkClaudeProvider('槽位主渠道A', 'sk-slotpool-a-0001');
+  const slotB = await mkClaudeProvider('槽位备渠道B', 'sk-slotpool-b-0002');
+  const rulesSave = mod._state.routes;
+  const slotsSave = structuredClone(mod._state.slotMap);
+  const mockSave = mock.requests.length;
+  // 槽位带备池:优先级策略,主渠道 A 在前
+  mod._state.routes = { rules: [], default: { provider: '', model: '' } };
+  mod._state.slotMap = { claude: { haiku: { provider: slotA, model: 'claude-opus-5',
+    pool: [{ provider: slotB, model: 'claude-opus-5' }], strategy: 'priority' } }, codex: {} };
+  mod._state.resetPools();
+  mod._state.sessions.delete('cc:slotpool1');
+
+  // A 只 402 一次,B 正常 —— 备池生效则客户端拿到 200 而非 402
+  mock.setSseWrappedError(402, 'Budget pool quota has been exhausted.', 1);
+  const r = await claudeSend('mixr-haiku', 'slotpool1');
+  assert.strictEqual(r.status, 200, '槽位主渠道 402 应换备池渠道,不该把 402 抛给客户端');
+  const used = mock.requests.slice(mockSave).map(x => x.headers['x-api-key']);
+  assert.ok(used.includes('sk-slotpool-a-0001'), '第一条应打在主渠道 A');
+  assert.ok(used.includes('sk-slotpool-b-0002'), '402 之后应换到备池渠道 B');
+  const logs = JSON.parse((await rawRequest(uiPort, 'GET', '/api/logs')).text);
+  const entry = logs.logs.find(l => l.model_in === 'mixr-haiku');
+  assert.ok(entry, '这一轮要留下请求日志');
+  assert.strictEqual(entry.failover, true, '日志要记下这次是失败转移来的');
+
+  mod._state.routes = rulesSave;
+  mod._state.slotMap = slotsSave;
+  mod._state.sessions.delete('cc:slotpool1');
+  mod._state.resetPools();
+  await rawRequest(uiPort, 'DELETE', `/api/providers/${slotA}`);
+  await rawRequest(uiPort, 'DELETE', `/api/providers/${slotB}`);
+});
+
+test('槽位备池用 priority 策略:主渠道健康时不会被轮询打到备渠道', async () => {
+  // 槽位的策略以前被 resolve.js 写死 round_robin,配了主备也会被打散——
+  // 主渠道明明可用,请求却轮着落到备渠道上(每个渠道各打一次,而不是都打主选)。
+  const slotA = await mkClaudeProvider('策略主渠道A', 'sk-strat-a-0001');
+  const slotB = await mkClaudeProvider('策略备渠道B', 'sk-strat-b-0002');
+  const rulesSave = mod._state.routes;
+  const slotsSave = structuredClone(mod._state.slotMap);
+  const mockSave = mock.requests.length;
+  mod._state.routes = { rules: [], default: { provider: '', model: '' } };
+  mod._state.slotMap = { claude: { haiku: { provider: slotA, model: 'claude-opus-5',
+    pool: [{ provider: slotB, model: 'claude-opus-5' }], strategy: 'priority' } }, codex: {} };
+  mod._state.resetPools();
+  for (const sid of ['cc:strat1', 'cc:strat2', 'cc:strat3']) mod._state.sessions.delete(sid);
+
+  // 连发三次;priority 下三次都该落在主渠道 A(轮询会打散到 A/B/A 或类似)
+  for (const sid of ['cc:strat1', 'cc:strat2', 'cc:strat3']) {
+    const r = await claudeSend('mixr-haiku', sid);
+    assert.strictEqual(r.status, 200);
+  }
+  const used = mock.requests.slice(mockSave).map(x => x.headers['x-api-key']);
+  assert.strictEqual(used.length, 3, '三次请求各打一次上游');
+  assert.deepStrictEqual(used, ['sk-strat-a-0001', 'sk-strat-a-0001', 'sk-strat-a-0001'],
+    'priority 策略下主渠道可用时,三次都该走主渠道,不该轮询到备渠道');
+
+  mod._state.routes = rulesSave;
+  mod._state.slotMap = slotsSave;
+  for (const sid of ['cc:strat1', 'cc:strat2', 'cc:strat3']) mod._state.sessions.delete(sid);
+  mod._state.resetPools();
+  await rawRequest(uiPort, 'DELETE', `/api/providers/${slotA}`);
+  await rawRequest(uiPort, 'DELETE', `/api/providers/${slotB}`);
 });

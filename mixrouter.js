@@ -21,12 +21,21 @@ const path = require('path');
 const os = require('os');
 const crypto = require('crypto');
 const zcodeConfig = require('./lib/zcode-config');
+const codexConfig = require('./lib/codex-config');
 // saveJson 原来定义在本文件里;机制已合并进 lib/atomic-write.js
 // (同一个仓库不留两份逐字相同的实现),这里只把名字接过来,
 // 下面的调用点与注入 createSessionStore 的 deps 一字不用改。
 const { writeFileAtomic, writeJsonAtomic: saveJson } = require('./lib/atomic-write');
 const wireResponses = require('./lib/wire-responses');
 const wireChat = require('./lib/wire-chat');
+const { createAnthropicTranslator } = require('./lib/wire-anthropic-translator');
+const { upstreamErrorText } = require('./lib/upstream-error-text');
+const { bufferText, headTailUsage } = require('./lib/upstream/collect');
+const httpBody = require('./lib/http/body');
+const anthropicTranslators = {
+  chat: createAnthropicTranslator({ convertError: wireChat.chatErrorOf, convertMessage: wireChat.chatToAnthropic }),
+  responses: createAnthropicTranslator({ convertError: wireResponses.responsesErrorOf, convertMessage: wireResponses.responsesToAnthropic }),
+};
 const { upstreamAgent } = require('./lib/upstream-proxy');
 const imageRelay = require('./lib/image-relay');
 const toolFilter = require('./lib/tool-filter');
@@ -37,10 +46,16 @@ const headersLib = require('./lib/routing/headers');
 const rulesLib = require('./lib/routing/rules');
 const strategyLib = require('./lib/routing/strategy');
 const poolLib = require('./lib/routing/pool');
+const compactLib = require('./lib/routing/compact');
+const { ringOf } = require('./lib/routing/keys');
+const { createCompactWindow } = require('./lib/compact-window');
 const { createResolver } = require('./lib/routing/resolve');
+const { createExplainer } = require('./lib/routing/explain');
 const { createSessionStore } = require('./lib/routing/sessions');
 const wireOpenai = require('./lib/wire-openai-bridge');
 const identity = require('./lib/session/identity');
+const { createResponseArchive } = require('./lib/observability/response-archive');
+const { sweepLogs, DEFAULT_RETAIN_DAYS } = require('./lib/log-retention');
 
 const VERSION = '3.5.2';
 const ROOT = __dirname;
@@ -53,6 +68,9 @@ const HOST = '127.0.0.1';
 const PROVIDERS_FILE = path.join(DATA_DIR, 'providers.json');
 const ROUTES_FILE = path.join(DATA_DIR, 'routes.json');
 const LOG_FILE = path.join(DATA_DIR, 'logs', 'requests.jsonl');
+// 返回正文另存私有归档，不进入元数据日志或其轮转文件。
+const RESPONSE_ARCHIVE_DIR = process.env.MIXR_RESPONSE_ARCHIVE_DIR || path.join(DATA_DIR, 'logs', 'responses');
+const RESPONSE_ARCHIVE_ON = process.env.MIXR_RESPONSE_ARCHIVE !== 'off';
 const PUBLIC_DIR = path.join(ROOT, 'public');
 // 环境变量整数解析:非法值一律回落默认,不让 NaN 渗进后面的比较
 // (定义放在 BODY_LIMIT 之前,因为 BODY_LIMIT 自己就要用它)
@@ -82,31 +100,6 @@ let bodyDrainAborts = 0;
 // 排空超时(客户端超限后停住不发)的次数。与上面同理:这是服务端侧的确定事实,
 // 客户端那边看到的是 413 还是 ECONNRESET 取决于时序,不能拿来做断言。
 let bodyDrainTimeouts = 0;
-// JSON 嵌套深度上限。V8 的 JSON.parse 是按嵌套深度递归的,叠得太深会抛
-// RangeError: Maximum call stack size exceeded——而这一抛发生在请求处理中途,
-// 客户端拿不到任何响应(干等到自己的超时),日志里一行都留不下。
-// 这不是纸上谈兵:171KB 的请求体配 5000 层嵌套就能稳定复现,任何脚本化客户端都造得出来。
-// 真实的 Claude 请求嵌套不过十几层,256 给得极宽裕。
-const MAX_JSON_DEPTH = 256;
-// 只扫结构、不建对象;遇到深度越界或扫描量超限就返回 false(调用方按"请求体不合法"处理)。
-// 字符串状态机是必须的:JSON 里带引号的括号(代码、正则)不能被当成结构。
-function jsonDepthOk(text) {
-  let depth = 0, inStr = false, esc = false;
-  const n = text.length;
-  for (let i = 0; i < n; i++) {
-    const c = text.charCodeAt(i);
-    if (inStr) {
-      if (esc) esc = false;
-      else if (c === 92) esc = true;          // 反斜杠
-      else if (c === 34) inStr = false;       // 双引号
-      continue;
-    }
-    if (c === 34) inStr = true;
-    else if (c === 123 || c === 91) { if (++depth > MAX_JSON_DEPTH) return false; }  // { [
-    else if (c === 125 || c === 93) depth--;                                          // } ]
-  }
-  return true;
-}
 // 识图中继开关(图片块落盘+换指路文本,MIXR_IMAGE_RELAY=off 关闭;只作用于 claude 入口)
 const IMAGE_RELAY_ON = process.env.MIXR_IMAGE_RELAY !== 'off';
 // ---- 端到端超时预算 ----
@@ -143,6 +136,11 @@ const DEFAULT_UA_CODEX = 'codex_cli_rs/0.154.0 (external, cli)';
 const LOG_ROTATE_BYTES = 5 * 1024 * 1024;
 const RING_SIZE = 500;
 const BACKUP_KEEP = 5;
+// ---- 日志保留 ----
+// 运行期日志(requests.jsonl 及其 .old、responses 归档、launchd.log)超过这么多天就清掉。
+// 启动即清一次(处理停机期间攒下的旧日志),之后每 RETENTION_SWEEP_EVERY_MS 清一次。
+const LOG_RETAIN_DAYS = envInt('MIXR_LOG_RETAIN_DAYS', DEFAULT_RETAIN_DAYS, 0, 3650);
+const RETENTION_SWEEP_EVERY_MS = Math.max(60 * 1000, envInt('MIXR_LOG_SWEEP_MS', 6 * 3600 * 1000, 0));
 // 路由模式的客户端配置指向(代理不校验 token,仅占位——Codex 的 experimental_bearer_token 不能为空)
 const ROUTER_ID = '@router';
 const ROUTER_URL = `http://${HOST}:${PROXY_PORT}`;
@@ -157,7 +155,7 @@ const SESSION_TTL_MS = Number(process.env.MIXR_SESSION_TTL_MIN || 720) * 60 * 10
 const SESSION_MAX = Number(process.env.MIXR_SESSION_MAX || 1000);
 // 上游 429/5xx/连不上时把该渠道打入冷却,冷却期内不再被会话选中
 const COOLDOWN_MS = envInt('MIXR_COOLDOWN_SEC', 60, 0, 2147483) * 1000;
-// MAX_ATTEMPTS also caps actual network attempts, including conversion retries.
+// 池内最多尝试的候选渠道数;实际网络调用另加转换重试与一次图片改写。
 const MAX_ATTEMPTS = envInt('MIXR_MAX_ATTEMPTS', 3, 1, 100);
 const CONV_RETRIES = envInt('MIXR_CONV_RETRIES', 3, 0, 100);
 const FAILURE_THRESHOLD = envInt('MIXR_BREAKER_FAILURE_THRESHOLD', 3, 1, 100);
@@ -183,7 +181,8 @@ const convCacheGen = (sessionKey, providerId) => convCacheGens.get(providerId + 
 const { SESSION_LABEL } = identity;
 // 客户端真实配置(测试时可用环境变量重定向到临时目录)
 const CLAUDE_SETTINGS = process.env.MIXR_CLAUDE_SETTINGS || path.join(os.homedir(), '.claude', 'settings.json');
-const CODEX_CONFIG = process.env.MIXR_CODEX_CONFIG || path.join(os.homedir(), '.codex', 'config.toml');
+const compactWindow = createCompactWindow({ globalFile: CLAUDE_SETTINGS });
+const CODEX_CONFIG = process.env.MIXR_CODEX_CONFIG || path.join(process.env.CODEX_HOME || path.join(os.homedir(), '.codex'), 'config.toml');
 
 // ---------------------------------------------------------------- 配置存取
 function loadJson(file, fallback) {
@@ -239,7 +238,8 @@ const defaultRoutes = () => ({
 });
 let routes = loadJson(ROUTES_FILE, null);
 if (!routes || !Array.isArray(routes.rules)) routes = defaultRoutes();
-else routes = { rules: routes.rules.map(normalizeRule), default: normalizeRule(routes.default || {}) };
+else routes = { rules: routes.rules.map(r => rulesLib.normalizeRule(r, { preserveInvalidPin: true })),
+  default: rulesLib.normalizeRule(routes.default || {}, { preserveInvalidPin: true }) };
 const saveRoutes = () => saveJson(ROUTES_FILE, routes);
 
 // 启动时把"规则绑了个不存在的渠道"直接喊出来。这种规则平时安安静静,
@@ -262,22 +262,25 @@ function reportGhostRoutes() {
 
 // ---------------------------------------------------------------- 子代理槽位(v3.2)
 // 槽位 = 一个命名别名绑定「渠道 + 模型」,让客户端的子代理/后台任务各走各的上游:
-//   Claude 组固定四个槽(main/opus/sonnet/haiku),别名 mixr-<槽名> 写进客户端 env;
+//   Claude 组固定五个槽(main/opus/sonnet/haiku/subagent),别名 mixr-<槽名> 写进客户端 env;
 //   Codex 组槽名自拟(如 worker/reviewer),codex exec -m mixr-<槽名> 即可选用。
 // 请求模型名精确等于别名时按槽位分发,优先于一切路由规则;槽位目标不受会话粘性影响
 // (粘性只在同一条规则的池内生效),渠道停用会给出明确的 provider_disabled_error。
-const CLAUDE_SLOTS = ['main', 'opus', 'sonnet', 'fable', 'haiku', 'subagent'];
+// 注:fable 槽已于 2026-09-27 移除——Claude Code 在当前接法下不消费
+// ANTHROPIC_DEFAULT_FABLE_MODEL(settings.model="fable" 实际发 mixr-opus),留着只会在
+// mixctl slots 里显示一行永不生效的死槽,并被 mixctl split 反复复活。要恢复就把 'fable'
+// 加回下面三处常量表即可,无需改别的逻辑。
+const CLAUDE_SLOTS = ['main', 'opus', 'sonnet', 'haiku', 'subagent'];
 const CLAUDE_SLOT_ENV = {
   main: 'ANTHROPIC_MODEL',
   opus: 'ANTHROPIC_DEFAULT_OPUS_MODEL',
   sonnet: 'ANTHROPIC_DEFAULT_SONNET_MODEL',
-  fable: 'ANTHROPIC_DEFAULT_FABLE_MODEL',
   haiku: 'ANTHROPIC_DEFAULT_HAIKU_MODEL',
   subagent: 'CLAUDE_CODE_SUBAGENT_MODEL',
 };
 const slotAlias = (app, name) => 'mixr-' + name;
 // 渠道级模型映射(cc-switch 同款):直连「切换」时写入对应 env,值可带 [1M] 能力声明
-const CLAUDE_SLOT_KEYS = ['opus', 'sonnet', 'fable', 'haiku', 'subagent'];
+const CLAUDE_SLOT_KEYS = ['opus', 'sonnet', 'haiku', 'subagent'];
 const normalizeChannelSlots = slots => {
   // 传了非对象(字符串/数字/数组)就明确报错。以前这里是 `typeof slots === 'object' ? slots : {}`,
   // 于是 {slots:"nope"} 会把该渠道**所有槽位一次清空**并回 200:用户以为自己改的是某一样,
@@ -297,10 +300,23 @@ const normalizeChannelSlots = slots => {
 };
 const CODEX_SLOT_NAME_RE = /^[a-z0-9][a-z0-9-]{0,23}$/;
 
+// slots.json 里的 claude 槽位只认当前槽位名。旧版本或旧进程可能留下已废弃的槽位——
+// 尤其 fable(2026-09-27 移除):旧代码的 claudeSplitPatch 会按当时的 CLAUDE_SLOTS 把它一并
+// 写回 slots.json。这些废弃键必须在加载时丢掉,否则 resolveSlot 遍历 slotMap 的键时仍会命中,
+// mixctl slots / explain 也会把它当活槽。写回是自愈的:下次 saveSlots 落盘的就是清理后的表。
+// 移除后无法再用 PUT /api/slots {fable:null} 删它(validateSlotPut 会以"非法槽位名"400 拦下),
+// 所以这个加载期清理是它唯一的下场通道。Codex 槽位名自由(受 CODEX_SLOT_NAME_RE 约束),不在此清理。
+function sanitizeClaudeSlots(claudeRaw) {
+  const src = (claudeRaw && typeof claudeRaw === 'object') ? claudeRaw : {};
+  const out = {};
+  for (const name of CLAUDE_SLOTS) if (src[name]) out[name] = src[name];
+  return out;
+}
+
 function loadSlots() {
   const raw = loadJson(SLOTS_FILE, null);
   return {
-    claude: (raw && typeof raw.claude === 'object' && raw.claude) || {},
+    claude: sanitizeClaudeSlots(raw && raw.claude),
     codex: (raw && typeof raw.codex === 'object' && raw.codex) || {},
   };
 }
@@ -317,9 +333,31 @@ function resolveSlot(app, modelIn) {
     const s = reg[name];
     if (!s || !s.provider) continue;
     if (m !== slotAlias(app, name)) continue;
-    const p = storeOf(app).find(x => x.id === s.provider) || null;
+    const group = storeOf(app);
+    const p = group.find(x => x.id === s.provider) || null;
     const model = app === 'codex' ? ((p && p.model) || '')
       : (s.model || (p && Array.isArray(p.models) && p.models[0]) || '');
+    // 槽位备池(2026-09-20):主渠道 `provider` 不变,可选 `pool` 给同一落点模型配后备渠道。
+    // 没有池时行为与以前逐字节相同(pool: [] → membersFor 只返回主渠道这 1 个成员)。
+    // 有了池,402/429/5xx 才有"换一家重打"的余地——resolve.js 的注释说槽位"优先于一切规则",
+    // 它一旦命中就直接返回,所以池成员只能在**这里**进 rule,别处补不进去。
+    //
+    // ⚠ poolMembers 的语义是"pool 为空时才用 rule.provider 兜底"——所以池里**必须**
+    // 写全所有候选(含主渠道),只写后备渠道会让主渠道整个消失(实测:配 1 个后备 → 池里只剩它)。
+    // 主渠道由本函数排到池首,保证 priority 策略下它仍是主选。
+    const rawPool = Array.isArray(s.pool) ? s.pool : [];
+    const pool = [];
+    if (rawPool.length) {
+      pool.push({ provider: s.provider, model });      // 主渠道置首
+      for (const pm of rawPool) {
+        const id = typeof pm === 'string' ? pm : (pm && pm.provider);
+        if (!id || id === s.provider) continue;
+        const pv = group.find(x => x.id === id);
+        if (!pv || pv.enabled === false) continue;     // 停用的备渠道直接跳过,池的意义就是绕开不可用的
+        const pmModel = (typeof pm === 'object' && pm && pm.model) ? pm.model : model;
+        pool.push({ provider: id, model: pmModel });
+      }
+    }
     return {
       name,
       provider: p,
@@ -327,7 +365,8 @@ function resolveSlot(app, modelIn) {
       // rule.model 带上落点模型,poolMembers 才能把 Claude 槽的模型送进转发(空 = 透传别名)
       rule: {
         id: `slot:${app}/${name}`, match: slotAlias(app, name), provider: s.provider,
-        model, pool: [], strategy: 'round_robin', priority: 1000, app, when: {}, enabled: true,
+        model, pool: pool.length > 1 ? pool : [], strategy: pool.length > 1 ? (s.strategy || 'priority') : 'round_robin',
+        priority: 1000, app, when: {}, enabled: true,
       },
     };
   }
@@ -358,6 +397,23 @@ function validateSlotPut(body) {
         if (!Array.isArray(val.dropTools) || val.dropTools.some(x => typeof x !== 'string' || !x.trim()))
           return `槽位 "${name}" 的 dropTools 必须是非空字符串数组(工具名,或尾部通配如 "mcp__*")`;
       }
+      // pool:槽位的后备渠道(可选)。指向不存在的渠道必须当场拒——存进去之后
+      // resolveSlot 会静默跳过它,用户以为配了备池、实际单点,只有打上去 402 才发现。
+      if (val.pool !== undefined) {
+        if (!Array.isArray(val.pool))
+          return `槽位 "${name}" 的 pool 必须是数组(元素为渠道 id 或 {provider, model})`;
+        for (const pm of val.pool) {
+          const id = typeof pm === 'string' ? pm : (pm && zcodeConfig.isObject(pm) ? pm.provider : null);
+          if (!id || typeof id !== 'string')
+            return `槽位 "${name}" 的 pool 成员必须是渠道 id 字符串或 {provider, model}`;
+          if (!findProvider(id) || providerApp(id) !== app)
+            return `槽位 "${name}" 的 pool 成员 ${id} 不是本组渠道(须为 ${app === 'codex' ? 'Codex' : 'Claude'} 组)`;
+          if (zcodeConfig.isObject(pm) && pm.model !== undefined && typeof pm.model !== 'string')
+            return `槽位 "${name}" 的 pool 成员 ${id} 的 model 必须是字符串`;
+        }
+      }
+      if (val.strategy !== undefined && !strategyLib.STRATEGIES.includes(val.strategy))
+        return `槽位 "${name}" 的 strategy 只能是 ${strategyLib.STRATEGIES.join(' / ')}`;
     }
   }
   return null;
@@ -383,7 +439,22 @@ function claudeSplitPatch(body) {
     return { subagent };
   }
   const main = target(body.main, '主槽');
-  return Object.fromEntries(CLAUDE_SLOTS.map(n => [n, { ...(n === 'subagent' ? subagent : main) }]));
+  // 保留各槽原有的 pool / strategy / dropTools:整体替换会把用户配好的备池和剥离规则
+  // 一起抹掉,而且是静默的 —— 打上去 402 才发现备池没了,那时已经晚了一步。
+  return Object.fromEntries(CLAUDE_SLOTS.map(n => {
+    const prev = slotMap.claude[n] || {};
+    const next = { ...(n === 'subagent' ? subagent : main) };
+    if (Array.isArray(prev.pool) && prev.pool.length) {
+      // 备池只在它仍属于同一落点模型时才保留:换了模型,旧备池就是配错的了
+      const sameModel = (n === 'subagent' ? subagent : main).model === prev.model;
+      if (sameModel) {
+        next.pool = prev.pool;
+        if (prev.strategy) next.strategy = prev.strategy;
+      }
+    }
+    if (Array.isArray(prev.dropTools) && prev.dropTools.length) next.dropTools = prev.dropTools;
+    return [n, next];
+  }));
 }
 
 function configureClaudeSplit(body) {
@@ -406,12 +477,16 @@ function slotsPublic() {
     const s = (slotMap[app] || {})[name];
     const p = s && s.provider ? findProvider(s.provider) : null;
     const model = p ? (app === 'codex' ? (p.model || '') : (s.model || (Array.isArray(p.models) && p.models[0]) || '')) : (s && s.model) || '';
+    const pool = (s && Array.isArray(s.pool)) ? s.pool : [];
     return {
       name, alias: slotAlias(app, name), env: app === 'claude' ? CLAUDE_SLOT_ENV[name] : '',
       provider: s ? s.provider : '', provider_name: p ? p.name : '',
       enabled: !!p && p.enabled !== false, model,
       // 回给控制台,一是让剥离规则可见,二是防止 UI 保存 provider/model 时把它当未知字段丢掉
       dropTools: (s && Array.isArray(s.dropTools)) ? s.dropTools : [],
+      // 备池同理:不回给控制台,UI 一保存就把它抹了(备池静默消失,402 时才发现)
+      pool: pool.map(x => (typeof x === 'string' ? { provider: x } : { ...x })),
+      strategy: (s && s.strategy) || (pool.length ? 'priority' : 'round_robin'),
     };
   };
   return {
@@ -431,7 +506,7 @@ function normalizeRule(r) { return rulesLib.normalizeRule(r); }
 const {
   parseSessionId, bodySystemText, firstUserText,
   codexHeaderSessionId, codexBodySessionId, codexSystemText, codexUserTexts, codexFirstUserText,
-  sessionIdentity, sessionLabel, applyLabel, sessionKeyOf, bodyRouteText,
+  sessionIdentity, sessionLabel, applyLabel, sessionKeyOf, bodyRouteText, compactTexts,
 } = identity;
 
 // ---------------------------------------------------------------- 会话绑定与渠道池
@@ -454,11 +529,16 @@ function flushSessions() { sess.flush(); }
 function saveSessionsSoon() { sess.saveSoon(); }
 function loadSessions() { sess.load(); }
 
-const retryableStatus = status => status === 429 || status >= 500;
+// 渠道级、与本次载荷无关的失败:换一条候选渠道重打可能就好了。
+// 429 限流、5xx 上游故障是老面孔;402 是「这家池子的额度跑干了」
+// (AgentRouter 等聚合站的 Budget pool 按放量窗口计费,窗口外恒 402),
+// 语义上与 429 同类——错峰的另一家渠道此刻可能正好有量,不换就是白等。
+const retryableStatus = status => status === 429 || status === 402 || status >= 500;
 function errorClass(status, code = '') {
   if (code) return ['ECONNREFUSED', 'ENOTFOUND', 'EAI_AGAIN', 'ECONNRESET'].includes(code) ? code.toLowerCase() : 'network_error';
   if (status === 401 || status === 403) return 'authentication';
   if (status === 429) return 'rate_limit';
+  if (status === 402) return 'budget_exhausted';
   if (status >= 500) return 'upstream_server';
   return status >= 400 ? 'upstream_request' : '';
 }
@@ -525,6 +605,37 @@ function todayStats() {
   return { reqs, inTok, outTok };
 }
 
+// 日志保留:启动即清一次(处理停机期间攒下的旧日志),之后周期性再清。
+// 清理逻辑全在 lib/log-retention.js(带锁,可与 `mixctl gc` 并发而不互撞);这里只负责调度。
+// 失败一律吞掉并告警一次:清理是后台维护,不该让一条清不掉的旧日志影响转发。
+function sweepLogsNow(trigger) {
+  if (LOG_RETAIN_DAYS <= 0) return null;
+  const r = sweepLogs({ directory: path.dirname(LOG_FILE), retainDays: LOG_RETAIN_DAYS });
+  if (r.errors && r.errors.length) console.error(`[retention] 日志清理有失败项(${trigger}): ${r.errors.join(', ')}`);
+  else if (r.responses && (r.responses.removed || r.responses.truncated)) console.log(`[retention] ${trigger}:清理 responses 归档 ${r.responses.removed} 个(约 ${Math.round((r.responses.bytes || 0) / 1048576)}MB,保留 ${LOG_RETAIN_DAYS} 天)${r.responses.truncated ? ',单轮限额已满,稍后继续' : ''}`);
+  return r;
+}
+let retentionTimer = null;
+// 命中单轮限额(启动时撞上几万目录的积压)时用短周期追赶,把积压尽快清完;
+// 追平后回到常规的长周期,不空转。
+const RETENTION_CATCHUP_MS = Math.min(RETENTION_SWEEP_EVERY_MS, 30 * 1000);
+function retentionTick() {
+  const r = sweepLogsNow('周期');
+  if (r && r.responses && r.responses.truncated) { scheduleRetention(RETENTION_CATCHUP_MS); return; }
+  scheduleRetention(RETENTION_SWEEP_EVERY_MS);
+}
+function scheduleRetention(ms) {
+  if (retentionTimer) clearTimeout(retentionTimer);
+  retentionTimer = setTimeout(retentionTick, ms);
+  if (retentionTimer.unref) retentionTimer.unref();   // 别用清理定时器钉住进程退出
+}
+function startLogRetention() {
+  if (LOG_RETAIN_DAYS <= 0 || retentionTimer) return;
+  const first = sweepLogsNow('启动');
+  // 积压未清完:短周期接着清;清完则按常规长周期走
+  scheduleRetention(first && first.responses && first.responses.truncated ? RETENTION_CATCHUP_MS : RETENTION_SWEEP_EVERY_MS);
+}
+
 // 内容分流(when.body)的匹配文本由 lib/session/identity.js 的 bodyRouteText 提供
 // (只看 system/instructions + 最后一条消息,历史不进匹配文本)
 // ---------------------------------------------------------------- 路由解析
@@ -537,6 +648,32 @@ const resolveRoute = createResolver({
   getRoutes: () => routes, storeOf: app => storeOf(app),
   resolveSlot: (app, modelIn) => resolveSlot(app, modelIn),
   findProvider, providerApp,
+});
+
+// 路由 dry-run 预览(只读:不发上游、不建会话、不动游标/冷却)。复用真实 resolver + trace,
+// 所以预览与实跑走同一份匹配代码——避免"预览说一套、实跑另一套"。deps 全部读**现役状态**:
+//   · healthEligible 传 health.eligible(不含冷却),inCooldown 单独传 —— explain 内部自己 AND
+//   · sessionCounts 只读遍历会话表累加,**不**用 sess.list(它会 prune、改状态)
+//   · slotExists 用于区分"别名在槽表但没绑渠道"与"压根没这个槽",给出更准的诊断
+const explainRoute = createExplainer({
+  getRoutes: () => routes, storeOf: app => storeOf(app),
+  resolveSlot: (app, modelIn) => resolveSlot(app, modelIn),
+  findProvider, providerApp,
+  listPools: () => sess.pools,
+  inCooldown: id => inCooldown(id),
+  healthEligible: id => health.eligible(id),
+  sessionCounts: () => {
+    const counts = {};
+    for (const s of sess.sessions.values()) if (s.providerId) counts[s.providerId] = (counts[s.providerId] || 0) + 1;
+    return counts;
+  },
+  slotExists: (app, alias) => {
+    const m = String(alias || '').trim().toLowerCase();
+    if (!m.startsWith('mixr-')) return false;
+    const reg = slotMap[app] || {};
+    return Object.keys(reg).some(name => m === slotAlias(app, name));
+  },
+  uiPort: UI_PORT,
 });
 
 // 目标模型带 [1M] 后缀 → 去掉后缀并追加 1M beta 头
@@ -638,68 +775,15 @@ function proxyHandler(req, res) {
   if (!ep) return protoError(res, 'claude', 404, 'not_found_error',
     `mixrouter 支持 POST /v1/messages、/v1/messages/count_tokens(Claude)与 /v1/responses、/v1/chat/completions(Codex),收到 ${req.method} ${req.url}`);
 
-  const chunks = []; let size = 0; let rejected = false; let drained = 0; let tooLargeSent = false; let drainAborted = false;
-  let drainTimer = null;
-  // 413 只在请求体收完(或排空超限、或排空超时)之后发,发一次。
-  // 顺序很要紧:请求体没收完就结束响应,Node 会直接销毁这条 socket,客户端只看到
-  // ECONNRESET/EPIPE,连"超了多大上限"这句都收不到。test/proxy.test.js 的大请求用例
-  // 一把 write 整个包,偶发 write ECONNRESET 就是这么来的。
-  const sendTooLarge = () => {
-    if (tooLargeSent) return;
-    tooLargeSent = true;
-    // 这是唯一的出口,所以定时器在这里统一清掉:end/error/close/击穿/超时五条路径都经过它,
-    // 少清一次就会留一个悬挂定时器把进程吊住(测试子进程退不出去)。
-    if (drainTimer) { clearTimeout(drainTimer); drainTimer = null; }
-    if (req.destroyed || res.writableEnded) return;
-    try { if (!res.headersSent) protoError(res, ep.app, 413, 'invalid_request_error', `请求体超过 ${Math.floor(BODY_LIMIT / 1024 / 1024)}MB 上限`); } catch {}
-  };
-  const overLimit = () => {
-    if (rejected) return;
-    rejected = true;
-    chunks.length = 0;                        // 已收的部分不再需要,立刻放掉这块内存
-    // 不炸 socket:继续排水丢弃剩余数据,排完再把 413 干净送达
-    req.removeAllListeners('data');
-    req.removeAllListeners('end');
-    req.on('data', c => {
-      drained += c.length;
-      if (drained <= BODY_DRAIN_EXTRA || drainAborted) return;
-      // 客户端超出排空预算还在灌:先把 413 发出去,等它 flush 完再断,别让它把连接占死。
-      // 击穿只计一次——pause() 之后仍可能有已排队的 data 事件进来
-      drainAborted = true;
-      bodyDrainAborts++;
-      sendTooLarge();
-      const kill = () => { try { req.destroy(); } catch {} };
-      res.once('finish', kill);
-      res.once('close', kill);
-      req.pause();
-    });
-    req.once('end', sendTooLarge);
-    req.once('error', sendTooLarge);
-    req.once('close', sendTooLarge);
-    // 时间兜底:客户端超限后停住不发时,上面三个事件一个都不会来,字节预算也撞不到。
-    // 到点主动发 413 再断,不让这条连接挂到 Node 的 requestTimeout(默认 300s)。
-    if (BODY_DRAIN_MS > 0) {
-      drainTimer = setTimeout(() => {
-        drainTimer = null;
-        bodyDrainTimeouts++;
-        sendTooLarge();
-        const kill = () => { try { req.destroy(); } catch {} };
-        res.once('finish', kill);
-        res.once('close', kill);
-      }, BODY_DRAIN_MS);
-    }
-    req.resume();
-  };
-  req.on('data', c => { size += c.length; if (size > BODY_LIMIT) return overLimit(); chunks.push(c); });
-  req.on('end', () => {
-    if (rejected) return;
-    const raw = Buffer.concat(chunks).toString('utf8');
-    // 深度先查:JSON.parse 递归太深会抛 RangeError,那不是 catch 得住的"JSON 不合法",
-    // 而是直接掀掉这一次请求处理(客户端零响应)。见 MAX_JSON_DEPTH 的注释。
-    if (!jsonDepthOk(raw)) return protoError(res, ep.app, 400, 'invalid_request_error', `请求体嵌套层数超过 ${MAX_JSON_DEPTH} 层,拒绝解析`);
+  httpBody.readProxyBody(req, res, {
+    limit: BODY_LIMIT, drainExtra: BODY_DRAIN_EXTRA, drainMs: BODY_DRAIN_MS,
+    onTooLarge: () => protoError(res, ep.app, 413, 'invalid_request_error', `请求体超过 ${Math.floor(BODY_LIMIT / 1024 / 1024)}MB 上限`),
+    onDrainAbort: () => { bodyDrainAborts++; },
+    onDrainTimeout: () => { bodyDrainTimeouts++; },
+  }, (raw, size) => {
     let body;
-    try { body = JSON.parse(raw); }
-    catch { return protoError(res, ep.app, 400, 'invalid_request_error', '请求体不是合法 JSON'); }
+    try { body = httpBody.parseJsonBody(raw, { invalid: zcodeConfig.invalid, proxy: true }); }
+    catch (e) { return protoError(res, ep.app, 400, 'invalid_request_error', e.message); }
 
     const modelIn = body.model || '';
     const ident = sessionIdentity(req, body, ep.app);
@@ -710,9 +794,15 @@ function proxyHandler(req, res) {
     // 压缩类请求的指令就在最后一条消息里,照旧命中。只在真有 when.body 规则时才拼。
     let routeLower;
     const bodyText = () => routeLower ?? (routeLower = bodyRouteText(body).toLowerCase());
+    const compactText = () => compactTexts(body);
     const resolved = resolveRoute(modelIn, {
       session: ident.key, ua: req.headers['user-agent'], token: clientToken(req), bodyText,
+      compactTexts: compactText,
     }, ep.app);
+    const compactPin = compactLib.hasKeyPin(resolved.rule);
+    // 渠道已删或 pin 同时配了池时明确拒绝,不能偷偷退回默认凭据。
+    if (compactPin && !compactLib.pinnedProvider(resolved.rule, storeOf(ep.app)))
+      return protoError(res, ep.app, 503, 'provider_key_unavailable_error', '压缩专用 Key 不可用，请在控制台重新选择');
     // 单一目标停用 → 明确分型(池会自动跳过停用成员,不会落到这)
     if (resolved.members.length === 1 && resolved.members[0].provider.enabled === false)
       return protoError(res, ep.app, 503, 'provider_disabled_error', `路由命中的渠道 "${resolved.members[0].provider.name}" 已停用`);
@@ -765,7 +855,8 @@ function proxyHandler(req, res) {
     };
 
     const started = Date.now();
-    const rawLen = chunks.reduce((n, c) => n + c.length, 0);
+    const archiveRequestId = crypto.randomUUID();
+    const rawLen = size;
     // 端到端总预算:从客户端请求到达起算,**流式也一样管**。以前流式只有"字节间空闲"
     // 一条约束,慢慢滴的流能一直拖着;而客户端 300s 早就放弃了,我们还在替一条没人接收的
     // 响应占着上游连接和渠道额度。这里是整个预算的最外层。
@@ -873,10 +964,27 @@ function proxyHandler(req, res) {
         finalize();
         return sendErr(entry.status, 'api_error', `上游请求失败: ${capWhy}`, 'too_many_attempts');
       }
-      netAttempts++;
       const member = ordered[i];
-      const provider = member.provider;
+      // 每次发包都从当前 store 重查同一 ID:上一轮在途时用户可能已删 Key。
+      // 只改本次局部副本,普通请求、成员对象和渠道生效账号一概不动。
+      const provider = compactPin ? compactLib.pinnedProvider(resolved.rule, storeOf(ep.app)) : member.provider;
+      if (compactPin && (!provider || provider.id !== member.provider.id)) {
+        entry.ms = Date.now() - started;
+        entry.status = 503; entry.err = '压缩专用 Key 不可用，请在控制台重新选择';
+        entry.err_class = 'provider_key_unavailable';
+        finalize();
+        return sendErr(503, 'provider_key_unavailable_error', entry.err, entry.err_class);
+      }
       const wire = wireOf(provider, ep.app);
+      if (ep.kind === 'responses/compact' && wire !== 'responses') {
+        if (i + 1 < ordered.length) return tryCandidate(i + 1);
+        entry.ms = Date.now() - started;
+        entry.status = 501; entry.err = 'Chat 渠道不支持原生 Responses 压缩，请选择 Responses 渠道';
+        entry.err_class = 'unsupported_compaction';
+        finalize();
+        return sendErr(501, 'invalid_request_error', entry.err, entry.err_class);
+      }
+      netAttempts++;
       // claude 客户端落到 responses/chat 型渠道:本进程内翻译
       // (lib/wire-responses.js 翻 Responses,lib/wire-chat.js 翻 Chat Completions)
       const conv = (wire === 'responses' || wire === 'chat') && ep.kind === 'messages';
@@ -934,7 +1042,7 @@ function proxyHandler(req, res) {
       // 就全覆盖;放到各分支里写就要写五遍,漏一处就是"某条线上主链还有 Bash"。
       // body 是整条请求共用的对象,failover 复用同一对象:apply 是幂等的,第二轮返回 0,
       // entry.tools_dropped 不会被重复计数(只记第一次真删掉的数量)。
-      const slotCfg = resolved.slot ? ((slotMap.claude || {})[resolved.slot] || null) : null;
+      const slotCfg = ep.app === 'claude' && resolved.slot ? ((slotMap.claude || {})[resolved.slot] || null) : null;
       if (slotCfg && Array.isArray(slotCfg.dropTools) && slotCfg.dropTools.length) {
         const dropped = toolFilter.apply(body, slotCfg.dropTools);
         if (dropped) entry.tools_dropped = (entry.tools_dropped || 0) + dropped;
@@ -950,19 +1058,48 @@ function proxyHandler(req, res) {
       // chat 型网关走 buildOpenAiHeaders 的默认 UA,不需要这层伪装
       if (conv && wire === 'responses') headers['User-Agent'] = safeHeader(provider.ua) || DEFAULT_UA_CODEX;
       const outBody = (wire === 'chat' && ep.kind === 'responses')
-        ? JSON.stringify(responsesToChat({ ...body, model }, provider))
+        ? JSON.stringify(responsesToChat({ ...body, model, stream: upstreamStream }, provider))
         : (wire === 'chat' && ep.kind === 'messages')
-        ? JSON.stringify(wireChat.anthropicToChat({ ...body, model }))
+        ? JSON.stringify(wireChat.anthropicToChat({ ...body, model }, { stats: convStats }))
         : conv
         ? JSON.stringify(wireResponses.anthropicToResponses({ ...body, model }, { promptCacheKey: convKey, stats: convStats }))
         : wire === 'anthropic' && ep.kind === 'messages'
         ? JSON.stringify({ ...body, model, stream: true }) // 见 upstreamStream 注释:非流客户端由响应侧攒整包回
         : JSON.stringify({ ...body, model });
       if (conv) { entry.think = convStats.think || 0; entry.reasoning = convStats.reasoning || 0; }
+      // effort 记的是**真的发给上游的那一档**(转换层报回来的),不是客户端想要的那一档:
+      // 两者的差别正是"切了档却没效果"的案发现场(chat 线以前整字段不发就在这看不出来)。
+      // 直通 Anthropic 的那条线 output_config 原样转上去,取客户端的值即等价。
+      entry.effort = convStats.effort
+        || (wire === 'anthropic' && body.output_config && body.output_config.effort) || '';
       entry.attempts = netAttempts;
       entry.provider = provider.name;
       entry.model_out = model;
       entry.wire = wire;
+
+      let archive = null, archiveEnded = false, archiveStream = upstreamStream;
+      let archiveStatus = 0, receivedResponse = false;
+      // 每次HTTP尝试单独存；切池重试和失败体也保留，绝不把请求头或prompt写入。
+      if (RESPONSE_ARCHIVE_ON) {
+        try {
+          archive = createResponseArchive({
+            directory: RESPONSE_ARCHIVE_DIR, provider: provider.id, format: wire, stream: upstreamStream,
+            metadata: { requestId: archiveRequestId, attempt: netAttempts, model, modelIn,
+              sessionHash: crypto.createHash('sha256').update(String(ident.key)).digest('hex'),
+              rule: entry.rule, app: ep.app, kind: ep.kind, providerName: provider.name },
+            secrets: () => [clientToken(req), ...['claude', 'codex'].flatMap(app => storeOf(app)
+              .flatMap(p => [p.api_key, ...(Array.isArray(p.keys) ? p.keys.map(k => k.key) : [])]))]
+              .filter(x => typeof x === 'string' && x.length),
+            onError: () => console.error('[response-archive] 归档失败；本次返回不受影响，请检查归档目录状态'),
+          });
+        } catch { console.error('[response-archive] 无法建立归档；本次返回不受影响'); }
+      }
+      const finishArchive = (complete, errorClass = '') => {
+        if (!archive || archiveEnded) return;
+        archiveEnded = true;
+        Promise.resolve(archive.finish({ status: archiveStatus, complete, errorClass, stream: archiveStream }))
+          .catch(() => console.error('[response-archive] 归档收尾失败'));
+      };
 
       const upstream = new URL(provider.base_url);
       const transport = upstream.protocol === 'https:' ? https : http;
@@ -1025,12 +1162,21 @@ function proxyHandler(req, res) {
         port: upstream.port || (upstream.protocol === 'https:' ? 443 : 80),
         path: joinUpstreamPath(upstream.pathname, upstreamPathOf(wire, ep)),
         method: 'POST', headers,
-        agent: upstreamAgent(upstream.protocol),
+        // provider.direct 的渠道在这里退回直连 agent(见 lib/upstream-proxy.js)
+        agent: upstreamAgent(upstream.protocol, provider),
         // 首字节(响应头)超时;流式与非流式预算不同(见 firstHeaderTimeoutFor),
         // 之后再由空闲看门狗、非流式 body 计时和端到端总 deadline 兜住
         timeout: firstHeaderMs,
       }, cres => {
-        if (done) return;
+        receivedResponse = true;
+        archiveStatus = cres.statusCode;
+        archiveStream = String(cres.headers['content-type'] || '').includes('text/event-stream');
+        // 挂在所有分支及排水重试之前，失败响应也不能漏掉。
+        if (archive) cres.on('data', chunk => archive.write(chunk));
+        cres.once('end', () => finishArchive(cres.complete, cres.statusCode >= 400 ? errorClass(cres.statusCode) : ''));
+        cres.once('error', () => finishArchive(false, clientClosed ? 'cancelled' : 'stream_error'));
+        cres.once('close', () => finishArchive(false, clientClosed ? 'cancelled' : 'stream_aborted'));
+        if (done) { cres.resume(); return; }
         clearTimeout(headerDeadline); // 头阶段结束,接下来由体阶段的 deadlineTimer 接力
         activeTimers = null;
         activeRes = cres;
@@ -1043,16 +1189,19 @@ function proxyHandler(req, res) {
           releaseBreaker('rejected', '', cres.statusCode);
           return tryCandidate(i);
         }
-        // 上游整体性故障(5xx / 限流)时,趁还没给客户端写任何字节重来:
+        // 上游整体性故障(5xx / 限流 / 额度耗尽)时,趁还没给客户端写任何字节重来:
         // 转换场景先在同一个渠道里换一代 prompt_cache_key(坏上游渠道会被亲和钉住),
         // 次数用完再换池里的下一个渠道
-        if ((cres.statusCode >= 500 || cres.statusCode === 429) && ((conv && convRetries < CONV_RETRIES) || i + 1 < ordered.length)) {
+        if (retryableStatus(cres.statusCode) && ((conv && convRetries < CONV_RETRIES) || i + 1 < ordered.length)) {
           done = true;
           cres.resume(); // 排水丢弃,避免占住 socket
           // 这次尝试作废,先拆掉它的看门狗再去打下一个渠道
           clearAttemptTimers();
           // 换 cache 代际只对 responses 线有意义(new-api 的渠道亲和);chat 线原样重打一次
-          if (conv && convRetries < CONV_RETRIES) { convRetries++; if (wire === 'responses') rotateConvCacheGen(sessKey, provider.id); releaseBreaker('failure', `http ${cres.statusCode}`, cres.statusCode); return tryCandidate(i); }
+          if (conv && convRetries < CONV_RETRIES) {
+            convRetries++; if (wire === 'responses') rotateConvCacheGen(sessKey, provider.id);
+            releaseBreaker('failure', `http ${cres.statusCode}`, cres.statusCode); return tryCandidate(i);
+          }
           return nextOrFail(cres.statusCode, `HTTP ${cres.statusCode}`);
         }
         done = true;
@@ -1168,10 +1317,7 @@ function proxyHandler(req, res) {
         // responses 客户端 + chat 上游 = 现场翻译(错误体已是 OpenAI 形状,原样透传)
         if (wire === 'chat' && ep.kind === 'responses') {
           if (cres.statusCode >= 400) {
-            const parts = [];
-            cres.on('data', c => parts.push(c));
-            cres.on('end', () => {
-              const text = Buffer.concat(parts).toString('utf8');
+            bufferText(cres, text => {
               // 同 anthropic 线:上游给的原因要落进日志,否则只剩一个光秃秃的状态码
               entry.err = `HTTP ${cres.statusCode}: ${String(text).slice(0, 400).trim() || '(空响应体)'}`;
               finishEntry(extractUsageOpenAI('chat', text));
@@ -1181,20 +1327,31 @@ function proxyHandler(req, res) {
             return;
           }
           if (isSse) {
-            streamChatAsResponses(cres, res, model, u => {
+            streamChatAsResponses(cres, res, model, (u, response) => {
               entry.in = u.input_tokens || 0;
               entry.out = u.output_tokens || 0;
               entry.cache_read = (u.input_tokens_details && u.input_tokens_details.cached_tokens) || 0;
-            }, outHeaders);
+              if (response.status !== 'completed') {
+                entry.err = response.error?.message || `Chat 响应未完成: ${response.incomplete_details?.reason || response.status}`;
+                entry.err_class = response.error?.code || 'upstream_incomplete';
+              }
+            }, outHeaders, body);
             cres.on('end', () => finishEntry());
           } else {
-            const parts = [];
-            cres.on('data', c => parts.push(c));
-            cres.on('end', () => {
-              const text = Buffer.concat(parts).toString('utf8');
+            bufferText(cres, text => {
               let resp = null;
-              try { resp = chatJsonToResponses(JSON.parse(text), model); } catch { /* 上游给了非 JSON,原样透传 */ }
+              try { resp = chatJsonToResponses(JSON.parse(text), model, body); }
+              catch {
+                entry.err = 'Chat 上游响应或工具参数无效，已阻止作为成功结果返回';
+                entry.err_class = 'invalid_upstream_response';
+                entry.status = 502;
+              }
+              if (resp?.status === 'incomplete') {
+                entry.err = `Chat 响应未完成: ${resp.incomplete_details.reason}`;
+                entry.err_class = 'upstream_incomplete';
+              }
               finishEntry(extractUsageOpenAI('chat', text));
+              if (!resp) return sendErr(502, 'api_error', entry.err, entry.err_class);
               if (!res.headersSent) {
                 try {
                   // 客户端要的是流、上游却整包回 JSON:摊成 SSE 序列发出去,别让 Codex 干等
@@ -1206,224 +1363,41 @@ function proxyHandler(req, res) {
           }
           return;
         }
-        // claude 客户端 + chat 上游 = 现场翻译(响应/SSE 翻回 Anthropic,错误也翻成 Anthropic 形状)
-        if (wire === 'chat' && ep.kind === 'messages') {
-          if (cres.statusCode >= 400) {
-            const parts = [];
-            cres.on('data', c => parts.push(c));
-            cres.on('end', () => {
-              const text = Buffer.concat(parts).toString('utf8');
-              let msg = text;
-              try {
-                const j = JSON.parse(text);
-                const e = j.error;
-                msg = (e && (e.message || (typeof e === 'string' ? e : JSON.stringify(e)))) || j.message || text;
-              } catch {}
-              // 上游给的原因要落进日志,否则事后只剩一个光秃秃的状态码。
-              // 必须在 finishEntry() **之前**赋值:它负责把这一条写进 requests.jsonl
-              entry.err = `HTTP ${cres.statusCode}: ${String(msg).slice(0, 400)}`;
-              finishEntry();
-              if (res.headersSent) { try { res.end(); } catch {} return; }
-              res.writeHead(cres.statusCode, { ...outHeaders, 'Content-Type': 'application/json' });
-              res.end(JSON.stringify({ type: 'error', error: { type: 'api_error', message: String(msg).slice(0, 400) } }));
-            });
-            return;
-          }
-          if (isSse) {
-            // 客户端要非流:上游照发流式,收进内存攒成整包 JSON 再回(见 upstreamStream 注释)。
-            // 心跳注释绝不能开:攒包期间真 res 还没写头,塞进一个字节就把非流响应毁了
-            const sink = body.stream ? null : wireResponses.memorySink();
-            wireChat.relayChatStream(cres, sink ? sink.res : res, model, {
-              mayRetry: !res.headersSent && convRetries < CONV_RETRIES, headers: outHeaders,
-              onCommit: body.stream ? startKeepAlive : null, // 真提交给客户端了,从这一刻起补心跳
-            }).then(r => {
-              // 客户端已经走了就别再重打一遍:那是在为没人接收的请求烧渠道额度
-              if (r && r.retryable && !clientClosed && !res.destroyed && !deadlineHit) {
-                convRetrying = true; convRetries++; entry.attempts = netAttempts;
-                clearAttemptTimers(); // 这一发上游已经交给别人的 res,别让它 240s 后再来改这条日志
-                return tryCandidate(i);
-              }
-              // 终态已定,响应体和空闲看门狗都不该再判这一笔(否则夭折会被二次记成连接中断)
-              responseDone = true; disarmIdle();
-              // 客户端自己断的不算渠道的账(那是取消);上游真夭折才记这一笔
-              if (r && r.aborted && !clientClosed) {
-                entry.err = entry.err || r.detail || '上游流中断';
-                entry.err_class = entry.err_class || 'stream_aborted';
-              }
-              const u = (r && r.usage) || {};
-              let msg = null, parseError = null;
-              if (sink && r && !r.aborted) {
-                try { msg = wireResponses.collectAnthropicMessage(sink.text()); }
-                catch (e) { parseError = e; }
-              }
-              // 非流客户端:攒下的流只有在完整终态可重建时才回 200;断流、错误事件或损坏的
-              // 工具参数统一回 502,不能把残缺 SSE 伪装成成功 JSON。
-              // 客户端最终拿到的状态码必须**先**算进 entry 再写日志:以前 finishEntry() 在前、
-              // res.writeHead(502) 在后,requests.jsonl 里记着 200 而客户端手里是 502。
-              // requests.jsonl 是渠道健康与用量审计的唯一依据,这种倒置会让一整类客户端可见的
-              // 故障在日志里直接消失。(chat 转换分支与本分支同构,改动要同步。)
-              const willFail = !!(sink && !res.headersSent && !clientClosed && !msg);
-              if (willFail || (sink && (parseError || (r && r.aborted)))) {
-                entry.status = 502;
-                entry.err = entry.err || (parseError && parseError.message) || (r && r.detail) || '上游流中断';
-                entry.err_class = entry.err_class || 'stream_aborted';
-              }
-              finishEntry({
-                in: u.input_tokens || 0, out: u.output_tokens || 0,
-                cache_read: u.cache_read_input_tokens || 0,
-              });
-              if (sink && !res.headersSent && !clientClosed) {
-                if (!willFail) {
-                  res.writeHead(200, { ...outHeaders, 'Content-Type': 'application/json' });
-                  try { return res.end(JSON.stringify(msg)); } catch { return; }
-                }
-                try {
-                  res.writeHead(502, { ...outHeaders, 'Content-Type': 'application/json' });
-                  res.end(JSON.stringify({ type: 'error', error: { type: 'api_error', message: entry.err || '上游流中断' } }));
-                } catch {}
-              }
-            });
-            return;
-          }
-          const parts = [];
-          cres.on('data', c => parts.push(c));
-          cres.on('end', () => {
-            const text = Buffer.concat(parts).toString('utf8');
-            let msg = null, rerr = null;
-            try {
-              const j = JSON.parse(text);
-              // HTTP 200 里包着 error / 工具参数残缺:回 Anthropic error,
-              // 不能翻成一条 content 为空的"正常消息"
-              rerr = wireChat.chatErrorOf(j);
-              if (!rerr) msg = wireChat.chatToAnthropic(j, model);
-            } catch { /* 非 JSON 原样透传 */ }
-            if (rerr) {
-              entry.status = 502; // 记客户端真正拿到的状态:200 里包着的失败不是成功
-              entry.err = rerr.message; entry.err_class = entry.err_class || 'upstream_server';
-              finishEntry();
-              if (res.headersSent) { try { res.end(); } catch {} return; }
-              res.writeHead(502, { ...outHeaders, 'Content-Type': 'application/json' });
-              return res.end(JSON.stringify({ type: 'error', error: rerr }));
-            }
-            const u = (msg && msg.usage) || {};
-            finishEntry({ in: u.input_tokens || 0, out: u.output_tokens || 0, cache_read: u.cache_read_input_tokens || 0 });
-            if (res.headersSent) return;
-            try {
-              // 客户端要流、上游却整包回 JSON:摊成 Anthropic SSE,别让 Claude Code 干等
-              if (msg && body.stream) wireResponses.emitAnthropicSse(res, msg, outHeaders, startKeepAlive);
-              else { res.writeHead(200, { ...outHeaders, 'Content-Type': 'application/json' }); res.end(msg ? JSON.stringify(msg) : text); }
-            } catch {}
-          });
-          return;
-        }
-        // claude 客户端 + responses 上游 = 现场翻译(响应/SSE 翻回 Anthropic,错误也翻成 Anthropic 形状)
+        // Claude 客户端的两条转换线只选择协议适配器,其余收尾共用一份。
         if (conv) {
+          const translator = anthropicTranslators[wire];
           if (cres.statusCode >= 400) {
-            const parts = [];
-            cres.on('data', c => parts.push(c));
-            cres.on('end', () => {
-              const text = Buffer.concat(parts).toString('utf8');
-              let msg = text;
-              try {
-                const j = JSON.parse(text);
-                const e = j.error;
-                msg = (e && (e.message || (typeof e === 'string' ? e : JSON.stringify(e)))) || j.message || text;
-              } catch {}
-              // 上游给的原因要落进日志,否则事后只剩一个光秃秃的状态码。
-              // 必须在 finishEntry() **之前**赋值:它负责把这一条写进 requests.jsonl
-              entry.err = `HTTP ${cres.statusCode}: ${String(msg).slice(0, 400)}`;
-              finishEntry();
-              if (res.headersSent) { try { res.end(); } catch {} return; }
-              res.writeHead(cres.statusCode, { ...outHeaders, 'Content-Type': 'application/json' });
-              res.end(JSON.stringify({ type: 'error', error: { type: 'api_error', message: String(msg).slice(0, 400) } }));
-            });
+            bufferText(cres, text => translator.replyUpstreamError({
+              entry, res, headers: outHeaders, text, finishEntry, status: cres.statusCode,
+            }));
             return;
           }
           if (isSse) {
-            // 客户端要非流:上游照发流式,收进内存攒成整包 JSON 再回(见 upstreamStream 注释)。
-            // 心跳注释绝不能开:攒包期间真 res 还没写头,塞进一个字节就把非流响应毁了
+            // 非流客户端攒成完整 JSON;真 res 尚未提交,绝不能补 SSE 心跳。
             const sink = body.stream ? null : wireResponses.memorySink();
-            wireResponses.relayAnthropicStream(cres, sink ? sink.res : res, model, {
+            const relay = wire === 'chat' ? wireChat.relayChatStream : wireResponses.relayAnthropicStream;
+            relay(cres, sink ? sink.res : res, model, {
               mayRetry: !res.headersSent && convRetries < CONV_RETRIES, headers: outHeaders,
-              onCommit: body.stream ? startKeepAlive : null, // 真提交给客户端了,从这一刻起补心跳
-            }).then(r => {
-              // 客户端已经走了就别再换 key 重打一遍:那是在为没人接收的请求烧渠道额度
-              if (r && r.retryable && !clientClosed && !res.destroyed && !deadlineHit) {
-                convRetrying = true; convRetries++; rotateConvCacheGen(sessKey, provider.id); entry.attempts = netAttempts;
-                clearAttemptTimers(); // 这一发上游已经交给别人的 res,别让它 240s 后再来改这条日志
+              tools: body.tools,
+              onCommit: body.stream ? startKeepAlive : null,
+            }).then(result => {
+              if (result && result.retryable && !clientClosed && !res.destroyed && !deadlineHit) {
+                convRetrying = true; convRetries++;
+                if (wire === 'responses') rotateConvCacheGen(sessKey, provider.id);
+                entry.attempts = netAttempts;
+                clearAttemptTimers();
                 return tryCandidate(i);
               }
-              // 终态已定,响应体和空闲看门狗都不该再判这一笔(否则夭折会被二次记成连接中断)
               responseDone = true; disarmIdle();
-              // 客户端自己断的不算渠道的账(那是取消);上游真夭折才记这一笔
-              if (r && r.aborted && !clientClosed) {
-                entry.err = entry.err || r.detail || '上游流中断';
-                entry.err_class = entry.err_class || 'stream_aborted';
-              }
-              const u = (r && r.usage) || {};
-              let msg = null, parseError = null;
-              if (sink && r && !r.aborted) {
-                try { msg = wireResponses.collectAnthropicMessage(sink.text()); }
-                catch (e) { parseError = e; }
-              }
-              // 非流客户端:攒下的流只有在完整终态可重建时才回 200;断流、错误事件或损坏的
-              // 工具参数统一回 502,不能把残缺 SSE 伪装成成功 JSON。
-              // 客户端最终拿到的状态码必须**先**算进 entry 再写日志:以前 finishEntry() 在前、
-              // res.writeHead(502) 在后,requests.jsonl 里记着 200 而客户端手里是 502。
-              // requests.jsonl 是渠道健康与用量审计的唯一依据,这种倒置会让一整类客户端可见的
-              // 故障在日志里直接消失。(chat 转换分支与本分支同构,改动要同步。)
-              const willFail = !!(sink && !res.headersSent && !clientClosed && !msg);
-              if (willFail || (sink && (parseError || (r && r.aborted)))) {
-                entry.status = 502;
-                entry.err = entry.err || (parseError && parseError.message) || (r && r.detail) || '上游流中断';
-                entry.err_class = entry.err_class || 'stream_aborted';
-              }
-              finishEntry({
-                in: u.input_tokens || 0, out: u.output_tokens || 0,
-                cache_read: u.cache_read_input_tokens || 0,
-              });
-              if (sink && !res.headersSent && !clientClosed) {
-                if (!willFail) {
-                  res.writeHead(200, { ...outHeaders, 'Content-Type': 'application/json' });
-                  try { return res.end(JSON.stringify(msg)); } catch { return; }
-                }
-                try {
-                  res.writeHead(502, { ...outHeaders, 'Content-Type': 'application/json' });
-                  res.end(JSON.stringify({ type: 'error', error: { type: 'api_error', message: entry.err || '上游流中断' } }));
-                } catch {}
-              }
+              translator.endBufferedStream({ entry, res, headers: outHeaders,
+                clientClosed, sink, result, finishEntry });
             });
             return;
           }
-          const parts = [];
-          cres.on('data', c => parts.push(c));
-          cres.on('end', () => {
-            const text = Buffer.concat(parts).toString('utf8');
-            let msg = null, rerr = null;
-            try {
-              const j = JSON.parse(text);
-              // HTTP 200 里包着 error / status=failed / 工具参数残缺:回 Anthropic error,
-              // 不能翻成一条 content 为空的"正常消息"
-              rerr = wireResponses.responsesErrorOf(j);
-              if (!rerr) msg = wireResponses.responsesToAnthropic(j, model);
-            } catch { /* 非 JSON 原样透传 */ }
-            if (rerr) {
-              entry.status = 502; // 记客户端真正拿到的状态:200 里包着的失败不是成功
-              entry.err = rerr.message; entry.err_class = entry.err_class || 'upstream_server';
-              finishEntry();
-              if (res.headersSent) { try { res.end(); } catch {} return; }
-              res.writeHead(502, { ...outHeaders, 'Content-Type': 'application/json' });
-              return res.end(JSON.stringify({ type: 'error', error: rerr }));
-            }
-            const u = (msg && msg.usage) || {};
-            finishEntry({ in: u.input_tokens || 0, out: u.output_tokens || 0, cache_read: u.cache_read_input_tokens || 0 });
-            if (res.headersSent) return;
-            try {
-              // 客户端要流、上游却整包回 JSON:摊成 Anthropic SSE,别让 Claude Code 干等
-              if (msg && body.stream) wireResponses.emitAnthropicSse(res, msg, outHeaders, startKeepAlive);
-              else { res.writeHead(200, { ...outHeaders, 'Content-Type': 'application/json' }); res.end(msg ? JSON.stringify(msg) : text); }
-            } catch {}
-          });
+          bufferText(cres, text => translator.endWholeJson({
+            entry, res, headers: outHeaders, model, bodyStream: body.stream,
+            text, tools: body.tools, finishEntry, startKeepAlive,
+          }));
           return;
         }
         // 同协议直通:Anthropic→Anthropic / responses→responses / chat→chat
@@ -1434,17 +1408,8 @@ function proxyHandler(req, res) {
         // 照消息流去解析只会得出「缺完整终态」,把真实状态码和上游原因一起吞掉,用户看到的是"接口断了"
         // 而不是"额池没了"。这里照 responses 转换分支的做法,直翻成 Anthropic 错误原样说明。
         if (wire === 'anthropic' && cres.statusCode >= 400) {
-          const parts = [];
-          cres.on('data', c => parts.push(c));
-          cres.on('end', () => {
-            const text = Buffer.concat(parts).toString('utf8');
-            let detail = text;
-            try {
-              const j = JSON.parse(text);
-              const e = j.error;
-              detail = (e && (e.message || (typeof e === 'string' ? e : JSON.stringify(e)))) || j.message || text;
-            } catch {}
-            const why = String(detail).slice(0, 400).trim() || '(空响应体)';
+          bufferText(cres, text => {
+            const why = String(upstreamErrorText(text)).slice(0, 400).trim() || '(空响应体)';
             // 日志里也得留下上游给的原因。以前这里只发客户端、不写 entry.err,
             // 于是线上 649 条 5xx 里 613 条 err 是空串——事后翻日志只知道"某渠道 500"，
             // 不知道上游说了什么(限流?模型下线?区域故障?),排查等于从零开始。
@@ -1489,9 +1454,10 @@ function proxyHandler(req, res) {
         // 到这一步客户端那条响应已经提交,可以开始补心跳了
         if (isSse) startKeepAlive();
         if (isSse) {
-          let acc = '';
-          cres.on('data', c => { if (acc.length < 1024 * 1024) acc += c.toString('utf8'); res.write(c); });
-          cres.on('end', () => { finishEntry(extractUsageFor(wire, acc)); try { res.end(); } catch {} });
+          headTailUsage(cres, res, text => {
+            finishEntry(extractUsageFor(wire, text));
+            try { res.end(); } catch {}
+          });
         } else {
           const parts = [];
           cres.on('data', c => { parts.push(c); res.write(c); });
@@ -1506,12 +1472,16 @@ function proxyHandler(req, res) {
       });
       // 见上面 try:transport.request 同步抛时不能把这一次请求吞掉。定时器已经建好,要先拆。
       } catch (e) {
+        finishArchive(false, 'request_error');
         clearAttemptTimers();
         releaseBreaker('failure', (e && e.code) || (e && e.message) || 'request error', 0);
         if (clientClosed) return;
         return nextOrFail(0, (e && (e.code || e.message)) || '上游请求构造失败', 'network_error');
       }
       activeReq = creq;
+      creq.once('close', () => {
+        if (!receivedResponse) finishArchive(false, clientClosed ? 'cancelled' : 'network_error');
+      });
       creq.on('timeout', () => {
         if (done) return;
         done = true;
@@ -1638,69 +1608,77 @@ function switchClaude(p) {
 }
 
 // TOML 基本字符串转义
-const tomlStr = s => '"' + String(s ?? '').replace(/\\/g, '\\\\').replace(/"/g, '\\"') + '"';
+const tomlStr = codexConfig.quote;
 
 // 读 config.toml 的顶层键(第一个 [section] 之前的那些)。
 // 顶层键允许前导空白(Toml 规范:键值对两侧空白随意),所以这里和写入侧一样用 \s*,
 // 否则带缩进的 `  model = "x"` 会被当成没读过,写入时又追加一条同名键。
 function codexTopLevel(text, key) {
-  let sawSection = false;
-  for (const line of String(text || '').split('\n')) {
-    if (/^\s*\[/.test(line)) sawSection = true;
-    if (sawSection) continue;
-    const m = line.match(new RegExp('^\\s*' + key + '\\s*=\\s*"([^"]*)"'));
-    if (m) return m[1];
+  return codexConfig.topLevel(text, key);
+}
+
+function commitCodexConfig(before, text, prepared) {
+  fs.mkdirSync(path.dirname(CODEX_CONFIG), { recursive: true });
+  if (prepared) {
+    let previous = '';
+    try { previous = fs.readFileSync(prepared.file, 'utf8'); } catch (error) { if (error.code !== 'ENOENT') throw error; }
+    if (previous !== prepared.content) { backupFile(prepared.file); writeFileAtomic(prepared.file, prepared.content); }
+    const source = JSON.stringify({ source: prepared.source }, null, 2) + '\n';
+    let oldSource = '';
+    try { oldSource = fs.readFileSync(prepared.sourceFile, 'utf8'); } catch (error) { if (error.code !== 'ENOENT') throw error; }
+    if (oldSource !== source) { backupFile(prepared.sourceFile); writeFileAtomic(prepared.sourceFile, source); }
   }
-  return '';
+  if (text !== before.text) { backupFile(CODEX_CONFIG); writeFileAtomic(CODEX_CONFIG, text); }
+}
+
+function updateCodexConfig(options) {
+  const before = codexConfig.read(CODEX_CONFIG);
+  if (typeof options.revision !== 'string' || options.revision !== before.revision)
+    throw Object.assign(new Error('Codex 配置已变化或缺少版本号，请刷新后重试'), { statusCode: 409 });
+  if (before.document.get('profile')) throw codexConfig.invalid('当前使用 Codex profile，未改写全局配置');
+  let prepared = null;
+  const top = {};
+  if (options.action === 'sync_catalog') {
+    prepared = codexConfig.prepareCatalog(CODEX_CONFIG, before.document, slotsPublic().codex);
+    if (!prepared) throw codexConfig.invalid('没有配置本地模型目录；不会凭空生成模型能力');
+    top.model_catalog_json = path.basename(prepared.file);
+  } else if (options.action === 'reasoning') {
+    const effort = options.model_reasoning_effort;
+    const levels = liveState().codex.main?.reasoning_levels || [];
+    if (effort !== null && (typeof effort !== 'string' || !levels.includes(effort)))
+      throw codexConfig.invalid('推理档位必须来自当前模型的本地能力目录，或设为自动');
+    top.model_reasoning_effort = effort;
+  } else throw codexConfig.invalid('未知 Codex 配置操作');
+  commitCodexConfig(before, codexConfig.patch(before.text, { top }), prepared);
+  return { ok: true, codex: liveState().codex, unknown_aliases: prepared?.unknown || [] };
 }
 
 // 往 ~/.codex/config.toml 写一个渠道 section(外科手术):
 //   1) 先整体删掉以前写入的 mixr-* section(用户自己的 section 一律不碰)
 //   2) 顶层 model / model_provider 原位替换;没有就插到文件最前
 //   3) 追加新 section(沿用本机已验证的 bearer-token 模式,不依赖 auth.json)
-function writeCodexConfig({ section, name, base_url, api_key, wire_api, model, keepModel }) {
-  let text = '';
-  try { text = fs.readFileSync(CODEX_CONFIG, 'utf8'); } catch {}
-  backupFile(CODEX_CONFIG);
-  const kept = []; let inMixr = false;
-  for (const line of text.split('\n')) {
-    if (/^\s*\[model_providers\.mixr-/.test(line)) { inMixr = true; continue; }
-    if (inMixr && /^\s*\[/.test(line)) inMixr = false;
-    if (!inMixr) kept.push(line);
-  }
-  let sawSection = false, hasModel = false, hasProvider = false, currentModel = '';
-  let out = kept.map(line => {
-    if (/^\s*\[/.test(line)) sawSection = true;
-    // \s* 不能省:原文件带合法缩进的 `  model = "x"` 配 ^model 是匹配不上的,那样会走到下面的
-    // head 追加一条新键、旧键原样留着 —— TOML 重复键,输出直接 `Cannot overwrite a value`,
-    // 客户端再也读不出配置(切换还返回成功)
-    if (!sawSection && /^\s*model\s*=/.test(line)) {
-      hasModel = true;
-      currentModel = (line.match(/=\s*"([^"]*)"/) || [])[1] || '';
-      // 路由模式不改动顶层模型名——路由规则就是按它匹配的
-      return `model = ${tomlStr(keepModel && currentModel ? currentModel : model)}`;
-    }
-    if (!sawSection && /^\s*model_provider\s*=/.test(line)) { hasProvider = true; return `model_provider = ${tomlStr(section)}`; }
-    return line;
+function writeCodexConfig({ section, name, base_url, api_key, wire_api, model, keepModel, reviewModel, syncCatalog = false, expectedRevision }) {
+  const before = codexConfig.read(CODEX_CONFIG);
+  if (expectedRevision && expectedRevision !== before.revision) throw Object.assign(new Error('Codex 配置已被外部修改，请刷新后重试'), { statusCode: 409 });
+  if (before.document.get('profile')) throw codexConfig.invalid('当前选择了 Codex profile，请先确认 profile 配置；未改写全局配置');
+  const prepared = syncCatalog ? codexConfig.prepareCatalog(CODEX_CONFIG, before.document, slotsPublic().codex) : null;
+  const text = codexConfig.patch(before.text, {
+    top: { model: keepModel && before.document.get('model') ? before.document.get('model') : model,
+      model_provider: section, review_model: reviewModel,
+      ...(prepared ? { model_catalog_json: path.basename(prepared.file) } : {}) },
+    section, provider: { name, base_url, wire_api: wire_api || 'responses', requires_openai_auth: false, experimental_bearer_token: api_key },
   });
-  const head = [];
-  if (!hasModel) head.push(`model = ${tomlStr(model)}`);
-  if (!hasProvider) head.push(`model_provider = ${tomlStr(section)}`);
-  if (head.length) out = head.concat(out);
-  out.push('', `[model_providers.${section}]`,
-    `name = ${tomlStr(name)}`,
-    `base_url = ${tomlStr(base_url)}`,
-    `wire_api = ${tomlStr(wire_api || 'responses')}`,
-    'requires_openai_auth = false',
-    `experimental_bearer_token = ${tomlStr(api_key)}`);
-  fs.mkdirSync(path.dirname(CODEX_CONFIG), { recursive: true });
-  writeFileAtomic(CODEX_CONFIG, out.join('\n').replace(/\n{3,}$/, '\n\n'));
+  commitCodexConfig(before, text, prepared);
 }
 
 function switchCodex(p) {
-  writeCodexConfig({ section: 'mixr-' + p.id, name: p.name, base_url: p.base_url,
+  if (p.wire_api === 'chat') throw codexConfig.invalid('Codex 只使用 Responses；Chat 渠道请绑定槽位并使用路由模式，不能直接写入客户端');
+  const before = codexConfig.read(CODEX_CONFIG);
+  const model = p.model || (p.models && p.models[0]) || '';
+  const review = before.document.get('review_model');
+  writeCodexConfig({ section: 'mixr-' + p.id, name: p.name, base_url: codexConfig.baseURL(p.base_url),
     api_key: p.api_key, wire_api: p.wire_api || 'responses',
-    model: p.model || (p.models && p.models[0]) || '' });
+    model, ...(typeof review === 'string' && review.startsWith('mixr-') ? { reviewModel: model } : {}) });
 }
 
 // 路由模式:把客户端指向本机代理,流量开始按路由规则分发
@@ -1723,17 +1701,31 @@ function switchClaudeRouter(options = {}) {
   }
   writeFileAtomic(CLAUDE_SETTINGS, JSON.stringify(cfg, null, 2) + '\n');
 }
-function switchCodexRouter() {
-  let text = ''; try { text = fs.readFileSync(CODEX_CONFIG, 'utf8'); } catch {}
+function switchCodexRouter(options = {}) {
+  const { text } = codexConfig.read(CODEX_CONFIG);
   const cur = codexTopLevel(text, 'model');
   const fallback = (store.codex.find(p => p.enabled !== false && p.model) || {}).model || '';
+  let model = cur || fallback, reviewModel;
+  if (options.slots) {
+    // Validate both bindings before touching the client config.
+    for (const name of ['main', 'reviewer']) {
+      const slot = resolveSlot('codex', slotAlias('codex', name));
+      if (!slot || !slot.provider || slot.provider.enabled === false || !slot.model || !slot.provider.api_key) {
+        const err = new Error(`Codex ${name} 槽位须绑定已启用、有模型名和 API Key 的渠道`);
+        err.statusCode = 400;
+        throw err;
+      }
+    }
+    model = slotAlias('codex', 'main');
+    reviewModel = slotAlias('codex', 'reviewer');
+  }
   writeCodexConfig({ section: ROUTER_SECTION, name: `mixrouter(经 :${PROXY_PORT} 路由)`,
     base_url: ROUTER_URL + '/v1', api_key: ROUTER_TOKEN, wire_api: 'responses',
-    model: cur || fallback, keepModel: true });
+    model, reviewModel, keepModel: !options.slots, syncCatalog: !!options.slots, expectedRevision: options.revision });
 }
 function switchRouter(app, options = {}) {
   if (app === 'zcode') return switchZcodeRouter(options);
-  if (app === 'codex') return switchCodexRouter();
+  if (app === 'codex') return switchCodexRouter(options);
   if (app === 'claude') return switchClaudeRouter(options);
   throw zcodeConfig.invalid('未知客户端 app');
 }
@@ -1813,19 +1805,8 @@ function liveState() {
         || !!(curClaude && trimSlash(curClaude.base_url) === ROUTER_URL && curClaude.api_key === (env.ANTHROPIC_AUTH_TOKEN || '')))
       : !!(curClaude && curClaude.base_url === claudeBase && curClaude.api_key === (env.ANTHROPIC_AUTH_TOKEN || '')) };
 
-  let text = ''; try { text = fs.readFileSync(CODEX_CONFIG, 'utf8'); } catch {}
-  const provider = codexTopLevel(text, 'model_provider');
-  const model = codexTopLevel(text, 'model');
-  let base = '', wire = '';
-  const sec = text.match(new RegExp(`\\[model_providers\\.${provider.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}\\][^\\[]*`));
-  if (sec) { const b = sec[0].match(/base_url\s*=\s*"([^"]*)"/); base = b ? b[1] : ''; const w = sec[0].match(/wire_api\s*=\s*"([^"]*)"/); wire = w ? w[1] : ''; }
-  const curCodex = current.codex && current.codex !== ROUTER_ID ? findProvider(current.codex) : null;
-  const codexRouter = provider === ROUTER_SECTION || trimSlash(base) === ROUTER_URL + '/v1' || trimSlash(base) === ROUTER_URL;
-  live.codex = { provider, model, base_url: base, wire_api: wire, router: codexRouter,
-    match: codexRouter
-      ? (current.codex === ROUTER_ID
-        || !!(curCodex && trimSlash(curCodex.base_url) === ROUTER_URL + '/v1' && curCodex.api_key && sec && sec[0].includes(tomlStr(curCodex.api_key))))
-      : !!(curCodex && provider === 'mixr-' + curCodex.id && curCodex.api_key && sec && sec[0].includes(tomlStr(curCodex.api_key))) };
+  live.codex = codexConfig.state(CODEX_CONFIG, { current: current.codex, providers: store.codex,
+    routerURL: ROUTER_URL, routerToken: ROUTER_TOKEN, slots: slotsPublic().codex });
   live.zcode = liveZcodeState();
   return live;
 }
@@ -1834,17 +1815,18 @@ function liveState() {
 function testProvider(p) {
   if (!p.api_key) return Promise.resolve({ ok: false, error: '未配置 API Key' });
   const u = new URL(p.base_url);
-  // 配了出站代理时先探隧道:隧道不通的环境里直连探活报"通"会误导(生产流量并不直连)
-  return upstreamProxyCheck(u).then(r => r || testProviderUpstream(p, u));
+  // 配了出站代理时先探隧道:隧道不通的环境里直连探活报"通"会误导(生产流量并不直连)。
+  // 标了 direct 的渠道本来就不进隧道,这一跳必须一起跳过,否则探活会因隧道不通而误报失败。
+  return (p.direct ? Promise.resolve() : upstreamProxyCheck(u, p)).then(r => r || testProviderUpstream(p, u));
 }
 
-function upstreamProxyCheck(u) {
-  if (!upstreamAgent(u.protocol)) return Promise.resolve();
+function upstreamProxyCheck(u, provider) {
+  if (!upstreamAgent(u.protocol, provider)) return Promise.resolve();
   return new Promise(resolve => {
     const transport = u.protocol === 'https:' ? https : http;
     const creq = transport.request({
       protocol: u.protocol, hostname: u.hostname, port: u.port || (u.protocol === 'https:' ? 443 : 80),
-      path: '/', method: 'GET', agent: upstreamAgent(u.protocol), timeout: TEST_TIMEOUT_MS,
+      path: '/', method: 'GET', agent: upstreamAgent(u.protocol, provider), timeout: TEST_TIMEOUT_MS,
     }, cres => { cres.resume(); resolve(); });
     creq.on('timeout', () => creq.destroy(new Error('timeout')));
     creq.on('error', e => resolve({ ok: false, error: '出站代理不可用: ' + e.message }));
@@ -1860,7 +1842,7 @@ function testProviderUpstream(p, u) {
         protocol: u.protocol, hostname: u.hostname, port: u.port || (u.protocol === 'https:' ? 443 : 80),
         // 探活路径与真实转发同规则:base_url 裸域名也要落到 /v1/models(拼成 <裸域名>/models 会 404/503)
         path: joinUpstreamPath(u.pathname, '/v1/models'), method: 'GET', timeout: TEST_TIMEOUT_MS,
-        agent: upstreamAgent(u.protocol),
+        agent: upstreamAgent(u.protocol, p),
         headers: { 'Authorization': 'Bearer ' + p.api_key, 'User-Agent': DEFAULT_UA },
       }, cres => {
         const cs = []; cres.on('data', c => { if (cs.length < 64) cs.push(c); });
@@ -1890,7 +1872,7 @@ function testProviderUpstream(p, u) {
     const creq = transport.request({
       protocol: u.protocol, hostname: u.hostname, port: u.port || (u.protocol === 'https:' ? 443 : 80),
       path: joinUpstreamPath(u.pathname, '/v1/messages'), method: 'POST', timeout: TEST_TIMEOUT_MS,
-      agent: upstreamAgent(u.protocol),
+      agent: upstreamAgent(u.protocol, p),
       headers,
     }, cres => {
       const cs = []; cres.on('data', c => { if (cs.length < 64) cs.push(c); });
@@ -1908,13 +1890,7 @@ function maskKey(k) {
   if (!k) return '';
   return k.length > 12 ? k.slice(0, 6) + '…' + k.slice(-4) : '***';
 }
-// 老式单 Key 渠道(只有 api_key、没有 keys 清单)在控制台里同样要看得见:给它合成一条固定
-// id 的「账号1」。否则编辑弹窗的清单是空的,用户"再加一把"时服务端只看到新清单,老 Key 被整份替换掉
-const LEGACY_KEY_ID = 'klegacy';
-function ringOf(p) {
-  if (Array.isArray(p.keys) && p.keys.length) return p.keys;
-  return p.api_key ? [{ id: LEGACY_KEY_ID, label: '账号1', key: p.api_key }] : [];
-}
+// 旧式单 Key 渠道与压缩选择共用固定的合成 ID。
 function publicProvider(p) {
   const { api_key, keys, ...rest } = p;
   const ring = ringOf(p);
@@ -1999,25 +1975,11 @@ function apiHandler(req, res) {
   if (req.method !== 'GET' && req.method !== 'HEAD' && crossSiteWrite(req)) {
     return send(403, { error: '拒绝跨站写入:控制台只接受同源或本机客户端的请求' });
   }
-  const readBody = () => new Promise((ok, bad) => {
-    const cs = []; let n = 0;
-    req.on('data', c => { n += c.length; if (n > BODY_LIMIT) { req.destroy(); return bad(new Error('too large')); } cs.push(c); });
-    req.on('end', () => ok(Buffer.concat(cs).toString('utf8')));
-    req.on('error', bad);
-  });
-
-  const readObject = async () => {
-    const raw = (await readBody()) || '{}';
-    // 同代理入口:深度越界会让 JSON.parse 抛 RangeError(不是 catch 得住的语法错)
-    if (!jsonDepthOk(raw)) throw zcodeConfig.invalid(`请求体嵌套层数超过 ${MAX_JSON_DEPTH} 层`);
-    let body;
-    try { body = JSON.parse(raw); }
-    catch { throw zcodeConfig.invalid('请求体不是合法 JSON'); }
-    if (!zcodeConfig.isObject(body)) throw zcodeConfig.invalid('请求体必须是 JSON 对象');
-    return body;
-  };
+  const readObject = () => httpBody.readObject(req, { limit: BODY_LIMIT, invalid: zcodeConfig.invalid });
 
   Promise.resolve().then(async () => {
+    if (req.method === 'GET' && p === '/api/codex/config') return send(200, { codex: liveState().codex });
+    if (req.method === 'POST' && p === '/api/codex/config') return send(200, updateCodexConfig(await readObject()));
     // ---- 状态
     if (req.method === 'GET' && p === '/api/state') {
       return send(200, {
@@ -2026,6 +1988,7 @@ function apiHandler(req, res) {
         stats: todayStats(),
         providers: { claude: store.claude.map(publicProvider), codex: store.codex.map(publicProvider) },
         current, live: liveState(), routes, slots: slotsPublic(),
+        routes_revision: compactLib.routeRevision(routes), compact: compactLib.compactPublic(routes, store.claude),
         sessions: sessionList(),
         cooldowns: Object.entries(sess.cooldowns).map(([id, until]) => ({ provider: id, until, name: (findProvider(id) || {}).name || id })),
         session_ttl_min: Math.round(SESSION_TTL_MS / 60000), cooldown_s: Math.round(COOLDOWN_MS / 1000),
@@ -2047,6 +2010,8 @@ function apiHandler(req, res) {
       const model = (q.get('model') || '').toLowerCase();
       const sess = (q.get('session') || '').toLowerCase();
       const status = q.get('status') || '';
+      // 失败分类单独一维,与 status 正交:断流那类失败记的是 200,只按状态筛会漏掉
+      const errCls = (q.get('err_class') || '').toLowerCase();
       let items = ring;
       if (app) items = items.filter(e => (e.app || 'claude') === app);
       if (prov) items = items.filter(e => (e.provider || '').toLowerCase().includes(prov));
@@ -2055,6 +2020,7 @@ function apiHandler(req, res) {
       if (status === 'ok') items = items.filter(e => e.status >= 200 && e.status < 400 && !e.err);
       else if (status === 'err') items = items.filter(e => e.status >= 400 || e.status === 0 || e.err);
       else if (status) items = items.filter(e => String(e.status) === status);
+      if (errCls) items = items.filter(e => String(e.err_class || '').toLowerCase().includes(errCls));
       return send(200, { logs: items.slice(-limit).reverse() });
     }
     // ---- 统计:ring 内存窗口内的全量聚合(总数/成功率/token/按组/按渠道/按模型)
@@ -2106,6 +2072,9 @@ function apiHandler(req, res) {
         // 纯文本网关(GLM 一类):把 responses 里的图片换成一句说明,而不是让上游 400
         prov.drop_images = !!b.drop_images;
       }
+      // 出网方式:direct=true 表示该渠道永远直连,不进 MIXR_UPSTREAM_PROXY 出站隧道。
+      // 只存 true —— false 与「没这个字段」同义,不该在 providers.json 里各写一份。
+      if (b.direct) prov.direct = true;
       if (Array.isArray(b.keys) && b.keys.length) {
         const kr = normalizeKeys(b.keys, []);
         if (kr.error) return send(400, { error: kr.error });
@@ -2160,6 +2129,8 @@ function apiHandler(req, res) {
           if (b.wire_api !== undefined) next.wire_api = b.wire_api === 'chat' ? 'chat' : 'responses';
           if (b.drop_images !== undefined) next.drop_images = !!b.drop_images;
         }
+        // 与 POST 同规矩:只存 true,取消勾选就把字段删掉(留一份 false 是没人读的噪音)
+        if (b.direct !== undefined) { if (b.direct) next.direct = true; else delete next.direct; }
         // 多 Key(同渠道多账号):keys 是清单,active_key 是当前生效那把,api_key 跟着它走
         if (b.keys !== undefined) {
           // keys 必须是数组。以前非数组 → normalizeKeys 的 `Array.isArray(input)?input:[]` 返回空表
@@ -2218,6 +2189,8 @@ function apiHandler(req, res) {
         let routeChanged = false;
         for (const rule of [...(routes.rules || []), routes.default]) {
           if (!rule) continue;
+          // 压缩 pin 保留失效目标供修复;命中时明确 503,绝不退回其他账号。
+          if (compactLib.hasKeyPin(rule)) continue;
           if (rule.provider === prov.id) { rule.provider = ''; routeChanged = true; }
           if (Array.isArray(rule.pool)) {
             const kept = rule.pool.filter(m => (typeof m === 'string' ? m : m && m.provider) !== prov.id);
@@ -2326,9 +2299,31 @@ function apiHandler(req, res) {
       return send(200, { ok: true });
     }
 
+    // ---- 压缩窗口:修改明确选择的配置层,不热改活会话。
+    if (req.method === 'GET' && p === '/api/compact/window') {
+      const q = url.searchParams;
+      return send(200, { window: compactWindow.get({ scope: q.get('scope') || 'global', project: q.get('project') || '' }) });
+    }
+    if (req.method === 'POST' && p === '/api/compact/window') {
+      return send(200, { ok: true, ...compactWindow.set(await readObject()) });
+    }
+
+    // ---- 压缩模型:只改两个 when.body 特征对应的规则,不按可改名的 id 识别。
+    if (req.method === 'GET' && p === '/api/compact') {
+      return send(200, { compact: compactLib.compactPublic(routes, store.claude) });
+    }
+    if (req.method === 'POST' && p === '/api/compact') {
+      const next = compactLib.selectCompact(routes, store.claude, await readObject());
+      // 先原子落盘再发布内存状态,写失败不改变正在运行的路由。
+      saveJson(ROUTES_FILE, next);
+      routes = next; sess.resetPools();
+      return send(200, { ok: true, compact: compactLib.compactPublic(routes, store.claude), routes });
+    }
+
     // ---- 路由
     if (req.method === 'PUT' && p === '/api/routes') {
       const b = await readObject();
+      compactLib.checkRevision(routes, b.expected_revision);
       if (!Array.isArray(b.rules)) return send(400, { error: 'rules 必须是数组' });
       if ([...b.rules, b.default || {}].some(r => r && r.app !== undefined && !['', 'claude', 'codex'].includes(r.app)))
         return send(400, { error: '路由 app 必须是 claude、codex 或留空，ZCode 复用协议组' });
@@ -2353,10 +2348,10 @@ function apiHandler(req, res) {
             return send(400, { error: `${label} 声明属于 ${r.app === 'claude' ? 'Claude' : 'Codex'} 组，目标渠道却属于 ${owner === 'claude' ? 'Claude' : 'Codex'} 组；两者必须一致` });
         }
       }
+      saveJson(ROUTES_FILE, next);
       routes = next;
-      saveRoutes();
       sess.resetPools(); // 规则变了,轮转游标作废
-      return send(200, { ok: true });
+      return send(200, { ok: true, routes_revision: compactLib.routeRevision(routes) });
     }
 
     if (req.method === 'POST' && p === '/api/claude/split') {
@@ -2384,6 +2379,14 @@ function apiHandler(req, res) {
             const drop = val.dropTools === undefined ? prev.dropTools
               : (val.dropTools || []).map(x => String(x).trim()).filter(Boolean);
             if (drop && drop.length) next.dropTools = drop;
+            // pool / strategy 同样是部分更新语义:没带就保留,带了 [] 就清空。
+            // 写成无条件赋值会把已配好的备池抹掉——用户以为备池还在,打上去 402 才发现没了。
+            const pool = val.pool === undefined ? prev.pool : (val.pool || []);
+            if (Array.isArray(pool) && pool.length) {
+              next.pool = pool.map(x => (typeof x === 'string' ? { provider: x } : { ...x }));
+            }
+            const strat = val.strategy === undefined ? prev.strategy : val.strategy;
+            if (strat && next.pool) next.strategy = strat;
             slotMap[app][name] = next;
           } else {
             slotMap[app][name] = { provider: val.provider };
@@ -2392,6 +2395,15 @@ function apiHandler(req, res) {
       }
       saveSlots();
       return send(200, { ok: true, slots: slotsPublic() });
+    }
+
+    // ---- 路由预览(只读 dry-run):给个模型名,回答"会走哪条规则/槽位、落到哪个渠道、为什么"。
+    // 不发上游、不改任何状态。body: { app?, model?, kind?, context? }。预览本身恒 200——
+    // 结果里的 ok/error 描述的是**预测的转发结局**(可能预测出一个 503),不是预览调用的成败。
+    if (req.method === 'POST' && p === '/api/routing/preview') {
+      const b = await readObject();
+      return send(200, explainRoute({ app: b.app === undefined ? 'claude' : b.app,
+        model: b.model, kind: b.kind, context: b.context }));
     }
 
     // ---- 静态文件
@@ -2429,6 +2441,9 @@ if (require.main === module) {
         console.error(`  兼容监听 :${port} 未拿到(${e.code || e.message})——该端口上还有别的服务在跑,不影响主端口`);
       }
     }
+    // 日志保留:启动即清一次(处理停机期间攒下的旧日志),之后每 RETENTION_SWEEP_EVERY_MS 清一次。
+    // 清理由 lib/log-retention.js 执行,带锁可与 `mixctl gc` 并发;本调用只在进程启动时生效一次。
+    startLogRetention();
   }).catch(e => {
     console.error(`启动失败: ${e.message}(端口 ${PROXY_PORT}/${UI_PORT} 是否被占用?)`);
     process.exit(1);
@@ -2447,12 +2462,15 @@ if (require.main === module) {
 // 供测试与脚本复用;store/routes/current 经 _state 存取以保持闭包绑定
 module.exports = {
   VERSION, proxyHandler, apiHandler, listen,
+  // 日志保留:一次性清理入口(给 `mixctl gc` 复用)与调度器(测试用临时 MIXR_DATA_DIR 注入)
+  sweepLogsNow, startLogRetention, LOG_RETAIN_DAYS, RETENTION_SWEEP_EVERY_MS,
   resolveRoute, applyModel, safeHeader, extractUsage, maskKey, tomlStr, validBaseUrl,
   switchClaude, switchCodex, switchClaudeRouter, switchCodexRouter, switchRouter,
   switchZcode, switchZcodeRouter, zcodeSpec, zcodeRouterSpec, liveZcodeState, joinUpstreamPath,
-  liveState, testProvider, codexTopLevel, writeCodexConfig,
+  liveState, testProvider, codexTopLevel, writeCodexConfig, updateCodexConfig,
   // v3 会话分发
   sessionIdentity, sessionLabel, parseSessionId, matchWhen, normalizeRule, poolMembers, ruleBelongsToApp, bodyRouteText,
+  compactTexts,
   ghostRefs, reportGhostRoutes,
   sessionList, buildUpstreamHeaders, clientToken, strategyOf, applyLabel,
   // v3.1 OpenAI 端点(Codex 组)
@@ -2464,6 +2482,9 @@ module.exports = {
   // v3.2 子代理槽位
   slotAlias, resolveSlot, slotsPublic, validateSlotPut, CLAUDE_SLOTS, CLAUDE_SLOT_ENV,
   normalizeChannelSlots, CLAUDE_SLOT_KEYS, claudeSplitPatch, configureClaudeSplit, altPorts,
+  sanitizeClaudeSlots,
+  // v3.5 只读路由预览(dry-run)
+  explainRoute,
   // v3.2 渠道池主备策略
   pickMember, markCooldown, inCooldown,
   // v3.4 上游健康(熔断/冷却/超时)

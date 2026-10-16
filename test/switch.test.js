@@ -33,7 +33,7 @@ const { switchClaude, switchCodex, liveState } = require('../mixrouter.js');
 
 const CLAUDE_CHANNEL = {
   id: 'p1', name: '测试-渠道"引号"\\反斜杠', base_url: 'http://127.0.0.1:8787', api_key: 'sk-test-claude',
-  models: ['claude-opus-5'], slots: { opus: 'slot-opus', sonnet: '', fable: 'slot-fable[1M]', haiku: '', subagent: 'slot-subagent' },
+  models: ['claude-opus-5'], slots: { opus: 'slot-opus', sonnet: '', haiku: 'slot-haiku[1M]', subagent: 'slot-subagent' },
 };
 const CODEX_CHANNEL = {
   id: 'c1', name: '测试 Codex', base_url: 'http://127.0.0.1:9/', api_key: 'sk-test-codex', model: 'gpt-5-codex', wire_api: 'responses',
@@ -57,8 +57,7 @@ test('switchClaude 槽位模型只写非空槽,空槽保留现状', () => {
   const cfg = JSON.parse(fs.readFileSync(CLAUDE_SETTINGS, 'utf8'));
   assert.strictEqual(cfg.env.ANTHROPIC_DEFAULT_OPUS_MODEL, 'slot-opus');
   assert.strictEqual(cfg.env.ANTHROPIC_DEFAULT_SONNET_MODEL, undefined);
-  assert.strictEqual(cfg.env.ANTHROPIC_DEFAULT_FABLE_MODEL, 'slot-fable[1M]');
-  assert.strictEqual(cfg.env.ANTHROPIC_DEFAULT_HAIKU_MODEL, undefined);
+  assert.strictEqual(cfg.env.ANTHROPIC_DEFAULT_HAIKU_MODEL, 'slot-haiku[1M]');
   assert.strictEqual(cfg.env.CLAUDE_CODE_SUBAGENT_MODEL, 'slot-subagent');
 });
 
@@ -77,19 +76,20 @@ test('switchClaude 直连时清掉控制台托管的 mixr- 槽位别名,用户�
   cfg0.env.ANTHROPIC_DEFAULT_HAIKU_MODEL = 'mixr-haiku';    // 路由模式下控制台写入的别名
   cfg0.env.CLAUDE_CODE_SUBAGENT_MODEL = '用户自己设的模型';  // 手设值,不该被清
   fs.writeFileSync(CLAUDE_SETTINGS, JSON.stringify(cfg0, null, 2) + '\n');
-  switchClaude({ ...CLAUDE_CHANNEL, slots: { opus: 'slot-opus', sonnet: '', fable: '', haiku: '', subagent: '' } });
+  switchClaude({ ...CLAUDE_CHANNEL, slots: { opus: 'slot-opus', sonnet: '', haiku: '', subagent: '' } });
   const cfg = JSON.parse(fs.readFileSync(CLAUDE_SETTINGS, 'utf8'));
   assert.strictEqual(cfg.env.ANTHROPIC_DEFAULT_OPUS_MODEL, 'slot-opus');       // 渠道填了的照写
   assert.strictEqual(cfg.env.ANTHROPIC_DEFAULT_HAIKU_MODEL, undefined);        // 别名清掉:否则客户端把 mixr-haiku 当模型名发给真实上游
   assert.strictEqual(cfg.env.CLAUDE_CODE_SUBAGENT_MODEL, '用户自己设的模型');   // 非别名一律不碰
 });
 
-test('渠道 CRUD:slots 过 normalizeChannelSlots,fable/subagent 落库', async () => {
+test('渠道 CRUD:slots 过 normalizeChannelSlots,只留四键、丢弃未知(含已移除的 fable)', async () => {
   const { normalizeChannelSlots } = require('../mixrouter.js');
-  const norm = normalizeChannelSlots({ opus: ' a ', sonnet: null, fable: 'f[1M]', extra: 'x' });
-  assert.deepStrictEqual(Object.keys(norm), ['opus', 'sonnet', 'fable', 'haiku', 'subagent']);
+  const norm = normalizeChannelSlots({ opus: ' a ', sonnet: null, fable: 'f[1M]', haiku: 'h', extra: 'x' });
+  assert.deepStrictEqual(Object.keys(norm), ['opus', 'sonnet', 'haiku', 'subagent']);
   assert.strictEqual(norm.opus, 'a');
-  assert.strictEqual(norm.fable, 'f[1M]');
+  assert.strictEqual('fable' in norm, false);   // fable 已移除,当作未知键丢弃(不再落库)
+  assert.strictEqual(norm.haiku, 'h');
   assert.strictEqual(norm.subagent, '');
 });
 

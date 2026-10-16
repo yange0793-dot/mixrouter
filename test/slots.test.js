@@ -49,7 +49,8 @@ before(async () => {
 });
 
 beforeEach(() => {
-  fs.rmSync(TMP, { recursive: true, force: true });
+  // retryDelay/maxRetries:上一条用例的 slots.json 原子写可能还在途,直接 rm 会 ENOTEMPTY
+  fs.rmSync(TMP, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 });
   fs.mkdirSync(path.dirname(process.env.MIXR_CLAUDE_SETTINGS), { recursive: true });
   fs.writeFileSync(process.env.MIXR_CLAUDE_SETTINGS, JSON.stringify({ env: { ANTHROPIC_MODEL: 'keep-me-real' } }));
   mod._state.store = {
@@ -228,6 +229,46 @@ test('删除渠道自动摘除引用它的槽位', async () => {
   const slots = (await api('/api/slots', null, 'GET')).data.slots;
   assert.ok(!slots.claude.some(s => s.provider === 'pa'));
   assert.ok(slots.codex.some(s => s.provider === 'ca'), '只摘被删渠道的槽');
+});
+
+test('路由预览端点 /api/routing/preview:复用真实 resolver,只读不改状态', async () => {
+  mod._state.slotMap = { claude: { haiku: { provider: 'pa', model: 'deepseek-v4-flash' } }, codex: {} };
+  mod._state.routes = { rules: [], default: { provider: 'pa', model: '' } };
+  // 命中槽位:predicted 落点 = 槽位绑定
+  let r = await api('/api/routing/preview', { app: 'claude', model: 'mixr-haiku' }, 'POST');
+  assert.equal(r.status, 200);
+  assert.equal(r.data.ok, true);
+  assert.equal(r.data.matched.via, 'slot');
+  assert.equal(r.data.matched.slot, 'haiku');
+  assert.equal(r.data.selection.predicted.model, 'deepseek-v4-flash');
+  assert.equal(r.data.selection.predicted.providerName, '大渠道');
+  // 敏感字段不外泄
+  assert.equal(r.text.includes('key-a'), false);
+  // 像别名但没这个槽 → 落回兜底(default 有 provider 才有落点),并给出 slot_fell_through 提醒
+  r = await api('/api/routing/preview', { app: 'claude', model: 'mixr-opus' }, 'POST');
+  assert.equal(r.status, 200);
+  assert.equal(r.data.ok, true);
+  assert.equal(r.data.matched.via, 'default');
+  assert.ok((r.data.warnings || []).some(w => w.code === 'slot_fell_through'));
+  // 预览不改真实状态:slotMap 原样(只读 dry-run)
+  assert.deepEqual(Object.keys(mod._state.slotMap.claude), ['haiku']);
+});
+
+test('sanitizeClaudeSlots 丢弃已废弃/未知的 claude 槽位名(fable 等),保留其余绑定原样', () => {
+  const cleaned = mod.sanitizeClaudeSlots({
+    main: { provider: 'pa', model: 'm', pool: [{ provider: 'pb' }], strategy: 'priority' },
+    fable: { provider: 'pa', model: 'z' },   // 已移除的槽:必须丢弃
+    bogus: { provider: 'pa' },               // 未知槽名:同样丢弃
+    haiku: { provider: 'pa', model: 'h' },
+  });
+  assert.deepEqual(Object.keys(cleaned).sort(), ['haiku', 'main']);
+  assert.equal('fable' in cleaned, false);
+  // 保留的槽连 pool/strategy 一起原样带过,不被清理动到
+  assert.deepEqual(cleaned.main, { provider: 'pa', model: 'm', pool: [{ provider: 'pb' }], strategy: 'priority' });
+  // 空/非对象输入不抛
+  assert.deepEqual(mod.sanitizeClaudeSlots(null), {});
+  assert.deepEqual(mod.sanitizeClaudeSlots(undefined), {});
+  assert.deepEqual(mod.sanitizeClaudeSlots('nope'), {});
 });
 
 after(async () => {
