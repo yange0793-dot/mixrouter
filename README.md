@@ -28,7 +28,7 @@
 
 ```
 ~/mixrouter/
-├── mixrouter.js              # 核心:零依赖 Node 单进程(代理 + 控制台 API)
+├── mixrouter.js              # 启动与共享状态编排、代理转发接线
 ├── mixctl                    # 管理命令(含 sessions / slots / route / explain / backups / restore / logs)
 ├── public/index.html         # Web 控制台(渠道 / 路由 / 槽位 / 会话 / 请求日志)
 ├── providers.json            # 渠道(含 key,0600,勿提交;模板见 providers.example.json)
@@ -44,6 +44,8 @@
 │   └── build-app.sh          # 打包桌面应用(可选外壳,仅 macOS + CommandLineTools)
 ├── lib/                      # 拆分出来的模块(路由/协议翻译/备份/会话/HTTP/日志……),主文件只留编排
 │   ├── backup/               # 备份池:命名模板、清点、写前预警、目标表
+│   ├── http/console.js       # 控制台 API、同源写保护、状态事务与静态页面
+│   ├── http/body.js          # 请求读体、对象校验与代理超限排空
 │   ├── routing/  session/  wire-*.js
 │   └── ...
 ├── test/                     # node --test 套件:纯函数单测 + 切换夹具 + 代理/会话/翻译全链路集成
@@ -885,6 +887,8 @@ npm run smoke            # node scripts/smoke-offline.js
 - 测试不依赖任何安装步骤(零依赖),运行时数据经 `MIXR_DATA_DIR`、
   `MIXR_CLAUDE_SETTINGS`、`MIXR_CODEX_CONFIG`、`MIXR_ZCODE_CONFIG` 环境变量重定向到临时目录，**永不触碰真实配置**。
 - `mixrouter.js` 被 require 时不自动起服务、不注册异常兜底(便于测试);直接 `node mixrouter.js` 才进入常驻模式。
+  控制台实现位于 `lib/http/console.js`，通过显式依赖接入；渠道、路由、槽位与会话仍读取当前状态，
+  整份配置替换不需要重新创建 handler。写入失败回滚和备份预警仍由同一请求处理路径负责。
 - **源码修改不热加载**:改完 `mixrouter.js` / `lib/**/*.js` 后先跑 `npm test`,待在途请求结束再
   `./mixctl restart`,最后 `./mixctl status` 必须显示「已加载当前源码」。状态命令比较服务启动时
   `/api/state.code_revision` 与磁盘 SHA-256;不一致或无法核对时退出码为 1,不能拿 `/healthz` 的 200
