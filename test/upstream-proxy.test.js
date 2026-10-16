@@ -123,6 +123,34 @@ test('CONNECT 隧道:上游经代理转发,CONNECT 目标与凭据正确;连接�
     '代理挂掉后明确失败,不回落直连');
 });
 
+// 上游刻意绑非环回 IPv4:环回本来就被 bypassed() 放行直连,拿它测「不进隧道」等于什么都没测。
+test('渠道标 direct 就永不进隧道:隧道活着时也直连(CONNECT 计数器不涨)', { timeout: 60000 }, async t => {
+  const host = lanIP();
+  if (!host) return t.skip('本机没有非环回 IPv4,隧道用例无法构造');
+  const upstream = http.createServer((req, res) => { res.writeHead(200); res.end('provider-direct'); });
+  await listen(upstream, '0.0.0.0');
+  t.after(() => close(upstream));
+  const { server: proxy, tunnels } = mockProxy();
+  await listen(proxy);
+  t.after(() => close(proxy));
+  // 一把**活着**的隧道:这样「拿不到 agent」只能归因于 direct,而不是隧道本身坏了
+  process.env.MIXR_UPSTREAM_PROXY = `http://127.0.0.1:${proxy.address().port}`;
+  t.after(() => { delete process.env.MIXR_UPSTREAM_PROXY; });
+  const url = `http://${host}:${upstream.address().port}/v1/messages`;
+
+  assert.equal(typeof upstreamAgent('http:', { name: '没标的渠道' }), 'object', '没标 direct 的照旧进隧道');
+  assert.equal(upstreamAgent('http:', { name: 'x' }), upstreamAgent('http:'),
+    '同一个隧道 agent 实例(按代理 URL 缓存),不是每次新建一把');
+  assert.equal((await fetchThrough(url, upstreamAgent('http:', {}))).text, 'provider-direct');
+  assert.equal(tunnels.length, 1, '没标 direct 的这一次确实走了隧道');
+
+  assert.equal(upstreamAgent('http:', { direct: true }), undefined, 'direct 渠道必须拿到「无 agent」=直连');
+  assert.equal(upstreamAgent('http:', undefined), upstreamAgent('http:'), '不传 provider 的老调用点行为不变');
+  // agent 为 undefined 时 node 退回默认 agent:请求要真能打出去,不能只在断言里「直连」
+  assert.equal((await fetchThrough(url, upstreamAgent('http:', { direct: true }))).text, 'provider-direct');
+  assert.equal(tunnels.length, 1, 'direct 渠道的连接没经过隧道');
+});
+
 test('环回上游不走隧道:挂上出站代理后本机渠道照常直连', { timeout: 60000 }, async t => {
   const upstream = http.createServer((req, res) => { res.writeHead(200); res.end('local-direct'); });
   await listen(upstream);
