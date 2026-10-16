@@ -43,6 +43,25 @@ test('anthropicToResponses:system/工具/图片/tool_use/tool_result 全映射',
   assert.strictEqual(r.input[3].output, 'file.txt');
 });
 
+test('anthropicToResponses:工具显式 strict:false,可选参数不得被上游当成必填', () => {
+  // Responses 在缺 strict 时会把 schema 规范化成严格模式,而严格模式要求 properties 里每个键
+  // 都出现在 required 里(官方 function calling 文档 strict mode 一节)。丢了这个字段,客户端
+  // schema 里的可选参数到上游就变成必填,模型被迫给每个可选参数编值——实测 2026-10-16:
+  // Agent 调用的 isolation 等可选参数从未被省略。这条回归钉住"必须显式写 false"。
+  const schema = {
+    type: 'object',
+    properties: { description: { type: 'string' }, prompt: { type: 'string' }, isolation: { type: 'string' } },
+    required: ['description', 'prompt'],
+  };
+  const r = wire.anthropicToResponses({ model: 'm', messages: [], tools: [{ name: 'Agent', description: 'x', input_schema: schema }] });
+  assert.strictEqual(r.tools[0].strict, false, '必须显式写 strict:false,不能靠上游默认');
+  assert.deepStrictEqual(r.tools[0].parameters, schema, 'schema 原样上送,不自行增删 required');
+  assert.ok(!r.tools[0].parameters.required.includes('isolation'), '可选参数不得被本地塞进 required');
+  // 工具没有 input_schema 时同样要带 strict:false,不能只在有 schema 的分支上写
+  const bare = wire.anthropicToResponses({ model: 'm', messages: [], tools: [{ name: 'Bare' }] });
+  assert.strictEqual(bare.tools[0].strict, false);
+});
+
 test('anthropicToResponses:tool_result 里的图片也转 input_image,不带图时维持字符串形状', () => {
   const withImg = wire.anthropicToResponses({
     model: 'm', max_tokens: 64,

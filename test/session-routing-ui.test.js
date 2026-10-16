@@ -10,8 +10,8 @@ const fs = require('node:fs');
 const path = require('node:path');
 const vm = require('node:vm');
 const html = fs.readFileSync(path.join(__dirname, '../public/index.html'), 'utf8');
-const source = [...html.matchAll(/<script\b[^>]*>([\s\S]*?)<\/script>/gi)].map(m => m[1]).join('\n');
-const script = new vm.Script(source, { filename: 'public/index.html:inline' });
+const source = fs.readFileSync(path.join(__dirname, '../public/js/app.js'), 'utf8');
+const script = new vm.Script(source, { filename: 'public/js/app.js' });
 
 // 两把真 Key 值只用于"绝不出现在界面/请求里"的反向断言。
 const SECRET_ONE = 'sk-secret-account-one-should-never-leak';
@@ -58,11 +58,22 @@ function fixture() {
       codex: [{ name: 'worker', alias: 'mixr-worker', provider: '', provider_name: '', enabled: true, model: '' }],
     },
     sessions: [
+      // 第二期 5.2.7 起 list() 给每条会话三层结构化状态(required/bound/actual)。
+      // 这里按新契约摆数据,而不是只给旧的平铺字段——三层显示正是在读它们。
       { key: 'sess-full-key-alpha0000000000000001', short: 'alpha001', app: 'claude', kind: 'header', label: '修复登录跳转',
-        provider: 'a1', model: 'claude-special', rule: 'r1', reqs: 3, inTok: 10, outTok: 5, lastUsed: 1700000000000, pinned: false, cooldown: false,
+        provider: 'a1', provider_name: 'Alpha', model: 'claude-special', rule: 'r1', reqs: 3, inTok: 10, outTok: 5, lastUsed: 1700000000000, pinned: false, cooldown: false,
+        required: { routing: structuredClone(SAMPLE_ROUTING), revision: 'sr-one', keys: 1, slots: 1 },
+        bound: { provider: 'a1', provider_name: 'Alpha', model: 'claude-special', rule: 'r1', pinned: false, source: 'auto' },
+        // 自动分配 + 最近实际也落在 Alpha:三层一致,不该出现"与当前绑定不同"
+        actual: { provider: 'a1', provider_name: 'Alpha', model: 'claude-special', rule: 'r1', slot: 'main', sticky: true, status: 200, in: 12, out: 30, ms: 810, ts: 1700000009000 },
+        actual_source: 'request', actual_text: 'Alpha',
         routing: structuredClone(SAMPLE_ROUTING), routing_revision: 'sr-one' },
       { key: 'sess-full-key-beta00000000000000002', short: 'beta002', app: 'codex', kind: 'metadata', label: '',
-        provider: 'o1', model: 'gpt-test', rule: '', reqs: 1, inTok: 1, outTok: 1, lastUsed: 1700000000001, pinned: true, cooldown: false,
+        provider: 'o1', provider_name: 'Beta', model: 'gpt-test', rule: '', reqs: 1, inTok: 1, outTok: 1, lastUsed: 1700000000001, pinned: true, cooldown: false,
+        required: { routing: { keys: {}, slots: {} }, revision: 'sr-empty', keys: 0, slots: 0 },
+        // 手动钉定:实际列此刻是「暂无」——服务端原样给的,界面必须照实显示,不能拿 o1 顶上
+        bound: { provider: 'o1', provider_name: 'Beta', model: 'gpt-test', rule: '', pinned: true, source: 'manual' },
+        actual: null, actual_source: 'none', actual_text: '暂无',
         routing: { keys: {}, slots: {} }, routing_revision: 'sr-empty' },
     ],
     cooldowns: [],
@@ -208,6 +219,86 @@ function surfaceText(h) {
   }
   return parts.join('\n');
 }
+// 按短 id 切出某条会话那一行的 HTML。会话页现在同时显示「当前绑定」和「最近实际请求」两列,
+// 不切行就没法说清某个渠道名到底出现在哪一列里(那正是这些断言要盯住的事)。
+function rowOf(h, short) {
+  const rows = h.get('sess-body').innerHTML.split('<tr data-session="').slice(1)
+    .map(chunk => '<tr data-session="' + chunk);
+  const row = rows.find(r => r.startsWith(`<tr data-session="${short}"`));
+  assert.ok(row, `会话列表里应当有 ${short} 这一行`);
+  return row;
+}
+
+test('三层分开读得到:当前绑定带来源标记,最近实际请求独立成一列,没有记录就是「暂无」', async () => {
+  const h = await harness();
+  h.run("view = 'sessions'; renderSessions()");
+  // 自动分配的会话:绑定列说 Alpha,来源标记是自动分配;实际列那条是真请求记下来的
+  const auto = rowOf(h, 'alpha001');
+  assert.match(auto, /class="badge auto">自动分配/, '自动粘性绑定要标出「自动分配」');
+  assert.match(auto, /class="actual-cell(?! diff)/, '实际与绑定一致时不该染 warn 色');
+  assert.match(auto, /Alpha/, '实际渠道名要出现在行里');
+  assert.match(auto, /200/, '实际状态码要显示');
+  assert.match(auto, /粘性/, 'actual.sticky 要显示');
+  assert.equal(/与当前绑定不同/.test(auto), false, '两边同渠道不能说成不同');
+
+  // 手动钉定但没有实际记录的会话:实际列只能是「暂无」
+  const manual = rowOf(h, 'beta002');
+  assert.match(manual, /class="badge pin">手动钉定/, '钉定要标出「手动钉定」,不能和自动分配长得一样');
+  assert.match(manual, /<span class="sub">暂无<\/span>/, '没有实际请求记录时必须显示「暂无」');
+  assert.match(manual, /<option value="o1" selected>Beta/, '「暂无」说归说,绑定那份仍要照常可读可改');
+  // 硬要求:不许拿绑定值冒充实际落点——「暂无」那一格里不能出现绑定渠道名
+  const actualCell = manual.match(/<td>(<span class="actual-cell[\s\S]*?)<\/td>/)[1];
+  assert.equal(actualCell.includes('Beta'), false, '不能拿绑定渠道冒充最近实际落点');
+
+  // 统计条把「实际 ≠ 绑定」单独数出来,而不是揉进"活跃对话"里
+  assert.match(h.get('sess-chips').innerHTML, /实际 ≠ 绑定<b>0<\/b>/, '两边一致的会话不计入不一致');
+});
+
+test('最近实际与当前绑定不同要显式标出:钉的渠道挂了、请求回退到别处是这一页的核心信息', async () => {
+  const data = fixture();
+  // 钉定 Alpha,最近一次真打的却是 Beta(failover 落到了池里的另一家)
+  data.sessions[1].actual = { provider: 'a1', provider_name: 'Alpha', model: 'gpt-test', rule: '', slot: '', sticky: false, status: 502, in: 0, out: 0, ms: 120, ts: 1700000009500 };
+  data.sessions[1].actual_source = 'request';
+  data.sessions[1].actual_text = 'Alpha';
+  const h = await harness(data);
+  h.run("view = 'sessions'; renderSessions()");
+  const row = rowOf(h, 'beta002');
+  // 两个渠道名都要读得出来:绑定列是 Beta,实际列是 Alpha
+  assert.match(row, /<option value="o1" selected>Beta/, '当前绑定仍是 Beta');
+  const actualCell = row.match(/<td>(<span class="actual-cell[\s\S]*?)<\/td>/)[1];
+  assert.match(actualCell, /Alpha/, '实际落点要显示 Alpha');
+  assert.match(actualCell, /class="actual-cell diff"/, '不一致要染上 warn 色的类');
+  assert.match(actualCell, /与当前绑定不同/, '要有一句人话点明不一致');
+  assert.match(actualCell, /502/, '失败状态码也要照实显示');
+  assert.match(h.get('sess-chips').innerHTML, /实际 ≠ 绑定<b>1<\/b>/, '统计条要数得出来');
+});
+
+test('绑定来源三种取值分别显示手动钉定 / 自动分配 / 未绑定', async () => {
+  const data = fixture();
+  // 三条会话各占一种来源:手动(已钉 a1)、自动(pinned=false 但有落点)、未绑定(没有落点)
+  data.sessions = [
+    { ...data.sessions[0], short: 's-manual', key: 'sess-manual', pinned: true, bound: { provider: 'a1', provider_name: 'Alpha', model: 'claude-special', rule: 'r1', pinned: true, source: 'manual' }, actual: null, actual_source: 'none', actual_text: '暂无' },
+    { ...data.sessions[0], short: 's-auto', key: 'sess-auto', pinned: false, bound: { provider: 'a1', provider_name: 'Alpha', model: 'claude-special', rule: 'r1', pinned: false, source: 'auto' } },
+    { ...data.sessions[0], short: 's-none', key: 'sess-none', pinned: false, provider: '', bound: { provider: '', provider_name: '', model: '', rule: '', pinned: false, source: 'none' }, actual: null, actual_source: 'none', actual_text: '暂无' },
+  ];
+  const h = await harness(data);
+  h.run("view = 'sessions'; renderSessions()");
+  assert.match(rowOf(h, 's-manual'), /class="badge pin">手动钉定/);
+  assert.match(rowOf(h, 's-auto'), /class="badge auto">自动分配/);
+  assert.match(rowOf(h, 's-none'), /class="badge off">未绑定/);
+  assert.match(rowOf(h, 's-none'), /<option value="" selected>\(未绑定\)/, '未绑定时下拉要停在未绑定那一项');
+  // 没有落点就谈不上来源,不能因为历史 pinned 就报成手动钉定
+  assert.equal(/手动钉定/.test(rowOf(h, 's-none')), false);
+
+  // 旧快照(没有 bound/source,只有平铺的 provider/pinned)按同一口径推,不显示成未绑定
+  const legacy = fixture();
+  legacy.sessions = legacy.sessions.map(s => { const { bound, required, actual, actual_source, actual_text, provider_name, ...rest } = s; return rest; });
+  const l = await harness(legacy);
+  l.run("view = 'sessions'; renderSessions()");
+  assert.match(rowOf(l, 'beta002'), /class="badge pin">手动钉定/, '旧快照里 pinned=true 仍要读成手动钉定');
+  assert.match(rowOf(l, 'alpha001'), /class="badge auto">自动分配/);
+  assert.equal(/class="badge pin"/.test(rowOf(l, 'alpha001')), false);
+});
 
 test('会话页每行可打开配置弹窗:显示完整会话 id 与对话名称,Key 只给标签和 id', async () => {
   const h = await harness();

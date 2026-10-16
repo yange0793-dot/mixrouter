@@ -15,11 +15,16 @@ private let ID = (reload: NSToolbarItem.Identifier("reload"),
                   restart: NSToolbarItem.Identifier("restart"),
                   logs: NSToolbarItem.Identifier("logs"))
 
-/// 仓库根:构建时烘进 Info.plist;运行时可用 MIXROUTER_REPO 覆盖(仓库挪了不必重编)。
+/// 仓库根:运行时 MIXROUTER_REPO > 构建时烘进 Info.plist > 按约定目录逐个探测。
+/// **兜底不写死单个路径**:正常情况走第二条(构建脚本已把仓库根写进 Info.plist),
+/// 兜底只在 Info.plist 缺失或被搬走时触发。原先写死 `~/Documents/zcode/mixrouter`,
+/// 而仓库改名成 mixrouter-src 之后那个路径就不存在了 —— 于是外壳只会报"找不到 mixctl",
+/// 却看不出是路径过时。改成探测候选目录并**要求 mixctl 真的可执行**,过时路径会自然落空。
 func repoRoot() -> String {
     if let e = ProcessInfo.processInfo.environment["MIXROUTER_REPO"], !e.isEmpty { return e }
     if let p = Bundle.main.object(forInfoDictionaryKey: "MixrouterRepoRoot") as? String, !p.isEmpty { return p }
-    return NSHomeDirectory() + "/Documents/zcode/mixrouter"
+    let candidates = ["mixrouter-src", "mixrouter"].map { NSHomeDirectory() + "/Documents/zcode/" + $0 }
+    return candidates.first { FileManager.default.isExecutableFile(atPath: $0 + "/mixctl") } ?? candidates[0]
 }
 
 /// node 不在 GUI 进程的 PATH 里(Finder 启动只有 /usr/bin:/bin…),按 launchd-run.sh 的路子自己找。

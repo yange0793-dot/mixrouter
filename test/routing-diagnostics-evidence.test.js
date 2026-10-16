@@ -250,13 +250,13 @@ test('路由诊断:固定快照与真实转发的直接对照', async t => {
     mod._state.sessions.set('cc:cooldown', binding('b', { pinned: true }));
     await compare({ expected: 'a', session: 'cc:cooldown' });
   });
-  await t.test('钉定分支只查启用与冷却,不替真实路径额外加熔断筛选', async () => {
+  await t.test('钉定渠道开路时预览与发送都回到可用成员', async () => {
     reset({ pool: members('a', 'c') });
     const release = mod.health.acquire('b');
     release('failure', 'fixture failure', 503);
     assert.equal(mod.health.eligible('b'), false);
     mod._state.sessions.set('cc:breaker', binding('b', { pinned: true, model: 'b-out' }));
-    await compare({ expected: 'b', source: 'pinned', session: 'cc:breaker' });
+    await compare({ expected: 'a', session: 'cc:breaker' });
   });
   await t.test('槽位请求不被会话钉定劫持', async () => {
     reset();
@@ -270,10 +270,17 @@ test('路由诊断:固定快照与真实转发的直接对照', async t => {
     mod._state.sessions.set('cc:content-pin', binding('b', { pinned: true }));
     await compare({ expected: 'a', source: 'content', session: 'cc:content-pin', text: 'route-needle' });
   });
-  await t.test('已过 TTL 的绑定不会被当作粘性,原表在预览后保留', async () => {
+  await t.test('已过 TTL 的**自动**绑定不会被当作粘性,原表在预览后保留', async () => {
     reset();
-    mod._state.sessions.set('cc:expired', binding('b', { pinned: true, lastUsed: Date.now() - 120000 }));
+    mod._state.sessions.set('cc:expired', binding('b', { lastUsed: Date.now() - 120000 }));
     await compare({ expected: 'a', session: 'cc:expired' });
+  });
+  await t.test('已过 TTL 的**手动钉定**不再被 TTL 回收,预览与实跑都继续粘它', async () => {
+    // 手动配置(钉定/Key 槽位覆盖)不是自动记录:闲置再久也不能被静默丢掉。
+    // 预览侧与实跑侧共用 session-config 的 explicitConfig,两处口径必须一致。
+    reset();
+    mod._state.sessions.set('cc:pinned-stale', binding('b', { pinned: true, model: 'b-out', lastUsed: Date.now() - 120000 }));
+    await compare({ expected: 'b', source: 'pinned', session: 'cc:pinned-stale' });
   });
   await t.test('least_used 计数先在快照里应用 TTL', async () => {
     reset({ strategy: 'least_used', pool: members('b', 'a') });

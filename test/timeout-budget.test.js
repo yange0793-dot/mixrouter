@@ -64,7 +64,13 @@ const server = http.createServer((req, res) => {
     if (mode === 'commitThenSlow') {
       res.writeHead(200, { 'content-type': 'text/event-stream' });
       res.write('data: 前半段\n\n'); // 这一下就把客户端那条响应提交了
-      const t = setTimeout(() => { try { res.write('data: 后半段\n\n'); res.end(); } catch {} }, 500);
+      const t = setTimeout(() => {
+        try {
+          res.write('data: 后半段\n\n');
+          res.write('event: message_stop\ndata: {"type":"message_stop"}\n\n');
+          res.end();
+        } catch {}
+      }, 500);
       res.on('close', () => clearTimeout(t));
       return;
     }

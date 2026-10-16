@@ -132,7 +132,7 @@ test('converted Chat HTTP failures retry within the shared budget and log actual
   assert.equal(response.status, 500);
   const logs = JSON.parse((await request(ui, 'GET', '/api/logs?model=converted-model')).body).logs;
   const health = JSON.parse((await request(ui, 'GET', '/api/health')).body);
-  assert.equal(attempts, 1 + health.settings.conversion_retries);
+  assert.equal(attempts, Math.min(1 + health.settings.conversion_retries, health.settings.failure_threshold));
   assert.equal(logs[0].attempts, attempts);
   assert.match(logs[0].err, /persistent fixture failure/);
 });

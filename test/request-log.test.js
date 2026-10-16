@@ -10,6 +10,7 @@ const {
   createRequestLog, LOG_FIELDS, LOG_FIELD_SET, normalizeLimit, scrubText, parseSince,
   MAX_DEPTH, MAX_KEYS,
 } = require('../lib/observability/request-log');
+const { proxySource } = require('./proxy-sources.js');
 
 const tmpDir = () => fs.mkdtempSync(path.join(os.tmpdir(), 'mixr-obs-'));
 const readAll = file => fs.readFileSync(file, 'utf8');
@@ -92,6 +93,12 @@ test('白名单逐字段证明:prompt/messages/headers/api_key/token/body/system
 //      entry(key,...) 是同名无关形参。
 //   B. entry 对象字面量的键 —— 它支撑了那些建好之后不再被赋值的字段
 //      (app/ts/rule/session/model_in/kind/pool/strategy/stream/session_kind)。
+//
+// ⚠ 第二期把代理编排拆成了 lib/http/proxy.js + lib/proxy/*.js:字面量构造点搬到了
+// lib/http/proxy.js,而 entry.<f> 的写入点分散在六个新文件与主入口的终态注入里。
+// 只扫 mixrouter.js 会立刻以"找不到 entry 对象字面量"报红,而且**扫不全会静默放过**
+// 从新文件里新挂上去的字段(白名单漏字段 = 字段被 pick() 静默丢弃)。
+// 文件清单已抽到 test/proxy-sources.js,与 test/log-wiring.test.js 共用同一份。
 function literalKeys(source) {
   const at = source.indexOf('const entry = {');
   assert.ok(at > 0, '找不到 entry 对象字面量');
@@ -105,8 +112,8 @@ function literalKeys(source) {
   return [...body.matchAll(/([A-Za-z_][A-Za-z0-9_]*)\s*:/g)].map(m => m[1]);
 }
 
-test('白名单与 mixrouter.js 的 entry 字段实际集合双向相等', () => {
-  const source = fs.readFileSync(path.resolve(__dirname, '../mixrouter.js'), 'utf8');
+test('白名单与代理源码的 entry 字段实际集合双向相等', () => {
+  const source = proxySource();
   const assigned = new Set();
   // = / ||= / += 三种赋值;=(?!=) 排除 ==
   for (const m of source.matchAll(/\bentry\.([A-Za-z_][A-Za-z0-9_]*)\s*(?:\|\|=|\+=|=(?!=))/g)) assigned.add(m[1]);

@@ -582,6 +582,7 @@ test('上游 5xx 的原因必须落进请求日志,不能只留一个光秃秃�
   const saved = JSON.parse(fs.readFileSync(path.join(TMP, 'routes.json'), 'utf8'));
   mode = 'upstream500';
   try {
+    mod._state.resetHealth();
     await rawRequest(uiPort, 'PUT', '/api/routes', { body: { rules: [{ id: 'r500', match: 'claude-conv', provider: 'pconv', model: 'claude-conv' }], default: {} } });
     const r = await rawRequest(proxyPort, 'POST', '/v1/messages', {
       body: { model: 'claude-conv', max_tokens: 8, messages: [{ role: 'user', content: 'hi' }] },
@@ -594,6 +595,7 @@ test('上游 5xx 的原因必须落进请求日志,不能只留一个光秃秃�
     assert.match(log.err, /trace_id=zzz/, '上游的追踪号也要留着');
   } finally {
     mode = 'json';
+    mod._state.resetHealth();
     await rawRequest(uiPort, 'PUT', '/api/routes', { body: saved });
   }
 });

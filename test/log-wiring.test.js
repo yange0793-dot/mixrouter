@@ -16,6 +16,7 @@ const os = require('node:os');
 const path = require('node:path');
 
 const { createMockUpstream } = require('./mock-upstream.js');
+const { proxySource, PROXY_SOURCES } = require('./proxy-sources.js');
 
 const TMP = fs.mkdtempSync(path.join(os.tmpdir(), 'mixr-logwiring-'));
 process.env.MIXR_DATA_DIR = TMP;
@@ -245,6 +246,15 @@ function literalKeys(code, openIdx) {
   }
   return keys;
 }
+// 第二期把 `const entry = {` 的构造点从 mixrouter.js 搬到了 lib/http/proxy.js(代理入口编排),
+// 字段写入点则分散在 lib/proxy/*.js 与主入口的终态注入里。源码级抽取必须跟着走 —— 否则
+// 锚点失效会让这两条用例既测不到越界字段、也测不到死字段,却看起来"通过/失败得很合理"。
+//
+// 文件清单已抽到 test/proxy-sources.js(与 test/request-log.test.js 共用同一份)——
+// 两份手写清单会分叉,而漏掉一个参与 entry 生命周期的文件就是最坏的假绿。
+function entrySource() {
+  return proxySource();
+}
 function entryWriteFields(src) {
   const code = stripComments(src);
   const sites = new Map();
@@ -257,20 +267,48 @@ function entryWriteFields(src) {
   return sites;
 }
 
-test('源码级:mixrouter.js 写出的日志字段全部在 LOG_FIELDS 内(白名单外会被静默丢弃)', () => {
-  const src = fs.readFileSync(path.join(__dirname, '..', 'mixrouter.js'), 'utf8');
+test('源码级:代理写出的日志字段全部在 LOG_FIELDS 内(白名单外会被静默丢弃)', () => {
+  const src = entrySource();
   const sites = entryWriteFields(src);
   assert.ok(sites.size >= 20, `抽取器只抽到 ${sites.size} 个字段,锚点可能失效`);
   const extra = [...sites.keys()].filter(f => !LOG_FIELDS.includes(f));
   assert.deepStrictEqual(extra, [],
-    `mixrouter.js 写了白名单外的日志字段,它们会被 pick() 静默丢弃(响应与磁盘都看不见):\n` +
+    `代理写了白名单外的日志字段,它们会被 pick() 静默丢弃(响应与磁盘都看不见):\n` +
     extra.map(f => `  ${f}  ← ${sites.get(f).join(', ')}`).join('\n'));
 });
 
 test('源码级:白名单里的每个字段都确有写入点(死字段会让下游恒 undefined)', () => {
-  const src = fs.readFileSync(path.join(__dirname, '..', 'mixrouter.js'), 'utf8');
+  const src = entrySource();
   const unused = LOG_FIELDS.filter(f => !entryWriteFields(src).has(f));
-  assert.deepStrictEqual(unused, [], `白名单里这些字段在 mixrouter.js 里没有任何写入点:${unused.join(', ')}`);
+  assert.deepStrictEqual(unused, [], `白名单里这些字段在代理源码里没有任何写入点:${unused.join(', ')}`);
+});
+
+// 清单漏文件的守卫。上面两条用例只扫 PROXY_SOURCES 里列出的文件,所以**一个参与 entry
+// 生命周期、却没被列进清单的文件,它写出的字段既测不到越界也测不到死字段,而用例照样全绿**
+// —— 这是最坏的一种假绿。实测漏过一个:lib/wire-anthropic-translator.js 从 ctx 解构 entry
+// 后直接写 entry.err/err_class/status 再 finishEntry(),原先不在任何清单里。
+// 这里按特征(path.join(__dirname,'..') 之外,凡出现 ctx 解构 entry / ctx.entry / finishEntry)
+// 反查全仓,要求它们**全部**已在清单内;新增写入点忘了登记会在这里报红,而不是静默漏掉。
+test('源码级:参与 entry 生命周期的文件都已列进 PROXY_SOURCES(漏文件=静默漏字段)', () => {
+  const root = path.join(__dirname, '..');
+  const listed = new Set(PROXY_SOURCES.map(rel => path.resolve(root, rel)));
+  const walk = dir => fs.readdirSync(path.join(root, dir), { withFileTypes: true }).flatMap(entry => {
+    const rel = path.join(dir, entry.name);
+    if (entry.isDirectory()) return walk(rel);
+    return entry.isFile() && entry.name.endsWith('.js') ? [rel] : [];
+  });
+  // 判据:从 ctx 拿到 entry,或显式写 ctx.entry,或调用 finishEntry —— 三者只认**去注释后**的代码,
+  // 免得被注释里的举例(如 err-text.js 顶部的说明)误报。
+  const participates = rel => {
+    const code = stripComments(fs.readFileSync(path.join(root, rel), 'utf8'));
+    return /\}\s*=\s*ctx\b/.test(code) && /\bentry\b/.test(code)
+      || /\bctx\.entry\b/.test(code)
+      || /\bfinishEntry\s*\(/.test(code);
+  };
+  const missing = ['mixrouter.js', ...walk('lib')].filter(rel => participates(rel) && !listed.has(path.resolve(root, rel)));
+  assert.deepStrictEqual(missing, [],
+    `这些文件参与 entry 生命周期却没列进 PROXY_SOURCES,它们写的日志字段会被源码级用例静默漏掉:\n` +
+    missing.map(f => `  ${f}`).join('\n') + `\n(若确认与请求日志无关,请在该文件或 test/proxy-sources.js 里写明理由)`);
 });
 
 

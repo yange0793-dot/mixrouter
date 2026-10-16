@@ -75,7 +75,9 @@ test('preview API 返回 explainRoute 本体,含首选来源和默认 kind', asy
 });
 
 test('preview API 注入真实 sessionSnapshot,不剪枝、不 touch、不写盘、不发上游', async () => {
-  const stale = Object.freeze({ providerId: 'a', lastUsed: 0, pinned: true });
+  // 夹具的"过期"必须用**自动绑定**(没有 routing、没有 pinned)来表示:
+  // 手动配置(钉定/Key 槽位覆盖)从第二期起不再被 TTL 回收,用 pinned 造过期夹具会变成"它本来就该留下"。
+  const stale = Object.freeze({ providerId: 'a', lastUsed: 0 });
   const live = Object.freeze({ providerId: 'outside', lastUsed: Date.now(), pinned: true, model: 'pinned-model', reqs: 7 });
   mod._state.sessions = new Map([['cc:stale', stale], ['cc:full-key', live]]);
   mod._state.cooldowns = { a: 0 };

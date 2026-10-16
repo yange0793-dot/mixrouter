@@ -4,7 +4,7 @@ const assert = require('node:assert/strict');
 const { EventEmitter } = require('node:events');
 const { PassThrough } = require('node:stream');
 const { performance } = require('node:perf_hooks');
-const { bufferText, headTailUsage } = require('../lib/upstream/collect');
+const { bufferText, headTailUsage } = require('../lib/upstream-collect');
 // npm test 的隔离入口先重定向 HOME/配置/日志；只 require，不启动服务。
 const { extractUsageFor } = require('../mixrouter');
 

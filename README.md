@@ -26,6 +26,13 @@
   会话列表可手动改绑，路由编辑器支持渠道池、策略、优先级和匹配条件，请求日志支持多条件筛选。
   支持键盘操作和窄屏布局；连接中断会明确显示离线，路由草稿不会被后台轮询覆盖。
 
+四份分档文档：**[快速开始](docs/quick-start.md)**（在哪里改什么——起服务、加渠道、配路由、
+接客户端、跑测试）、**[路由与会话](docs/routing-and-sessions.md)**（匹配顺序、槽位、池策略、
+会话级 Key/槽位覆盖、协议互转、压缩分流）、**[故障排查](docs/troubleshooting.md)**（按症状查：
+503 分型、僵尸引用、冷却熔断、Key 失效、粘性异常、日志在哪）、
+**[升级与回退](docs/upgrade-and-rollback.md)**（三条路径、安装脚本、制品校验、回退边界——
+**当前持久格式没有版本闸门，回退需人工核对兼容性**）。下面的章节是这几份文档的完整原理与实测证据。
+
 ```
 ~/mixrouter/
 ├── mixrouter.js              # 启动与共享状态编排、代理转发接线
@@ -49,7 +56,7 @@
 │   ├── routing/  session/  wire-*.js
 │   └── ...
 ├── test/                     # node --test 套件:纯函数单测 + 切换夹具 + 代理/会话/翻译全链路集成
-├── docs/                     # 开发文档(离线运行与验收）+ changes/ 改动记录
+├── docs/                     # 开发文档(快速开始 / 路由与会话 / 故障排查 / 升级回退 / 离线运行与验收）+ changes/ 改动记录
 └── .github/workflows/        # CI(Node 18/22/24 矩阵)与 tag 发版(测试不过不发版)
 ```
 
@@ -87,7 +94,8 @@ npm start                     # 或 ./mixctl start(后台常驻 + .run/mixrouter
 其余命令的参数格式如下,尖括号里的内容要换成实际值,方括号表示可选:
 
 ```text
-./mixctl explain <claude|codex> <model> [--kind <kind>] [--session <完整会话键>] [--json]
+./mixctl explain <claude|codex> <model> [--kind <kind>] [--session <cc:…|cx:…|fp:…|cxf:…>] [--ua <s>] [--body <文本>] [--json]
+./mixctl explain <model> [codex]                                            (app 缺省 claude)
 ./mixctl explain --input <file|-> [--json]
 ./mixctl split <主渠道ID> <主模型> <子代理渠道ID> <子代理模型> [--apply]
 ./mixctl split subagent <渠道ID> <模型> [--apply]
@@ -534,7 +542,8 @@ KEY=cc:1f2e3d4c-5a6b-7c8d-9e0f-112233445566
 
 失败转移与冷却之外,代理对每个渠道再维护一层**熔断器**(参考 cc-switch 的 circuit breaker):
 
-- **三段超时**,分别独立配置(默认都是 600 秒,与旧版单一超时一致):
+- **三段超时**,分别独立配置(默认值见下方「环境变量」一节;与旧版单一超时不同,
+  三段现在默认不是一个数):
   `MIXR_FIRST_HEADER_TIMEOUT_MS` — 从发请求到收到响应头;超时即视为渠道故障,换下一个。
   `MIXR_STREAM_IDLE_TIMEOUT_MS` — 流式响应两次数据之间的最大间隔;上游发完头就装死时掐断,
   客户端不再无限干等。
