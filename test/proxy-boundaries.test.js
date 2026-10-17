@@ -93,9 +93,9 @@ test('请求上下文:预算是「总预算 + 按体积放宽」,上限是候选
   // 每 4 字节 ≈ 1 token,每 token 放 2ms,封顶 10 分钟
   assert.equal(ctx.deadlineMs, 1000 + Math.min(600000, Math.ceil(4000 / 4) * 2));
   assert.equal(ctx.deadlineAt, 1000 + ctx.deadlineMs);
-  // MA=3/CR=3 → 3+3+1;这是实测上界,不是两个旋钮相乘(乘出来是 12)
-  assert.equal(ctx.maxUpstreamCalls, 7);
-  assert.match(ctx.capWhy, /候选渠道最多 3 \+ 换 key 重试 3 \+ 带图改写重打 1/);
+  // MA=3/CR=3 → 3+3;这是实测上界,不是两个旋钮相乘(乘出来是 12)
+  assert.equal(ctx.maxUpstreamCalls, 6);
+  assert.match(ctx.capWhy, /候选渠道最多 3 \+ 换 key 重试 3\)/);
   // 体积放大封顶:1MB 体不能让预算无限涨
   const big = fakeContextDeps({ rawLen: 64 * 1024 * 1024 });
   assert.equal(createRequestContext(big.deps).deadlineMs, 1000 + 600000);

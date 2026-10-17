@@ -44,8 +44,7 @@ npm run smoke                      # 等价于 node scripts/smoke-offline.js;退
 4. **`HOME` 指向临时目录**。这一层比逐个覆盖环境变量更稳:任何**没被显式覆盖**的落点
    (含将来新加的)也自动落在临时目录里,不会摸到真实的 `~/.claude`。
 5. **`MIXR_DATA_DIR` 指向临时目录**,providers / routes / slots / sessions / logs 全在那一份。
-6. **`MIXR_VISION_HELPER` 指向一个故意不存在的路径**,`MIXR_UPSTREAM_PROXY` 显式置空
-   (而不是依赖调用方 shell 里没有)。
+6. **`MIXR_UPSTREAM_PROXY` 显式置空**(而不是依赖调用方 shell 里没有)。
 
 **不监视真实 HOME**。脚本不去 stat 真实的 `~/.claude` / `~/.codex` / `~/.zcode`,也不拿仓库根
 `providers.json` 之类的 mtime 去推断"我有没有污染":那些都是运行中本来就会被改写的文件,
@@ -100,7 +99,6 @@ MIXR_DATA_DIR=/tmp/mixr-run \
 MIXR_CLAUDE_SETTINGS=/tmp/mixr-run/claude/settings.json \
 MIXR_CODEX_CONFIG=/tmp/mixr-run/codex/config.toml \
 MIXR_ZCODE_CONFIG=/tmp/mixr-run/zcode/config.json \
-MIXR_IMAGE_INBOX=/tmp/mixr-run/vision-inbox \
 MIXROUTER_PORT=0 MIXUI_PORT=0 \
 node mixrouter.js
 ```
@@ -139,32 +137,9 @@ node mixrouter.js
 | 组件 | 边界 | 缺了会怎样 |
 | --- | --- | --- |
 | `scripts/import-ccswitch.js` | 需要系统 `sqlite3` 命令(不在 Node 里,也不在 `package.json` 里) | 导入命令直接失败;核心服务不受影响。**未验证**:仓库里没有 cc-switch 库的样本,没在干净环境实跑过 |
-| `MIXR_VISION_HELPER`(`~/.claude/bin/grok-vision`) | 识图中继只有在上游**真的拒了带图请求**时才会用到它。值是一个**可执行工具的文件路径**(不是任意 shell 片段),支持 `~/` 前缀 | 指路文本降级成「本机未配置可执行的识图工具,请使用当前环境的图像读取能力」,不报错、不影响启动 |
 | `~/Library/LaunchAgents/*.mixrouter.plist` | 开机常驻,纯可选外壳,仅 macOS。plist 内容见 README「常驻(可选,launchd)」 | `mixctl start` 退回自己 `spawn` 一个后台进程,功能一样,只是没有开机自启与崩溃拉起 |
 | `app/MixrouterApp.swift` + `scripts/build-app.sh` | 桌面窗口,纯可选外壳。需要 macOS + CommandLineTools 里的 `swiftc`、`codesign`、`plutil` | 用浏览器开 `http://127.0.0.1:8788` 即可,功能一样 |
 | `MIXR_UPSTREAM_PROXY` | 出站 CONNECT 隧道,只在"端口式代理"的网络里需要 | 直连。注意 `lib/upstream-proxy.js` 只支持 `http://` 的 CONNECT;环回地址永不隧道 |
-
-### 识图中继的边界(`lib/image-relay.js`)
-
-它只在**上游以 4xx/5xx 拒了这次带图请求之后**才出手(图片默认原样透传,因为 chat 桥其实认图);
-出手时把 base64 图片落盘、原位换成一段指路文本,然后重打一次。具体行为:
-
-- **落盘**:`MIXR_IMAGE_INBOX` 指向的目录按 `0700` 创建,图片文件 `0600`;文件名是图片内容的
-  sha1 前 16 位 + 扩展名,所以同一张图(Claude Code 每轮重发全部历史)只写一次盘。
-- **清理**:只在改写时顺带做(每 10 分钟最多一次),保留 3 天;**只删匹配"16 位十六进制 +
-  已知图片扩展名"的普通文件**,先 `lstat` 确认真是普通文件——目录里的其它东西、以及符号链接
-  都不碰(不追链接去删链接指向的目标)。
-- **落盘失败**(目录只读、目标是目录等)保留原图不替换,让调用方继续正常失败转移;
-  不会抛出把请求挂住。
-- **`MIXR_VISION_HELPER` 只影响文本措辞**:确认是可执行文件才给「可运行: '<路径>' '<图片>'」
-  这样的调用指令;否则给"未配置"的说法。两种情况都不影响启动。
-- **URL 型图片**只作为 JSON 字符串引用,不拼进任何可执行指令——URL 是不可信数据。
-
-回归边界:`test/image-relay.test.js`(12 项)覆盖的就是上面这些——无 `HOME` 也能 require、
-`count` 只读地遍历消息与 `tool_result`、深嵌套与自引用数组不死循环、按内容去重与 `0600` 权限、
-可执行工具才给调用指令(路径带空格/引号安全引用、`~/` 展开、相对路径按服务目录解析)、
-非可执行与缺失工具都不杜撰命令、URL 只作数据、清理只删自己的过期普通文件(保留其它文件、
-目录与符号链接)、落盘目标是链接时保留原图、`INBOX` 不可用不抛异常且原图块不丢。
 
 **CI 跑在 Linux 上**(`.github/workflows/ci.yml`,`ubuntu-latest`,Node 18/22/24 矩阵),
 先 `npm test` 再 `npm run smoke`,不跑任何 macOS 外壳脚本——也就是说外壳的跨平台性没有被 CI
@@ -182,8 +157,7 @@ npm run smoke            # → node scripts/smoke-offline.js
 
 1. **整份环境重定向到一次性临时目录**:`HOME`、`USERPROFILE`、`XDG_CONFIG_HOME`、
    `TMPDIR`/`TMP`/`TEMP`、`MIXR_DATA_DIR`、三个客户端配置路径(`MIXR_CLAUDE_SETTINGS` /
-   `MIXR_CODEX_CONFIG` / `MIXR_ZCODE_CONFIG`)、`MIXR_IMAGE_INBOX`,以及 `MIXR_VISION_HELPER`
-   (指向一个不存在的路径)。调用方环境里所有 `MIXR_` / `MIXROUTER_` / `MIXUI_` 前缀的变量
+   `MIXR_CODEX_CONFIG` / `MIXR_ZCODE_CONFIG`)。调用方环境里所有 `MIXR_` / `MIXROUTER_` / `MIXUI_` 前缀的变量
    **整个过滤掉**,不继承现役路由旋钮;`MIXROUTER_PORT` / `MIXUI_PORT` 显式设成 `'0'`,
    `MIXR_UPSTREAM_PROXY` 显式置空。跑完把整个临时根目录删掉。
    > 注意 `MIXROUTER_PORT='0'` 在这套环境里的实际效果:见 §2,`ROUTER_URL` 与

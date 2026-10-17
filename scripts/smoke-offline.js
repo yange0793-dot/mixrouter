@@ -245,8 +245,6 @@ function childEnv(ports, dirs) {
     MIXR_CLAUDE_SETTINGS: path.join(dirs.home, '.claude', 'settings.json'),
     MIXR_CODEX_CONFIG: path.join(dirs.home, '.codex', 'config.toml'),
     MIXR_ZCODE_CONFIG: path.join(dirs.home, '.zcode', 'v2', 'config.json'),
-    MIXR_IMAGE_INBOX: path.join(dirs.home, '.claude', 'vision-inbox'),
-    MIXR_VISION_HELPER: path.join(dirs.home, '.claude', 'bin', 'grok-vision'), // 故意不存在
     MIXR_UPSTREAM_PROXY: '',                           // 明确的空值:不回落到调用方 shell 的隧道
     MIXR_SESSION_LABEL: '0',
     MIXROUTER_PORT: String(ports.proxy),

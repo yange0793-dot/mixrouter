@@ -28,16 +28,15 @@ test('测试入口:按当前 Node 能力选 flag,18 不传 --test-timeout', () =
     ['--test', '--test-timeout=30000', 'a.test.js', 'b.test.js']);
 });
 
-test('测试入口:隔离 HOME/数据/客户端/图片与 tmp,不继承现役路由旋钮', t => {
+test('测试入口:隔离 HOME/数据/客户端与 tmp,不继承现役路由旋钮', t => {
   const root = fixture(t);
   const parent = { PATH: '/bin', HOME: '/real-home', MIXR_DATA_DIR: '/real-data',
-    MIXR_IMAGE_INBOX: '/real-images', MIXR_SESSION_LABEL: '0', MIXROUTER_ALT_PORTS: '8787',
     MIXROUTER_PORT: '8787', MIXUI_PORT: '8788', NODE_OPTIONS: '--trace-warnings', NODE_TEST_CONTEXT: 'child-v8' };
   const saved = { ...parent };
   const env = testEnv(parent, root);
   assert.deepEqual(parent, saved);
   for (const key of ['HOME', 'USERPROFILE', 'XDG_CONFIG_HOME', 'TMPDIR', 'TMP', 'TEMP',
-    'MIXR_DATA_DIR', 'MIXR_IMAGE_INBOX', 'MIXR_VISION_HELPER',
+    'MIXR_DATA_DIR',
     'MIXR_CLAUDE_SETTINGS', 'MIXR_CODEX_CONFIG', 'MIXR_ZCODE_CONFIG']) {
     assert.ok(env[key].startsWith(root + path.sep), `${key} 未隔离`);
   }

@@ -558,7 +558,6 @@ const ISOLATED_ENV = {
   MIXR_CLAUDE_SETTINGS: 'claude/settings.json',
   MIXR_CODEX_CONFIG: 'codex/config.toml',
   MIXR_ZCODE_CONFIG: 'zcode/v2/config.json',
-  MIXR_IMAGE_INBOX: 'vision-inbox',
 };
 function fixture(t) {
   const TMP = fs.mkdtempSync(path.join(os.tmpdir(), 'mixr-mod-'));

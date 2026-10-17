@@ -58,7 +58,7 @@ test('路由诊断:固定快照与真实转发的直接对照', async t => {
   const env = testEnv(process.env, tmp);
   for (const key of Object.keys(process.env)) if (/^(MIXR_|MIXROUTER_|MIXUI_)/.test(key)) delete process.env[key];
   Object.assign(process.env, env, { MIXR_SESSION_TTL_MIN: '1', MIXR_SESSION_MAX: '3',
-    MIXR_IMAGE_RELAY: 'off', MIXR_SESSION_LABEL: '0', MIXR_BREAKER_FAILURE_THRESHOLD: '1' });
+    MIXR_SESSION_LABEL: '0', MIXR_BREAKER_FAILURE_THRESHOLD: '1' });
   for (const dir of ['home', 'data', 'data/logs', 'tmp']) fs.mkdirSync(path.join(tmp, dir), { recursive: true });
   fs.writeFileSync(path.join(tmp, 'data', 'sessions.json'), '{"version":1,"bindings":{}}\n');
   const mod = require('../mixrouter');

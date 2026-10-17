@@ -19,7 +19,6 @@ process.env.MIXR_DATA_DIR = TMP_DIR;
 process.env.MIXR_CLAUDE_SETTINGS = path.join(TMP_DIR, 'claude', 'settings.json');
 process.env.MIXR_CODEX_CONFIG = path.join(TMP_DIR, 'codex', 'config.toml');
 process.env.MIXR_ZCODE_CONFIG = path.join(TMP_DIR, 'zcode', 'config.json');
-process.env.MIXR_IMAGE_INBOX = path.join(TMP_DIR, 'img');
 test.after(() => { try { fs.rmSync(TMP_DIR, { recursive: true, force: true }); } catch {} });
 
 const { createExplainer, sanitizeProvider, describeStrategy, PREVIEW_LIMITS, SAFE_PROVIDER_FIELDS } =

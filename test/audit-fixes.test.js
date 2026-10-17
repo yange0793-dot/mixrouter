@@ -299,48 +299,12 @@ test('P2-3 同渠道重试要计入 attempts:日志反映真实上游调用数',
   }
 });
 
-test('P2-3 一次请求的上游调用上限按实测上界给出,且不误杀带图改写重打', async () => {
+test('P2-3 一次请求的上游调用上限按实测上界给出', async () => {
   const h = JSON.parse((await rawRequest(uiPort, 'GET', '/api/health')).text);
   assert.strictEqual(h.settings.max_attempts, 2);
   assert.strictEqual(h.settings.conversion_retries, 3);
-  // 上界 = 候选渠道数 + 换 key 重试数(整条请求共用)+ 带图改写重打 1 次。
-  // 不能用乘法:MA=3/CR=0 时乘法给 3,会把带图那次合法重打拦掉(实测误杀过)
-  assert.strictEqual(h.settings.max_upstream_calls, 2 + 3 + 1, '上界要显式暴露,且按实测口径算');
-});
-
-test('P2-3 上界不得拦掉带图被拒后的改写重打(relayInstead 是一次性合法重试)', async () => {
-  // 全 500 的桩:带图请求第一次被拒 → 改写重打 → 仍失败。
-  // MA=2/CR=3 的上界是 6,远够用;这条钉的是"闸门不会在正常路径上先开火"
-  const bad = http.createServer((req, res) => {
-    req.on('data', () => {});
-    req.on('end', () => { res.writeHead(500, { 'content-type': 'application/json' }); res.end('{"error":{"message":"boom"}}'); });
-  });
-  await new Promise(ok => bad.listen(0, '127.0.0.1', ok));
-  let hits = 0;
-  bad.on('request', () => { hits++; });
-  bad.unref();
-  const state = mod._state;
-  const savedStore = state.store, savedRoutes = state.routes;
-  const port = bad.address().port;
-  state.store = { claude: [
-    { id: 'pimg', name: '拒图', base_url: `http://127.0.0.1:${port}`, api_key: 'k', enabled: true, models: ['img-model'] },
-  ], codex: [] };
-  state.routes = { rules: [{ id: 'rimg', match: 'img-model', provider: 'pimg', model: 'img-model', enabled: true }], default: { provider: 'pimg', model: 'img-model' } };
-  try {
-    await rawRequest(proxyPort, 'POST', '/v1/messages', {
-      body: { model: 'img-model', max_tokens: 16, messages: [{ role: 'user', content: [
-        { type: 'text', text: '看图' },
-        { type: 'image', source: { type: 'base64', media_type: 'image/png', data: 'AAA' } },
-      ] }] },
-    });
-    const log = lastRequestLog();
-    assert.strictEqual(log.err_class === 'too_many_attempts', false,
-      `带图改写重打不该被调用上限拦掉:${log.err}`);
-    assert.ok(hits >= 2, `改写后应当重打过一次,实际上游调用 ${hits} 次`);
-  } finally {
-    state.store = savedStore; state.routes = savedRoutes;
-    bad.close();
-  }
+  // 上界 = 候选渠道数 + 换 key 重试数(整条请求共用)。不能用乘法:MA=3/CR=0 时乘法给 3。
+  assert.strictEqual(h.settings.max_upstream_calls, 2 + 3, '上界要显式暴露,且按实测口径算');
 });
 
 // ---------------------------------------------------------------- P1-2 PUT 校验失败不得污染配置
@@ -661,39 +625,6 @@ test('超深嵌套的请求体不能把请求挂死(JSON.parse 的 RangeError �
     body: { model: 'claude-conv', max_tokens: 8, messages: [{ role: 'user', content: [{ type: 'tool_result', tool_use_id: 't', content: [{ type: 'text', text: 'hi' }] }] }] },
   });
   assert.notStrictEqual(ok.status, 400, '正常嵌套不能被误拦');
-});
-
-test('深嵌套的图片块不能让识图中继爆栈(改迭代后也不能死循环)', async () => {
-  const relay = require('../lib/image-relay.js');
-  const img = { type: 'image', source: { type: 'base64', media_type: 'image/png', data: 'aGk=' } };
-  // 上万层嵌套:递归实现会抛 RangeError(请求挂起)
-  let node = { type: 'tool_result', content: [img] };
-  for (let i = 0; i < 20000; i++) node = { type: 'tool_result', content: [node] };
-  const body = { model: 'm', messages: [{ role: 'user', content: [node] }] };
-  assert.strictEqual(relay.count(body), 1, '深嵌套里的那张图要数得到');
-  assert.strictEqual(relay.rewrite(body), 1, '要真的改写掉,不能爆栈');
-  // 自引用数组:迭代版曾经在这里空转 CPU(比抛异常更糟),visited 集合要挡住它
-  const cyc = { type: 'tool_result', content: [] };
-  cyc.content.push(cyc);
-  const start = Date.now();
-  const cycBody = { model: 'm', messages: [cyc] };
-  assert.strictEqual(relay.count(cycBody), 0, '环形结构不能数出图来');
-  relay.rewrite(cycBody);
-  assert.ok(Date.now() - start < 2000, '环形结构不能死循环空转');
-});
-
-test('count 与 rewrite 的判据必须一致(否则白打一次上游)', async () => {
-  const relay = require('../lib/image-relay.js');
-  // 形状不规范的 image 块:rewrite 改不了,count 就不该数它——
-  // 否则 count>0 会触发"改写后重打",实际改了 0 张,白烧一次渠道额度
-  const weird = { type: 'image', source: {} };
-  const body = { model: 'm', messages: [{ role: 'user', content: [weird] }] };
-  assert.strictEqual(relay.count(body), relay.rewrite(body), 'count 必须等于 rewrite 实际能改写的张数');
-  // 正常的两种形状仍是 1
-  for (const src of [{ type: 'base64', media_type: 'image/png', data: 'aGk=' }, { type: 'url', url: 'https://x/y.png' }]) {
-    const b = { model: 'm', messages: [{ role: 'user', content: [{ type: 'image', source: src }] }] };
-    assert.strictEqual(relay.count(b), 1);
-  }
 });
 
 test('渠道列表与状态接口都不出明文 Key', async () => {

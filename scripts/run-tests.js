@@ -39,8 +39,6 @@ function testEnv(parent, root) {
     MIXR_CLAUDE_SETTINGS: path.join(home, '.claude', 'settings.json'),
     MIXR_CODEX_CONFIG: path.join(home, '.codex', 'config.toml'),
     MIXR_ZCODE_CONFIG: path.join(home, '.zcode', 'v2', 'config.json'),
-    MIXR_IMAGE_INBOX: path.join(root, 'images'),
-    MIXR_VISION_HELPER: path.join(root, 'missing-vision-helper'),
     MIXR_UPSTREAM_PROXY: '',
     MIXROUTER_PORT: '0',
     MIXUI_PORT: '0',

@@ -33,7 +33,6 @@ const { createAnthropicTranslator } = require('./lib/wire-anthropic-translator')
 const wireResponses = require('./lib/wire-responses');
 const wireChat = require('./lib/wire-chat');
 const { upstreamAgent, transportAgent, destroyAgents } = require('./lib/upstream-proxy');
-const imageRelay = require('./lib/image-relay');
 const toolFilter = require('./lib/tool-filter');
 const { codeRevision } = require('./lib/runtime-code');
 // ---- 路由与会话模块(require 不启动服务)----
@@ -130,9 +129,6 @@ let bodyDrainAborts = 0;
 let bodyDrainTimeouts = 0;
 // JSON 嵌套深度上限与守卫、以及两套读体(代理入口 / 控制台写接口)的实现都在 lib/http/body.js,
 // 连"超限时报哪句话"也在那边。这里不留裸名,调用点一律 httpBody.*。
-// (IMAGE_RELAY_ON 仍是本文件的开关:它决定是否启用识图中继,与模块无关。)
-// 识图中继开关(图片块落盘+换指路文本,MIXR_IMAGE_RELAY=off 关闭;只作用于 claude 入口)
-const IMAGE_RELAY_ON = process.env.MIXR_IMAGE_RELAY !== 'off';
 // ---- 端到端超时预算 ----
 // 客户端(Claude Code)默认 API_TIMEOUT_MS=300s 是整条请求的总预算,CLAUDE_BYTE_STREAM_IDLE_TIMEOUT_MS=120s
 // 是"多久没收到字节就本地放弃"。本进程的三段超时必须**全部**落在客户端预算里面:
@@ -582,9 +578,9 @@ function healthStatus() {
     stream_first_header_timeout_ms: STREAM_FIRST_HEADER_TIMEOUT_MS,
     stream_idle_timeout_ms: STREAM_IDLE_TIMEOUT_MS, sse_keepalive_ms: SSE_KEEPALIVE_MS,
     nonstream_total_timeout_ms: NONSTREAM_TOTAL_TIMEOUT_MS, max_attempts: MAX_ATTEMPTS, conversion_retries: CONV_RETRIES,
-    // 一次请求真正允许的上游调用总数:候选渠道数 + 换 key 重试数 + 带图改写重打 1 次。
-    // 上界由实测得出(见 maxUpstreamCalls 的注释),不是两个旋钮相乘
-    max_upstream_calls: Math.max(1, MAX_ATTEMPTS) + Math.max(0, CONV_RETRIES) + 1,
+    // 一次请求真正允许的上游调用总数:候选渠道数 + 换 key 重试数。
+    // 上界由实测得出(见 lib/proxy/context.js 的 maxUpstreamCalls),不是两个旋钮相乘
+    max_upstream_calls: Math.max(1, MAX_ATTEMPTS) + Math.max(0, CONV_RETRIES),
     cooldown_ms: COOLDOWN_MS, failure_threshold: FAILURE_THRESHOLD, recovery_threshold: RECOVERY_THRESHOLD, half_open_max_probes: 1 },
   providers: ['claude', 'codex'].flatMap(app => storeOf(app).map(p => ({ provider: p.id, app,
     enabled: p.enabled !== false, ...health.view(p.id), cooldown_until: inCooldown(p.id) ? sess.cooldowns[p.id] : 0,
@@ -844,9 +840,9 @@ const { runAttempt } = createAttempt({
 const { runAttempts } = createAttemptRunner({ runAttempt, convRetries: CONV_RETRIES });
 
 const prepareRequest = createPreparer({
-  UI_PORT, MAX_ATTEMPTS, IMAGE_RELAY_ON,
+  UI_PORT, MAX_ATTEMPTS,
   storeOf, sessionRecord, sessionConfig, sessionKeyOf, sessionIdentity, sessionLabel,
-  bodyRouteText, compactTexts, resolveRoute, compactLib, wireOf, imageRelay,
+  bodyRouteText, compactTexts, resolveRoute, compactLib, wireOf,
   resolveSessionTarget, sessionEntry, clientToken,
   captureRequest: key => sess.captureRequest(key),
 }).prepareRequest;

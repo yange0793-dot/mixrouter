@@ -912,8 +912,7 @@ npm run smoke            # node scripts/smoke-offline.js
 
   它起一个**临时实例**跑一进一出的真流量:端口由内核分配(显式断言不落在 8787/8788),
   上游是本进程内的 mock(不出网、不花上游钱),`HOME` 与 `MIXR_DATA_DIR` 都指向临时目录,
-  `MIXR_VISION_HELPER` 指向一个**故意不存在**的路径——所以它不要求你有任何真实渠道 Key,
-  也不要求作者本机那套可选外壳工具。临时目录取自 `TMPDIR`,所以在 `npm test` 那套重定向过的
+  也不要求你有任何真实渠道 Key。临时目录取自 `TMPDIR`,所以在 `npm test` 那套重定向过的
   环境里再跑一遍也照样隔离。
   它**不读也不监视**你的真实 `~/.claude` / `~/.codex`:那是运行中本来就会被改写的文件,
   拿它的 mtime 判断"有没有污染"只会误报。防污染靠严格的环境隔离,外加临时 `HOME` 里一份
@@ -947,9 +946,6 @@ require 之后再改不生效。
 | `MIXR_CLAUDE_SETTINGS` | `~/.claude/settings.json` | Claude Code 客户端配置 |
 | `MIXR_CODEX_CONFIG` | `~/.codex/config.toml` | Codex 客户端配置 |
 | `MIXR_ZCODE_CONFIG` | `~/.zcode/v2/config.json` | ZCode 客户端配置 |
-| `MIXR_IMAGE_INBOX` | `~/.claude/vision-inbox` | 识图中继的图片落盘目录(保留 3 天);目录按 `0700` 创建、图片 `0600` |
-| `MIXR_VISION_HELPER` | `~/.claude/bin/grok-vision` | **可选外部依赖**:一个**可执行工具的文件路径**(支持 `~/` 前缀),不是任意 shell 片段。只有它确实存在且可执行时,指路文本才会给出该命令的调用指令;否则告诉模型"本机未配置识图工具" |
-| `MIXR_IMAGE_RELAY` | 开 | `off` 关掉识图中继 |
 | `MIXR_RESPONSE_ARCHIVE` | 关 | 仅 `on` 显式开启上游响应正文归档;存在敏感数据边界,见「返回归档」 |
 | `MIXR_RESPONSE_ARCHIVE_DIR` | `<MIXR_DATA_DIR>/logs/responses` | 返回归档私有目录;每份 raw/derived 各16MiB,最多100份,满停不自动删 |
 | `CLAUDE_CODE_AUTO_COMPACT_WINDOW` | 未设 | Claude Code 的压缩窗口环境覆盖;优先于磁盘 `autoCompactWindow`,窗口面板不修改它 |
