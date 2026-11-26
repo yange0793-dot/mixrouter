@@ -1,14 +1,27 @@
 {
   "name": "mixrouter",
-  "version": "3.6.0",
+  "version": "3.12.0",
   "private": true,
-  "description": "本地模型路由器:Claude(Anthropic)与 Codex(OpenAI)双协议统一路由 + 会话级渠道分发(同一 Agent 多对话走不同 key)+ 子代理槽位路由(haiku 等槽位自由选渠道)+ cc-switch 式客户端配置切换(零依赖,Node >= 18)",
+  "description": "零依赖的本地 AI 路由器:Claude Code 与 Codex 的渠道切换、精确模型匹配、模型槽位与压缩设置",
   "main": "mixrouter.js",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/yange0793-dot/mixrouter-oss.git"
+  },
+  "bugs": {
+    "url": "https://github.com/yange0793-dot/mixrouter-oss/issues"
+  },
   "engines": {
     "node": ">=18"
   },
   "scripts": {
     "start": "node mixrouter.js",
+    "local": "node scripts/start-local.js",
+    "doctor": "node scripts/doctor.js",
+    "service": "node scripts/service.js",
+    "update": "node scripts/check-update.js",
+    "upgrade": "node scripts/upgrade-release.js",
+    "verify:release": "node scripts/verify-release.js",
     "test": "node scripts/run-tests.js",
     "smoke": "node scripts/smoke-offline.js"
   },

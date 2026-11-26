@@ -152,6 +152,8 @@ test('渠道标 direct 就永不进隧道:隧道活着时也直连(CONNECT 计�
   assert.equal(upstreamAgent('http:', { direct: true }), undefined, 'direct 渠道必须拿到「无 agent」=直连');
   assert.equal(upstreamAgent('http:', undefined), upstreamAgent('http:'), '不传 provider 的老调用点行为不变');
   // 生产入口仍用 keepAlive 的直连池,不能退回 Node 18 的 globalAgent。
+  // (本地版这里断的是"拿 upstreamAgent 的 undefined 去发请求";undefined 退到 globalAgent
+  //  在 Node 18 上恰好不 keepAlive,正是 main 那条修复要收掉的行为,所以改断 transportAgent。)
   const direct = transportAgent('http:', { direct: true });
   assert.equal(direct, directAgent('http:'));
   assert.equal(direct.keepAlive, true);
@@ -240,6 +242,9 @@ test('直连复用连接:同一个上游连发多次只建一条 TCP 连接(Node
   t.after(() => close(upstream));
   const url = `http://127.0.0.1:${upstream.address().port}/v1/messages`;
   const agent = directAgent('http:');
+  assert.equal(agent.options.autoSelectFamily, true);
+  assert.equal(agent.options.autoSelectFamilyAttemptTimeout, 1000);
+  assert.equal(directAgent('https:').options.autoSelectFamilyAttemptTimeout, 1000);
   for (let i = 0; i < 4; i++) assert.equal((await fetchThrough(url, agent)).text, 'ok');
   assert.equal(conns, 1, `4 次请求建了 ${conns} 条连接 —— 直连没有复用`);
 });

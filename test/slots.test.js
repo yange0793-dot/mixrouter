@@ -49,7 +49,8 @@ before(async () => {
 });
 
 beforeEach(() => {
-  fs.rmSync(TMP, { recursive: true, force: true });
+  // retryDelay/maxRetries:上一条用例的 slots.json 原子写可能还在途,直接 rm 会 ENOTEMPTY
+  fs.rmSync(TMP, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 });
   fs.mkdirSync(path.dirname(process.env.MIXR_CLAUDE_SETTINGS), { recursive: true });
   fs.writeFileSync(process.env.MIXR_CLAUDE_SETTINGS, JSON.stringify({ env: { ANTHROPIC_MODEL: 'keep-me-real' } }));
   mod._state.store = {
@@ -83,7 +84,7 @@ test('槽位 CRUD:校验、部分更新、null 删除、落盘 slots.json', asyn
   assert.equal(haiku.model, 'deepseek-v4-flash');
   const worker = r.data.slots.codex.find(s => s.name === 'worker');
   assert.equal(worker.alias, 'mixr-worker');
-  assert.equal(worker.model, 'gpt-6'); // Codex 槽落点 = 渠道自带模型
+  assert.equal(worker.model, 'gpt-6'); // 未覆盖时继承渠道默认模型
   assert.ok(fs.existsSync(path.join(TMP, 'slots.json')), 'slots.json 已落盘');
 
   // 部分更新:同组其它槽不受影响;null 删除
@@ -95,6 +96,132 @@ test('槽位 CRUD:校验、部分更新、null 删除、落盘 slots.json', asyn
   const st = JSON.parse(fs.readFileSync(path.join(TMP, 'slots.json'), 'utf8'));
   assert.equal(st.version, 1);
   assert.ok(st.claude.haiku && !st.claude.opus);
+});
+
+test('Claude uses updated global slots in the same session on subsequent requests', async () => {
+  const id = '628bc894-89ca-4f20-84d2-1623f1ddc028', key = 'cc:' + id;
+  const send = (model = 'mixr-main') => request(`http://127.0.0.1:${proxyPort()}/v1/messages`, 'POST',
+    { model, max_tokens: 32, messages: [{ role: 'user', content: 'fixture' }] },
+    { 'x-claude-code-session-id': id });
+  mod._state.store.claude[1].enabled = true;
+  const put = slot => api('/api/slots', { claude: { main: slot } }, 'PUT');
+  assert.equal((await send('glm-5.3')).status, 200);
+  assert.equal(mod._state.sessions.get(key).providerId, 'pa', 'the same conversation already has an automatic binding');
+  assert.equal((await put({ provider: 'pa', model: 'old-main' })).status, 200);
+  assert.equal((await send()).headers['x-mixrouter-model'], 'old-main');
+  assert.equal(mod._state.sessions.has(key), true);
+  assert.equal((await put({ provider: 'pb', model: 'new-main' })).status, 200);
+  const switched = await send();
+  assert.equal(switched.status, 200);
+  assert.equal(switched.headers['x-mixrouter-model'], 'new-main');
+  assert.equal(hits.at(-1).headers['x-api-key'], 'key-b');
+  assert.equal(mod._state.sessions.get(key).providerId, 'pa');
+  await put({ provider: 'pb', model: 'latest-global' });
+  assert.equal((await send()).headers['x-mixrouter-model'], 'latest-global');
+});
+
+test('Codex 独立模型:保存、冷启动重载、同会话双槽转发保留各自落点', async () => {
+  const body = { codex: { main: { provider: 'ca', model: ' custom-main ' },
+    reviewer: { provider: 'ca', model: 'custom-review' } } };
+  const put = await api('/api/slots', body, 'PUT');
+  assert.equal(put.status, 200);
+  const file = path.join(TMP, 'slots.json');
+  const disk = JSON.parse(fs.readFileSync(file, 'utf8'));
+  assert.deepEqual(disk.codex, { main: { provider: 'ca', model: 'custom-main' },
+    reviewer: { provider: 'ca', model: 'custom-review' } });
+  fs.writeFileSync(path.join(TMP, 'providers.json'), JSON.stringify({ version: 2, ...mod._state.store }));
+  const { spawnSync } = require('node:child_process');
+  const child = spawnSync(process.execPath, ['-e', `
+    const router = require(${JSON.stringify(path.resolve(__dirname, '../mixrouter.js'))});
+    console.log(JSON.stringify({ map: router._state.slotMap, slots: router.slotsPublic(),
+      main: router.resolveRoute('mixr-main', {}, 'codex').model,
+      reviewer: router.resolveRoute('mixr-reviewer', {}, 'codex').model }));
+  `], { env: process.env, encoding: 'utf8', timeout: 10000 });
+  assert.equal(child.status, 0, child.stderr);
+  const loaded = JSON.parse(child.stdout);
+  assert.deepEqual(loaded.map.codex, disk.codex);
+  assert.equal(loaded.main, 'custom-main');
+  assert.equal(loaded.reviewer, 'custom-review');
+  assert.deepEqual(loaded.slots.codex, (await api('/api/slots', null, 'GET')).data.slots.codex);
+  hits.length = 0;
+  for (const name of ['main', 'reviewer']) {
+    const result = await request(`http://127.0.0.1:${proxyPort()}/v1/responses`, 'POST',
+      { model: 'mixr-' + name, input: 'hi' }, { 'session-id': 'independent-slots' });
+    assert.equal(result.status, 200);
+    assert.equal(result.headers['x-mixrouter-model'], 'custom-' + (name === 'main' ? 'main' : 'review'));
+    assert.equal(hits.at(-1).body.model, result.headers['x-mixrouter-model']);
+    assert.equal(hits.at(-1).headers.authorization, 'Bearer key-c');
+  }
+  assert.equal(mod._state.store.codex[0].model, 'gpt-6', '选槽模型不能改渠道默认');
+});
+
+test('槽位模型部分更新:同渠道省略保留、换渠道省略继承、显式空串清除', async () => {
+  mod._state.store.codex.push({ ...mod._state.store.codex[0], id: 'cb', model: 'new-default' });
+  for (const [app, name, provider, alternate, fallback] of [
+    ['claude', 'opus', 'pa', 'pb', 'm-off'], ['codex', 'worker', 'ca', 'cb', 'new-default'],
+  ]) {
+    const put = value => api('/api/slots', { [app]: { [name]: value } }, 'PUT');
+    let result = await put({ provider, model: 'explicit-model' });
+    assert.equal(result.status, 200);
+    result = await put({ provider });
+    let slot = result.data.slots[app].find(item => item.name === name);
+    assert.equal(slot.model, 'explicit-model');
+    assert.equal(slot.configured_model, 'explicit-model');
+    result = await put({ provider: alternate });
+    slot = result.data.slots[app].find(item => item.name === name);
+    assert.equal(slot.model, fallback);
+    assert.equal(slot.configured_model, '');
+    await put({ provider, model: 'explicit-model' });
+    result = await put({ provider, model: '  ' });
+    slot = result.data.slots[app].find(item => item.name === name);
+    assert.equal(slot.model, app === 'claude' ? 'glm-5.3' : 'gpt-6');
+    assert.equal(slot.configured_model, '');
+    const channel = mod._state.store[app].find(item => item.id === provider);
+    if (app === 'claude') channel.models[0] = 'next-default'; else channel.model = 'next-default';
+    result = await put({ provider, dropTools: ['Bash'] });
+    assert.equal(result.data.slots[app].find(item => item.name === name).model, 'next-default', '继承不能固化旧默认');
+  }
+});
+
+test('槽位坏 model 类型:两组都回 400,整份补丁不改内存、磁盘或客户端', async () => {
+  await api('/api/slots', { claude: { main: { provider: 'pa', model: 'original' } },
+    codex: { worker: { provider: 'ca', model: 'original' } } }, 'PUT');
+  const beforeMap = structuredClone(mod._state.slotMap);
+  const disk = fs.readFileSync(path.join(TMP, 'slots.json'), 'utf8');
+  const client = fs.readFileSync(process.env.MIXR_CLAUDE_SETTINGS, 'utf8');
+  for (const [app, provider, name] of [['claude', 'pa', 'main'], ['codex', 'ca', 'worker']]) {
+    for (const model of [null, 0, false, [], {}]) {
+      const body = { claude: { opus: { provider: 'pa', model: 'should-not-write' } },
+        [app]: { ...(app === 'claude' ? { opus: { provider: 'pa', model: 'should-not-write' } } : {}), [name]: { provider, model } } };
+      const result = await api('/api/slots', body, 'PUT');
+      assert.equal(result.status, 400);
+      assert.match(result.data.error, /model 必须是字符串/);
+      assert.deepEqual(mod._state.slotMap, beforeMap);
+      assert.equal(fs.readFileSync(path.join(TMP, 'slots.json'), 'utf8'), disk);
+      assert.equal(fs.readFileSync(process.env.MIXR_CLAUDE_SETTINGS, 'utf8'), client);
+      assert.equal(fs.existsSync(process.env.MIXR_CODEX_CONFIG), false, '保存槽位不创建客户端配置');
+    }
+  }
+});
+
+test('Codex PUT 保留备池、策略和工具过滤,显式空数组才清除', async () => {
+  mod._state.store.codex.push({ ...mod._state.store.codex[0], id: 'cb' });
+  const put = value => api('/api/slots', { codex: { worker: value } }, 'PUT');
+  let result = await put({ provider: 'ca', model: 'target', pool: [{ provider: 'cb', model: 'backup' }],
+    strategy: 'round_robin', dropTools: [' Bash '] });
+  assert.equal(result.status, 200);
+  result = await put({ provider: 'ca', model: 'next-target' });
+  let slot = result.data.slots.codex[0];
+  assert.deepEqual(slot.pool, [{ provider: 'cb', model: 'backup' }]);
+  assert.equal(slot.strategy, 'round_robin');
+  assert.deepEqual(slot.dropTools, ['Bash']);
+  assert.equal(mod.resolveSlot('codex', 'mixr-worker').rule.pool[0].model, 'next-target');
+  result = await put({ provider: 'ca', pool: [], dropTools: [] });
+  slot = result.data.slots.codex[0];
+  assert.equal(slot.model, 'next-target');
+  assert.deepEqual(slot.pool, []);
+  assert.deepEqual(slot.dropTools, []);
+  assert.equal(mod._state.slotMap.codex.worker.strategy, undefined);
 });
 
 test('别名解析:精确命中、优先于规则、未知别名落回普通路由', () => {
@@ -131,12 +258,12 @@ test('代理转发:haiku 槽别名按槽位落点送达上游', async () => {
   assert.ok(r.data.data.some(x => x.id === 'mixr-worker' && x.owned_by === 'slot:worker'));
 });
 
-test('内容分流:when.body 规则把压缩请求从槽位别名上分走,普通请求不受影响', async () => {
+test('压缩设置优先于槽位,普通请求不受影响', async () => {
+  const { FIXED_PREFIX } = require('../lib/routing/compact-signature');
+  const summary = FIXED_PREFIX + 'Your task is to create a detailed summary of the conversation so far';
   mod._state.slotMap = { claude: { main: { provider: 'pa', model: 'gpt-6-astra' } }, codex: {} };
-  mod._state.routes = { rules: [
-    { id: 'rcompact', match: '', strategy: 'priority', when: { body: 'detailed summary of the conversation' }, enabled: true,
-      pool: [{ provider: 'pa', model: 'gpt-5.6-sol' }] },
-  ], default: { provider: '', model: '' } };
+  const saved = await api('/api/compact', { provider: 'pa', model: 'gpt-5.6-sol' });
+  assert.equal(saved.status, 200, saved.text);
   hits.length = 0;
   // 普通请求:槽位别名照旧落到槽位落点
   let r = await request(`http://127.0.0.1:${proxyPort()}/v1/messages`, 'POST',
@@ -145,7 +272,7 @@ test('内容分流:when.body 规则把压缩请求从槽位别名上分走,普�
   assert.equal(hits[0].body.model, 'gpt-6-astra');
   // 压缩请求(请求体带摘要提示词):绕过槽位别名走内容规则
   r = await request(`http://127.0.0.1:${proxyPort()}/v1/messages`, 'POST',
-    { model: 'mixr-main', max_tokens: 1, messages: [{ role: 'user', content: 'Your task is to create a detailed summary of the conversation so far' }] });
+    { model: 'mixr-main', max_tokens: 1, messages: [{ role: 'user', content: summary }] });
   assert.equal(r.status, 200);
   assert.equal(hits[1].body.model, 'gpt-5.6-sol');
   assert.equal(r.headers['x-mixrouter-model'], 'gpt-5.6-sol');
@@ -153,7 +280,7 @@ test('内容分流:when.body 规则把压缩请求从槽位别名上分走,普�
   r = await request(`http://127.0.0.1:${proxyPort()}/v1/messages`, 'POST',
     { model: 'mixr-main', max_tokens: 1, messages: [
       { role: 'user', content: '历史' },
-      { role: 'user', content: [{ tool_use_id: 't', type: 'tool_result', content: 'x' }, { type: 'text', text: 'Your task is to create a detailed summary of the conversation so far' }] },
+      { role: 'user', content: [{ tool_use_id: 't', type: 'tool_result', content: 'x' }, { type: 'text', text: summary }] },
       { role: 'system', content: 'The following deferred tools are now available via ToolSearch' },
     ] });
   assert.equal(r.status, 200);
@@ -279,27 +406,47 @@ test('PUT /api/slots 落盘失败:接口回 500,且内存与盘都不许变(此�
   assert.equal(onDisk(), 'ORIGINAL', '盘上当然也不能变');
 });
 
-test('PUT /api/routes 落盘失败:接口回 500,且内存与盘都不许变(此前内存会先动)', async () => {
-  const ch = await api('/api/providers', { app: 'claude', name: 'ROUTE-RB', base_url: 'http://127.0.0.1:8999', api_key: 'sk-x', models: ['m'] });
-  const id = ch.data.id;
-  const put = await api('/api/routes', { rules: [{ id: 'rb1', provider: id, match: 'ORIGINAL' }] }, 'PUT');
-  assert.equal(put.status, 200, `夹具:路由写入失败 ${put.text}`);
-  const live = () => (mod._state.routes.rules || []).find(x => x.id === 'rb1').match;
-  const onDisk = () => JSON.parse(fs.readFileSync(path.join(TMP, 'routes.json'), 'utf8')).rules.find(x => x.id === 'rb1').match;
-  assert.equal(live(), 'ORIGINAL');
+test('Codex 槽模型保存失败回滚:有效模型、显式覆盖与备池均保持原样', async () => {
+  mod._state.store.codex.push({ ...mod._state.store.codex[0], id: 'cb' });
+  const value = { provider: 'ca', model: 'original-target', pool: [{ provider: 'cb', model: 'backup-target' }],
+    strategy: 'priority', dropTools: ['Bash'] };
+  assert.equal((await api('/api/slots', { codex: { worker: value } }, 'PUT')).status, 200);
+  const before = structuredClone(mod._state.slotMap);
+  const file = path.join(TMP, 'slots.json');
+  const disk = fs.readFileSync(file, 'utf8');
+  const realRename = fs.renameSync;
+  fs.renameSync = (from, to) => {
+    if (String(to) === file) throw Object.assign(new Error('simulated'), { code: 'EIO' });
+    return realRename(from, to);
+  };
+  let result;
+  try { result = await api('/api/slots', { codex: { worker: { provider: 'ca', model: 'changed-target' } } }, 'PUT'); }
+  finally { fs.renameSync = realRename; }
+  assert.equal(result.status, 500);
+  assert.deepEqual(mod._state.slotMap, before);
+  assert.equal(fs.readFileSync(file, 'utf8'), disk);
+  assert.equal(mod.resolveRoute('mixr-worker', {}, 'codex').model, 'original-target');
+  assert.equal(mod.slotsPublic().codex[0].configured_model, 'original-target');
+});
 
+test('压缩设置落盘失败:接口回 500,内存与盘上选择均不改变', async () => {
+  const ch = await api('/api/providers', { app: 'claude', name: 'COMPACT-RB', base_url: 'http://127.0.0.1:8999', api_key: 'sk-x', models: ['m'] });
+  const id = ch.data.id;
+  const put = await api('/api/compact', { provider: id, model: 'ORIGINAL' });
+  assert.equal(put.status, 200, put.text);
+  const file = path.join(TMP, 'routes.json');
+  const disk = fs.readFileSync(file, 'utf8'), live = JSON.stringify(mod._state.routes);
   const realRename = fs.renameSync;
   fs.renameSync = (from, to) => {
     if (String(to).endsWith('routes.json')) throw Object.assign(new Error('simulated'), { code: 'EIO' });
     return realRename(from, to);
   };
   let r;
-  try { r = await api('/api/routes', { rules: [{ id: 'rb1', provider: id, match: 'CHANGED' }] }, 'PUT'); }
+  try { r = await api('/api/compact', { provider: id, model: 'CHANGED' }); }
   finally { fs.renameSync = realRename; }
-
-  assert.equal(r.status, 500, `夹具:这次写入必须失败(实得 ${r.status} ${r.text})`);
-  assert.equal(live(), 'ORIGINAL', '内存必须回滚 —— 转发读的是内存,不然"保存失败"的新规则已经在路由了');
-  assert.equal(onDisk(), 'ORIGINAL', '盘上当然也不能变');
+  assert.equal(r.status, 500, r.text);
+  assert.equal(JSON.stringify(mod._state.routes), live, '保存失败不能先让新选择生效');
+  assert.equal(fs.readFileSync(file, 'utf8'), disk);
 });
 
 // 把"在走路由"这件事退回直连态(内存与盘上 providers.json 一起改)。

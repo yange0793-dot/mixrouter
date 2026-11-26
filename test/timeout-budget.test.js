@@ -26,6 +26,10 @@ process.env.MIXR_STREAM_FIRST_HEADER_TIMEOUT_MS = '400';
 process.env.MIXR_STREAM_IDLE_TIMEOUT_MS = '60000'; // 会被总 deadline 夹住,滴流场景下它也轮不到
 process.env.MIXR_NONSTREAM_TOTAL_TIMEOUT_MS = '60000';
 process.env.MIXR_SSE_KEEPALIVE_MS = '120';
+// 这一段量的是单个上游连接的看门狗,不是重试策略:一发失败就收,别让重试把总预算吃光
+process.env.MIXR_MAX_ATTEMPTS = '1';
+// 间隔关掉:总预算只有 900ms,等一秒的话量到的就全是"总预算用尽"而不是要测的那一段
+process.env.MIXR_RETRY_DELAY_MS = '0';
 
 // ---------------------------------------------------------------- 桩上游
 // mode 决定上游怎么"坏":noHeaders / quietBody / drip / commitThenSlow / responsesSlowError
@@ -54,7 +58,7 @@ const server = http.createServer((req, res) => {
       // 剩下的余量在共享 CI runner 上会被一次调度推迟吃干净。
       // CI 实测(run 36308749561,Node 18):`运输层等不到响应头 → 首字节超时(400ms)`,
       // 断言里却写着"这一条只可能是总 deadline 干的"。本机把桩上游 flush 头的那一跳
-      // 人为推迟到 400ms 之后也能复现同一条失败(见 docs/changes/2026-09-27.md)。
+      // 人为推迟到 400ms 之后也能复现同一条失败(开发期记录,不随仓库发布)。
       // 现在先 write 一个字节,头**同步**就上路,150ms 的心跳只用来产生"字节在流动"这件事。
       res.write(': 起流\n\n');
       const t = setInterval(() => { try { res.write('data: 滴\n\n'); } catch {} }, 150);
@@ -64,7 +68,13 @@ const server = http.createServer((req, res) => {
     if (mode === 'commitThenSlow') {
       res.writeHead(200, { 'content-type': 'text/event-stream' });
       res.write('data: 前半段\n\n'); // 这一下就把客户端那条响应提交了
-      const t = setTimeout(() => { try { res.write('data: 后半段\n\n'); res.end(); } catch {} }, 500);
+      const t = setTimeout(() => {
+        try {
+          res.write('data: 后半段\n\n');
+          res.write('event: message_stop\ndata: {"type":"message_stop"}\n\n');
+          res.end();
+        } catch {}
+      }, 500);
       res.on('close', () => clearTimeout(t));
       return;
     }
@@ -103,7 +113,7 @@ function rawRequest(port, method, reqPath, { headers = {}, body } = {}) {
     const data = body === undefined ? null : (typeof body === 'string' ? body : JSON.stringify(body));
     const creq = http.request({
       hostname: '127.0.0.1', port, method, path: reqPath,
-      headers: { ...(data ? { 'Content-Length': Buffer.byteLength(data) } : {}), ...headers },
+      headers: { ...(data ? { 'Content-Type': 'application/json', 'Content-Length': Buffer.byteLength(data) } : {}), ...headers },
     }, cres => {
       const cs = [];
       cres.on('data', c => cs.push(c));
@@ -155,13 +165,8 @@ test('setup:直通与转换两个渠道 + 桩上游', async () => {
     ],
     codex: [],
   }));
-  fs.writeFileSync(path.join(TMP, 'routes.json'), JSON.stringify({
-    rules: [
-      { id: 'r-direct', match: 'claude-direct', provider: 'pa', model: 'claude-direct', enabled: true },
-      { id: 'r-conv', match: 'claude-conv', provider: 'pr', model: 'claude-conv', enabled: true },
-    ],
-    default: { provider: 'pa', model: 'claude-direct' },
-  }));
+  // 通用 match/default 规则已删除:两条渠道各自登记自己的模型名,请求模型精确命中即可。
+  fs.writeFileSync(path.join(TMP, 'routes.json'), JSON.stringify({ rules: [] }));
   mod = require('../mixrouter.js');
   proxySrv = await mod.listen(0, mod.proxyHandler);
   uiSrv = await mod.listen(0, mod.apiHandler);

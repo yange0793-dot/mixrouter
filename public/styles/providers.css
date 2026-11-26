@@ -1,0 +1,467 @@
+/* Provider-page layout and dialog. Shared tokens and primitives live in base.css. */
+
+/* ---- 1. Navigation and first screen ---------------------------------------- */
+/* Client tabs and page subsections form one quiet, aligned navigation row. */
+#view-providers .provider-navigation {
+  display: flex; align-items: center; gap: 10px 22px; min-width: 0;
+  margin: 0 0 14px; border-bottom: 1px solid var(--border);
+}
+#view-providers .provider-navigation > .apptabs {
+  display: inline-flex; flex: 0 0 auto; width: auto; margin: 0; overflow: visible;
+  background: var(--surface-2); border-color: var(--border-soft); border-radius: var(--radius-pill);
+}
+#view-providers .provider-navigation > .apptabs button { min-height: 32px; padding: 4px 12px; }
+#view-providers .provider-sections {
+  display: flex; align-items: center; gap: 18px; min-width: 0; margin: 0;
+  border: 0; background: transparent;
+}
+#view-providers .provider-sections button {
+  position: relative; margin: 0; min-height: 40px; padding: 0 2px; border: 0; border-radius: 0;
+  background: transparent; box-shadow: none; color: var(--dim); font: 550 13.5px/1.35 var(--sans);
+}
+#view-providers .provider-sections button[aria-pressed="true"] { color: var(--accent-text); }
+#view-providers .provider-sections button[aria-pressed="true"]::after {
+  content: ""; position: absolute; inset: auto 0 -1px; border-bottom: 2px solid var(--accent);
+}
+#view-providers .provider-sections button:hover { color: var(--text); background: transparent; }
+#view-providers #provider-library-pane { container: provider-library / inline-size; min-width: 0; }
+#provider-models-pane { min-width: 0; }
+
+/* The wizard header and live facts form one status card. Facts have their own columns,
+   not a sentence of equally weighted values; technical details stay folded. */
+#liveinfo {
+  margin-bottom: 14px; padding: 0 18px 12px;
+  background: var(--surface); border: 1px solid var(--border);
+  border-radius: var(--radius-lg);
+}
+#readiness-entry + #liveinfo { border-top: 0; border-radius: 0 0 var(--radius-lg) var(--radius-lg); }
+#liveinfo .current-config {
+  display: grid; grid-template-columns: 1fr 1.2fr 1.65fr; gap: 0;
+  margin: 0 0 6px; padding: 13px 0 8px; border: 0;
+}
+#liveinfo .current-config.codex-config { grid-template-columns: 1fr 1.1fr 1.3fr minmax(168px, .85fr); }
+#liveinfo .current-config > div { display: block; min-width: 0; padding: 0 16px; }
+#liveinfo .current-config > div:first-child { padding-left: 0; }
+#liveinfo .current-config > div:last-child { padding-right: 0; }
+#liveinfo .current-config > div + div { border-left: 1px solid var(--border-soft); }
+#liveinfo .current-config dt { font-size: 12px; margin: 0 0 5px; color: var(--dim); }
+#liveinfo .current-config dd {
+  margin: 0; min-width: 0; font-size: 15px; font-weight: 600; line-height: 1.45;
+  color: var(--text); white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+}
+#liveinfo .current-config dd.mono { font: 500 13px/1.65 var(--mono); color: var(--text); }
+#liveinfo .current-config .codex-speed-switch {
+  display: flex; flex-wrap: wrap; gap: 6px; margin-top: 8px; overflow: visible;
+}
+.codex-speed-switch button { min-height: 30px; padding: 4px 9px; font-size: 12px; white-space: nowrap; }
+.codex-speed-switch button[aria-pressed="true"] {
+  color: var(--accent-text); border-color: var(--accent); background: var(--accent-soft);
+}
+#liveinfo .current-config small { display: block; margin: 4px 0 0; font-size: 12px; line-height: 1.4; color: var(--dim); }
+#liveinfo .mode-pill { display: inline-flex; align-items: center; gap: 7px; }
+#liveinfo .mode-pill.on { color: var(--accent-text); }
+#liveinfo .mode-pill::before { content: ""; width: 6px; height: 6px; border-radius: 50%; background: currentColor; flex: 0 0 auto; }
+#liveinfo .connection-details { margin-bottom: 0; }
+#liveinfo .connection-details > summary { padding: 6px 0; font-size: 12.5px; }
+#liveinfo .mode-grid { margin-top: 8px; }
+#liveinfo .config-line, #liveinfo .integration-note { font-size: 12.5px; line-height: 1.65; }
+
+/* ---- 2. Channel library controls and feedback ------------------------------- */
+#view-providers .channel-toolbar {
+  display: flex; flex-wrap: wrap; align-items: flex-end; justify-content: space-between;
+  gap: 10px 18px; margin: 14px 0 12px;
+}
+#view-providers .channel-toolbar > :first-child { min-width: 0; }
+#view-providers .channel-toolbar h2 { font-size: 15px; letter-spacing: 0; }
+#view-providers .channel-toolbar p { margin-top: 2px; color: var(--dim); font-size: 12.5px; }
+#view-providers .library-controls { display: flex; flex: 1 1 460px; flex-wrap: wrap; align-items: flex-end; gap: 8px; min-width: 0; }
+#view-providers .filters { display: flex; flex: 1 1 auto; flex-wrap: wrap; align-items: flex-end; gap: 8px; min-width: 0; }
+#view-providers .filters label { display: flex; flex: 1 1 190px; flex-direction: column; gap: 4px; min-width: 0; color: var(--dim); font-size: 12px; }
+#view-providers .filters label[for="provider-filter"] { flex: 0 1 170px; }
+#view-providers .filters input, #view-providers .filters select { width: 100%; min-height: 34px; }
+#view-providers .filters input { max-width: none; }
+#view-providers .layout-switch {
+  display: inline-flex; flex: 0 0 auto; align-items: center; gap: 2px;
+  margin: 0; padding: 3px; border: 1px solid var(--border-soft);
+  border-radius: var(--radius); background: var(--surface-2);
+}
+#view-providers .layout-switch button {
+  display: inline-grid; place-items: center; min-width: 36px; min-height: 34px; padding: 4px 9px;
+  border-color: transparent; border-radius: var(--radius-sm); background: transparent; color: var(--dim);
+}
+#view-providers .layout-switch button[aria-pressed="true"] {
+  border-color: var(--border); background: var(--surface); color: var(--text); box-shadow: none;
+}
+#view-providers .layout-switch button .icon { width: 15px; height: 15px; }
+#prov-grid { display: grid; min-width: 0; }
+#prov-grid:empty { border: 0; background: transparent; }
+#prov-empty { margin-top: 10px; }
+
+/* ---- 3. Shared channel row anatomy ------------------------------------------ */
+#prov-grid .provider-identity { display: flex; align-items: center; gap: 10px; min-width: 0; }
+#prov-grid .provider-avatar {
+  display: grid; place-items: center; width: 34px; height: 34px; flex: 0 0 auto;
+  border-radius: var(--radius); background: var(--accent-soft); border: 1px solid var(--accent-line);
+  color: var(--accent-text); font: 600 12px/1 var(--mono);
+}
+#prov-grid .card.cur .provider-avatar { background: var(--accent); border-color: var(--accent); color: var(--on-accent); }
+#prov-grid .card.off .provider-avatar { background: var(--surface-2); border-color: var(--border); color: var(--dim); }
+#prov-grid .provider-info { display: flex; flex-direction: column; gap: 4px; min-width: 0; }
+#prov-grid .provider-info .name {
+  overflow: hidden; margin: 0; font-size: 14.5px; font-weight: 650; line-height: 1.35;
+  letter-spacing: 0; text-overflow: ellipsis; white-space: nowrap;
+}
+#prov-grid .card.off .provider-info .name { color: var(--dim); }
+#prov-grid .provider-status { display: flex; flex-wrap: wrap; align-items: center; gap: 4px; }
+#prov-grid .provider-status .badge { min-height: 20px; padding: 1px 7px; font-size: 11px; }
+#prov-grid .provider-status .badge.on { background: var(--accent-soft); color: var(--accent-text); border-color: var(--accent-line); }
+#prov-grid .provider-status .badge.info { background: var(--ok-soft); color: var(--ok-text); border-color: var(--ok-line); }
+#prov-grid .provider-status .badge.route { background: transparent; color: var(--accent-text); border-color: var(--accent-line); }
+#prov-grid .provider-status .badge.sel { background: var(--surface-3); color: var(--text); border-color: var(--border); }
+#prov-grid .provider-status .provider-state.info { gap: 5px; padding: 1px 4px; background: transparent; border-color: transparent; color: var(--dim); }
+#prov-grid .provider-status .provider-state.info::before { content: ""; width: 6px; height: 6px; border-radius: 50%; background: var(--ok); }
+#prov-grid .provider-content { display: flex; flex-direction: column; gap: 5px; min-width: 0; }
+#prov-grid .provider-content .endpoint {
+  overflow: hidden; padding: 0; border: 0; color: var(--dim); font-size: 11.5px;
+  text-overflow: ellipsis; white-space: nowrap;
+}
+#prov-grid .provider-models { display: flex; flex-wrap: wrap; align-items: center; gap: 4px; min-width: 0; }
+#prov-grid .provider-models .tag { max-width: 100%; padding: 1px 6px; font-size: 11px; }
+#prov-grid .provider-models .wire-tag { padding-left: 0; border-color: transparent; background: transparent; color: var(--dim); }
+#prov-grid .provider-models .model-tag { overflow: hidden; color: var(--text); text-overflow: ellipsis; white-space: nowrap; }
+#prov-grid .provider-content .note { margin: 0; font-size: 12px; line-height: 1.55; }
+#prov-grid .note.dev-note { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; overflow-wrap: normal; }
+#prov-grid .provider-meta {
+  display: grid; grid-template-columns: auto minmax(0, 1fr) auto; align-items: center;
+  gap: 4px 6px; min-width: 0; color: var(--dim); font: 12px/1.5 var(--mono);
+}
+#prov-grid .provider-meta .key-label { color: var(--dim); font: 500 11.5px/1.4 var(--sans); }
+#prov-grid .provider-meta .keypick {
+  width: 100%; max-width: 250px; min-height: 32px; padding: 2px 28px 2px 8px;
+  background-color: var(--panel); color: var(--dim); font: 12px/1.5 var(--mono);
+}
+#prov-grid .provider-meta .keycount { color: var(--dim); font: 12px/1.4 var(--sans); white-space: nowrap; }
+#prov-grid .provider-meta .key-masked { min-width: 0; overflow: hidden; color: var(--dim); text-overflow: ellipsis; white-space: nowrap; }
+#prov-grid .provider-meta .testline, #prov-grid .provider-meta .probelines,
+#prov-grid .provider-meta > .probeline {
+  grid-column: 1 / -1; min-width: 0; max-width: 100%; overflow-wrap: anywhere; white-space: normal;
+}
+#prov-grid .provider-meta .testline { font-size: 12px; line-height: 1.5; }
+#prov-grid .provider-meta .testline.ok { color: var(--ok-text); }
+#prov-grid .provider-meta .testline.err, #prov-grid .provider-meta .probeline.err { color: var(--err-text); }
+#prov-grid .provider-meta .testline.wait, #prov-grid .provider-meta .probeline.wait { color: var(--dim); }
+#prov-grid .provider-meta .probelines { display: flex; flex-direction: column; gap: 4px; margin-top: 2px; padding-top: 6px; border-top: 1px dashed var(--border-soft); }
+#prov-grid .provider-meta .probeline { display: flex; flex-wrap: wrap; align-items: baseline; gap: 3px 7px; min-width: 0; overflow-wrap: anywhere; }
+#prov-grid .provider-meta .probeline.sum { color: var(--dim); }
+#prov-grid .provider-meta .probeline .pm-name { max-width: 100%; color: var(--text); overflow-wrap: anywhere; }
+#prov-grid .provider-meta .probeline .pm-verdict { padding: 0 7px; border: 1px solid transparent; border-radius: var(--radius-pill); font-size: 11px; white-space: nowrap; }
+#prov-grid .provider-meta .probeline .pm-verdict.ok { color: var(--ok-text); background: var(--ok-soft); border-color: var(--ok-line); }
+#prov-grid .provider-meta .probeline .pm-verdict.err { color: var(--err-text); background: var(--err-soft); border-color: var(--err-line); }
+#prov-grid .provider-meta .probeline .pm-meta { color: var(--dim); white-space: nowrap; }
+#prov-grid .provider-meta .probeline .pm-reason { flex: 1 1 100%; min-width: 0; color: var(--err-text); overflow-wrap: anywhere; }
+
+/* ---- 4. Primary and infrequent channel actions ------------------------------ */
+#prov-grid .provider-actions { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; min-width: 0; margin-top: 0; padding-top: 0; border-top: 0; }
+#prov-grid .provider-actions details.provider-more[open] { flex: 1 0 100%; }
+#prov-grid .provider-actions details.provider-more > .provider-more-actions { box-sizing: border-box; }
+#prov-grid .provider-actions button {
+  display: inline-flex; flex: 0 0 auto; align-items: center; justify-content: center;
+  gap: 6px; min-height: 36px; padding: 5px 10px; font-size: 12px;
+}
+#prov-grid .provider-actions .icon { display: inline-flex; width: 15px; height: 15px; flex: 0 0 auto; }
+#prov-grid .provider-actions .icon svg { width: 100%; height: 100%; }
+#prov-grid .provider-actions button.provider-icon-action { color: var(--dim); background: transparent; border-color: var(--border-soft); }
+#prov-grid .provider-actions button.provider-icon-action:hover:not(:disabled) { color: var(--text); background: var(--surface-3); border-color: var(--border); }
+#prov-grid .provider-actions button.provider-icon-action:focus-visible,
+#prov-grid details.provider-more > summary:focus-visible { outline: 2px solid var(--focus); outline-offset: 2px; }
+#prov-grid .provider-actions button.primary:not(:disabled) { background: var(--accent-soft); color: var(--accent-text); border-color: var(--accent-line); box-shadow: none; }
+#prov-grid .provider-actions button.primary:hover:not(:disabled) { background: var(--surface-3); border-color: var(--accent); }
+#prov-grid .provider-actions button.primary:disabled { background: var(--surface-2); color: var(--dim); border-color: var(--border); }
+#prov-grid .provider-actions button.cur:not(:disabled) { border-color: var(--accent-line); color: var(--accent-text); }
+#prov-grid .provider-actions [data-action="switch"], #prov-grid .provider-actions .route-only-tag { margin-right: 3px; }
+#prov-grid .provider-connect-actions { display: inline-flex; flex: 0 0 auto; gap: 4px; margin-right: 4px; }
+#prov-grid .provider-connect-actions button { white-space: nowrap; }
+#prov-grid .provider-speed-actions { display: inline-flex; flex: 0 0 auto; gap: 2px; margin-right: 2px; }
+#prov-grid .provider-actions button.provider-speed-action { width: 34px; min-height: 34px; padding: 5px; }
+#prov-grid .provider-actions button.provider-speed-action.fast { color: var(--warn-text); }
+#prov-grid .provider-actions button.provider-speed-action.ultrafast { color: var(--accent-text); }
+#prov-grid .provider-actions button.provider-speed-action.fast[aria-pressed="true"] { background: var(--warn-soft); border-color: var(--warn-line); color: var(--warn-text); }
+#prov-grid .provider-actions button.provider-speed-action.ultrafast[aria-pressed="true"] { background: var(--accent-soft); border-color: var(--accent-line); color: var(--accent-text); }
+#prov-grid .provider-edit-action { color: var(--accent-text) !important; border-color: var(--accent-line) !important; }
+#prov-grid .provider-edit-action .provider-action-text { font-size: 12.5px; font-weight: 550; }
+#prov-grid .provider-actions .route-only-tag { display: inline-flex; align-items: center; min-height: 32px; padding: 0 8px; color: var(--dim); font: 12px/1.4 var(--sans); cursor: help; }
+#prov-grid details.provider-more { flex: 0 0 auto; min-width: 0; }
+#prov-grid details.provider-more > summary {
+  display: inline-flex; align-items: center; justify-content: center; gap: 8px;
+  min-height: 36px; padding: 5px 12px; border: 1px solid var(--border-soft);
+  border-radius: var(--radius); background: var(--surface-2); color: var(--dim);
+  font: 550 12px/1.4 var(--sans); list-style: none; cursor: pointer; white-space: nowrap;
+}
+#prov-grid details.provider-more > summary::-webkit-details-marker { display: none; }
+#prov-grid details.provider-more > summary::after { content: "⌄"; color: var(--faint); font-size: 13px; }
+#prov-grid details.provider-more[open] > summary { color: var(--accent-text); border-color: var(--accent-line); }
+#prov-grid details.provider-more[open] > summary::after { content: "⌃"; }
+#prov-grid .provider-more-actions {
+  display: flex; flex-wrap: wrap; align-items: center; gap: 6px; width: 100%;
+  margin-top: 8px; padding: 8px; border: 1px solid var(--border-soft);
+  border-radius: var(--radius); background: var(--surface-2);
+}
+#prov-grid .provider-more-actions button { justify-content: flex-start; gap: 7px; min-height: 36px; }
+#prov-grid .provider-more-actions .provider-action-text { font-size: 12px; }
+#prov-grid .provider-more-actions button.provider-icon-action[data-action="delete"]:hover:not(:disabled) { color: var(--err-text); background: var(--err-soft); border-color: var(--err-line); }
+
+/* ---- 5. Channel list and responsive grid ------------------------------------ */
+#prov-grid:not([data-layout="grid"]) {
+  grid-template-columns: minmax(0, 1fr); gap: 0; overflow: clip;
+  border: 1px solid var(--border); border-radius: var(--radius-lg); background: var(--surface);
+}
+#prov-grid:not([data-layout="grid"]) > .card {
+  position: relative; isolation: isolate;
+  display: grid; grid-template-columns: minmax(0, 1fr); grid-template-areas: "identity" "content" "meta" "actions";
+  align-items: start; gap: 8px 16px; min-width: 0; padding: 14px 16px;
+  border: 0; border-top: 1px solid var(--border-soft); border-radius: 0; background: transparent;
+}
+#prov-grid:not([data-layout="grid"]) > .card:first-child { border-top: 0; }
+#prov-grid:not([data-layout="grid"]) > .card:focus-within { z-index: 1; }
+#prov-grid:not([data-layout="grid"]) > .card:hover { background: var(--surface-2); }
+#prov-grid:not([data-layout="grid"]) > .card.cur { background: var(--accent-soft); box-shadow: inset 3px 0 0 var(--accent); }
+#prov-grid:not([data-layout="grid"]) > .card.cur:hover { background: var(--accent-soft); }
+#prov-grid:not([data-layout="grid"]) > .card.off { background: var(--panel); }
+#prov-grid:not([data-layout="grid"]) > .card.sel { box-shadow: inset 3px 0 0 var(--accent-line); }
+#prov-grid:not([data-layout="grid"]) > .card > .provider-identity { grid-area: identity; }
+#prov-grid:not([data-layout="grid"]) > .card > .provider-content { grid-area: content; }
+#prov-grid:not([data-layout="grid"]) > .card > .provider-meta { grid-area: meta; }
+#prov-grid:not([data-layout="grid"]) > .card > .provider-actions { grid-area: actions; margin-top: 0; padding-top: 2px; border-top: 0; }
+body[data-connection="offline"] #prov-grid .provider-status .badge.on,
+body[data-connection="offline"] #prov-grid .provider-status .badge.sel,
+body[data-connection="offline"] #prov-grid .provider-status .badge.info,
+body[data-connection="offline"] #prov-grid .provider-status .badge.route { background: var(--surface-2); color: var(--dim); border-color: var(--border-soft); }
+body[data-connection="offline"] #prov-grid .card.cur,
+body[data-connection="offline"] #prov-grid .card.sel { border-color: var(--border); box-shadow: none; }
+#prov-grid[data-layout="grid"] { grid-template-columns: repeat(auto-fill, minmax(min(100%, 350px), 1fr)); gap: 12px; align-items: stretch; overflow: visible; border: 0; border-radius: 0; background: transparent; }
+#prov-grid[data-layout="grid"] > .card { display: flex; flex-direction: column; gap: 10px; min-width: 0; padding: 15px; border: 1px solid var(--border); border-radius: var(--radius-lg); background: var(--surface); }
+#prov-grid[data-layout="grid"] > .card:hover { border-color: var(--border-strong); }
+#prov-grid[data-layout="grid"] > .card.off { background: var(--panel); }
+#prov-grid[data-layout="grid"] > .card.cur { border-color: var(--accent-line); box-shadow: inset 0 2px 0 var(--accent); }
+#prov-grid[data-layout="grid"] > .card.sel { border-color: var(--accent-line); }
+#prov-grid[data-layout="grid"] > .card > .provider-actions { margin-top: auto; padding-top: 10px; border-top: 1px solid var(--border-soft); }
+#prov-grid[data-layout="grid"] .provider-connect-actions { flex-basis: 100%; margin: 0 0 2px; }
+#prov-grid[data-layout="grid"] .provider-connect-actions button { flex: 1 1 auto; }
+#prov-grid[data-layout="grid"] .provider-more-actions button { flex: 0 0 auto; }
+@container provider-library (min-width: 760px) {
+  #prov-grid:not([data-layout="grid"]) > .card {
+    grid-template-columns: minmax(0, 1fr) minmax(240px, 300px);
+    grid-template-areas: "identity meta" "content actions";
+    gap: 8px 20px; padding: 13px 16px;
+  }
+}
+@container provider-library (min-width: 1040px) {
+  #prov-grid:not([data-layout="grid"]) > .card { grid-template-columns: minmax(0, 1fr) minmax(280px, 340px); gap: 8px 26px; padding: 14px 18px; }
+  #prov-grid:not([data-layout="grid"]) .provider-info { flex-direction: row; flex-wrap: wrap; align-items: center; gap: 3px 10px; }
+  #prov-grid:not([data-layout="grid"]) .provider-actions { justify-content: flex-end; }
+}
+@container provider-library (max-width: 540px) {
+  #view-providers .channel-toolbar { align-items: flex-start; }
+  #view-providers .library-controls { display: grid; grid-template-columns: minmax(0, 1fr) auto; align-items: end; gap: 8px; width: 100%; }
+  #view-providers .filters { display: contents; }
+  #view-providers .filters label[for="provider-search"] { grid-column: 1 / -1; }
+  #view-providers .filters label[for="provider-filter"] { grid-column: 1; min-width: 0; }
+  #view-providers .layout-switch { grid-column: 2; grid-row: 2; }
+  #prov-grid:not([data-layout="grid"]) > .card { padding: 12px; }
+  #prov-grid[data-layout="grid"] { grid-template-columns: minmax(0, 1fr); }
+  #prov-grid .provider-meta .keypick { max-width: none; }
+}
+@media (max-width: 640px) {
+  #view-providers .provider-navigation { align-items: stretch; flex-wrap: wrap; gap: 8px 12px; }
+  #view-providers .provider-navigation > .apptabs { max-width: 100%; width: auto; }
+  #view-providers .provider-sections { flex: 1 0 auto; }
+  #view-providers .provider-sections button { min-height: 38px; }
+  #prov-grid[data-layout="grid"] { grid-template-columns: minmax(0, 1fr); }
+  #prov-grid .provider-actions button.provider-icon-action { min-height: 38px; }
+  #prov-grid .provider-meta .keypick { min-width: 0; max-width: 100%; }
+}
+
+/* ---- 6. Provider dialog --------------------------------------------------- */
+/* The provider form is long; a slightly wider dialog keeps label/value on one line
+   instead of every field wrapping. Grouping comes from spacing + hairline dividers. */
+#mask .modal { width: 620px; }
+#provider-form { margin-top: 4px; }
+#provider-form > label,
+#provider-form .md-panel,
+#provider-form #m-claude-fields,
+#provider-form #m-codex-fields,
+#provider-form #m-keys-wrap { margin-top: 0; }
+#provider-form > label { margin: 14px 0 5px; }
+#provider-form input[type="text"],
+#provider-form input[type="url"],
+#provider-form input[type="password"],
+#provider-form select { width: 100%; }
+#provider-form .muted { font-size: 12.5px; line-height: 1.6; }
+#m-keys-wrap { padding-top: 2px; }
+#m-keys-wrap > label { display: block; margin: 16px 0 6px; }
+/* Codex 接入方式:紧贴 Base URL,原生 radio + label,保留键盘焦点与读屏语义。 */
+#provider-form .codex-mode { margin: 12px 0 4px; padding: 0; border: 0; }
+#provider-form .codex-mode legend { padding: 0; margin-bottom: 6px; font-size: 13px; color: var(--dim); }
+#provider-form .codex-mode[hidden] { display: none; }
+.codex-mode-options { display: flex; flex-wrap: wrap; gap: 8px; }
+.codex-mode-options label {
+  display: inline-flex; align-items: center; gap: 6px;
+  min-height: 34px; padding: 5px 11px;
+  border: 1px solid var(--border); border-radius: var(--radius);
+  background: var(--panel); color: var(--text); cursor: pointer;
+}
+.codex-mode-options label:hover { background: var(--surface); }
+.codex-mode-options label.is-selected {
+  border-color: var(--accent-line); background: var(--accent-soft); color: var(--accent-text);
+}
+.codex-mode-options label.is-disabled { cursor: not-allowed; color: var(--dim); opacity: .65; }
+#provider-form .codex-mode-options input { margin: 0; width: auto; min-height: auto; flex: 0 0 auto; }
+.codex-mode-options input:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+#m-codex-mode-hint { margin: 6px 0 0; }
+#codex-model-fields[hidden] { display: none; }
+#codex-direct-fields[hidden] { display: none; }
+.codex-direct-line { display: grid; grid-template-columns: minmax(140px, .6fr) minmax(0, 2fr); gap: 12px; }
+.codex-direct-line > .field { min-width: 0; margin: 0; }
+.codex-direct-line input, .codex-direct-line select { width: 100%; min-width: 0; }
+@media (max-width: 640px) {
+  .codex-direct-line { grid-template-columns: minmax(0, 1fr); gap: 6px; }
+}
+/* 直连请求不经过 Mixrouter,自动备用只服务本机路由请求,直连时收起。 */
+body[data-client="codex"][data-codex-mode="direct"] #kf-health { display: none; }
+#m-keys .rc-line,
+#m-models-list .rc-line,
+#m-codex-models-list .rc-line { display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: 8px; align-items: center; }
+#m-keys .rc-line { grid-template-columns: minmax(120px, 0.8fr) minmax(0, 1.6fr) 32px; }
+#m-keys .rc-line .field,
+#m-models-list .rc-line .field,
+#m-codex-models-list .rc-line .field { margin: 0; }
+#m-keys .rc-line .iconbtn,
+#m-models-list .rc-line .iconbtn,
+#m-codex-models-list .rc-line .iconbtn { min-width: 32px; min-height: 32px; padding: 0; }
+#m-keys .rc-line, #m-models-list .rc-line, #m-codex-models-list .rc-line { margin-bottom: 6px; }
+#m-keys button.small, #m-claude-fields button.small, #m-codex-fields button.small { min-height: 32px; }
+
+/* Upstream model discovery panel: a bordered tool block inside the form. */
+#m-discovery { margin-top: 16px; }
+#m-discovery .md-head b { font-size: 12.5px; }
+#m-discovery .md-head .hint { font-size: 12.5px; }
+#m-discovery .md-controls > button { min-height: 32px; }
+#m-discovery .md-results.has-models {
+  max-height: 190px; overflow: auto; overscroll-behavior: contain;
+  border: 1px solid var(--border-soft); border-radius: var(--radius);
+  background: var(--surface); padding: 3px 0;
+}
+#m-direct, #m-dropimg { margin-right: 6px; }
+#provider-form label.chk { margin: 12px 0 4px; line-height: 1.55; }
+
+@media (max-width: 640px) {
+  #mask .modal { width: 100%; --modal-pad: 18px; --modal-pad-x: 16px; }
+  #m-keys .rc-line { grid-template-columns: minmax(0, 1fr) 32px; }
+  #m-keys .rc-line .field:first-child { grid-column: 1 / -1; }
+  #m-discovery .md-controls { align-items: stretch; }
+  #m-discovery .md-controls > .md-search { flex-basis: 100%; }
+}
+
+/* ---- 7. Codex client panel on this page ----------------------------------- */
+/* Two slots, one threshold panel: title beside the controls, facts on one line,
+   explanation folded. Help text is reference material and opens on demand. */
+#view-providers .codex-models {
+  grid-template-columns: minmax(0, 1fr) auto;
+  gap: 10px 16px; padding-bottom: 11px; margin-bottom: 10px;
+}
+/* 头行:说明在左、生效状态在右(#codex-model-status 原本在底部单独一行)。其余块占满整行。 */
+#view-providers .codex-models > *,
+#view-providers .codex-models > .model-fields > * { grid-column: 1 / -1; }
+#view-providers .codex-models > .hint { grid-column: 1; font-size: 12.5px; line-height: 1.55; align-self: center; }
+#view-providers .codex-models > .model-actions {
+  order: -1; grid-column: 2; margin: 0; justify-content: flex-end; text-align: right;
+  max-width: 420px; font-size: 12.5px; color: var(--dim);
+}
+#view-providers #codex-model-status.ok { color: var(--ok-text); }
+#view-providers #codex-model-status.warn { color: var(--warn-text); }
+#view-providers #codex-model-status.err { color: var(--err-text); }
+/* main 与 reviewer 连排,阈值卡作为次级块放在两行之后。 */
+#view-providers #codex-slot-reviewer { order: 1; }
+#view-providers #codex-compact-panel { order: 2; margin-top: 4px; }
+#view-providers #codex-config-details { order: 3; }
+/* 直连:渠道名是控件标签,和下拉同一行。 */
+#view-providers .codex-direct-line { align-items: center; }
+#view-providers .codex-direct-line > .slot-ident { align-self: center; }
+#view-providers .codex-direct-line > .direct-control { flex-direction: row; align-items: center; gap: 10px; }
+#view-providers .direct-control > .direct-provider {
+  flex: 0 1 auto; max-width: 40%; min-width: 0;
+  white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+  font-size: 13px; color: var(--dim);
+}
+#view-providers .direct-control > select,
+#view-providers .direct-control > input { flex: 1 1 0; width: auto; }
+#view-providers .direct-control > button { flex: 0 0 auto; }
+#view-providers .codex-compact {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  grid-template-areas:
+    "head controls"
+    "facts facts"
+    "help status";
+  gap: 6px 14px; align-items: center;
+  padding: 11px 13px;
+}
+#view-providers .codex-compact-head { grid-area: head; margin-bottom: 0; }
+#view-providers .codex-compact-controls { grid-area: controls; flex-wrap: nowrap; align-items: flex-end; gap: 6px 8px; }
+#view-providers .codex-compact-controls .field { flex: 0 1 170px; }
+#view-providers .codex-compact-controls button { white-space: nowrap; }
+#view-providers #codex-compact-facts { grid-area: facts; min-width: 0; }
+#view-providers .codex-compact .prov-help { grid-area: help; min-width: 0; }
+#view-providers #codex-compact-status { grid-area: status; justify-self: end; text-align: right; margin: 0; font-size: 12.5px; }
+#view-providers .codex-compact-facts dl { margin: 0; gap: 4px 18px; }
+#view-providers .codex-compact .prov-help > summary { font-size: 12.5px; padding: 0; }
+#view-providers .prov-help > summary {
+  font-size: 12.5px; padding: 4px 0; min-height: 32px;
+  display: list-item; list-style-position: inside;
+}
+#view-providers .prov-help > .hint { font-size: 12.5px; line-height: 1.65; margin: 6px 0 0; }
+#view-providers #codex-compact-warnings { font-size: 12.5px; }
+#view-providers #codex-config-details .config-facts { margin: 8px 0 0; }
+#view-providers #codex-config-details .config-warnings { font-size: 12.5px; line-height: 1.65; margin: 8px 0 0; padding-left: 18px; }
+
+@media (max-width: 860px) {
+  #liveinfo .current-config,
+  #liveinfo .current-config.codex-config { grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 12px 0; }
+  #liveinfo .current-config > div { padding: 0 12px; }
+  #liveinfo .current-config > div:nth-child(odd) { padding-left: 0; border-left: 0; }
+  #liveinfo .current-config > div:nth-child(even) { padding-right: 0; }
+  #view-providers .codex-models > .hint,
+  #view-providers .codex-models > .model-actions { grid-column: 1 / -1; }
+  #view-providers .codex-models > .model-actions { justify-content: flex-start; text-align: left; max-width: none; }
+  #view-providers .codex-compact {
+    grid-template-columns: minmax(0, 1fr);
+    grid-template-areas: "head" "controls" "facts" "help" "status";
+  }
+  #view-providers .codex-compact-controls { flex-wrap: wrap; }
+  #view-providers .codex-compact-controls .field { flex: 1 1 100%; }
+  #view-providers #codex-compact-status { justify-self: start; text-align: left; }
+}
+
+/* ---- 8. Slot disclosure summary ------------------------------------------- */
+/* One pill per distinct destination. Slot names share the pill instead of repeating
+   identical channel/model facts five times; the expanded table remains the editor. */
+#slots-details > summary .slots-summary {
+  display: flex; flex-wrap: wrap; gap: 6px; margin: 10px 0 0; min-width: 0;
+}
+#slots-details > summary .slots-summary .tag {
+  display: inline-flex; align-items: center; min-height: 28px; padding: 4px 10px;
+  margin: 0; max-width: 100%; white-space: normal; overflow-wrap: anywhere;
+  font: 12px/1.5 var(--mono); color: var(--text);
+  background: var(--panel); border-color: var(--border-soft); border-radius: var(--radius-pill);
+}
+#slots-details > summary .slots-summary .tag.unset { color: var(--dim); border-style: dashed; }
+#slots-details > summary .slots-summary:empty,
+#slots-details[open] > summary .slots-summary { display: none; }
+
+/* ---- 9. Claude slot table ------------------------------------------------- */
+/* 每行右侧控件上方有「渠道 / 落点模型」小标签:身份列按行中线居中会比下拉高出半个标签。
+   贴底对齐到下拉那一行,行与行之间留出间距,不让下一行标签顶住上一行下拉。 */
+#slots-rows { display: grid; gap: 12px; }
+#slots-rows > .rc-line > .slot-ident { align-self: flex-end; min-height: var(--control-h); justify-content: center; }
+#slots-rows > .rc-line > .slot-state,
+#slots-rows > .rc-line > .iconbtn { align-self: flex-end; min-height: var(--control-h); display: inline-flex; align-items: center; }

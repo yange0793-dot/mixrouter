@@ -104,6 +104,57 @@ test('请求:tool_use 变 assistant.tool_calls,同一条消息里的文本不丢
   assert.strictEqual(m.tool_calls[0].function.arguments, '{"tz":"CST"}');
 });
 
+// DeepSeek 思考模式:请求带 tools 时,此前每个 assistant 轮次都要回传 reasoning_content。
+test('请求:thinking 明文回传成 assistant.reasoning_content,调工具与不调工具的轮次都带', () => {
+  const stats = {};
+  const out = wire.anthropicToChat({
+    model: 'deepseek-v4.1-flash', tools: [{ name: 'get_time', input_schema: { type: 'object', properties: {} } }],
+    messages: [
+      { role: 'user', content: '几点?' },
+      { role: 'assistant', content: [
+        { type: 'thinking', thinking: '先查时区。', signature: '' },
+        { type: 'tool_use', id: 'tu1', name: 'get_time', input: {} },
+      ] },
+      { role: 'user', content: [{ type: 'tool_result', tool_use_id: 'tu1', content: '12:00' }] },
+      { role: 'assistant', content: [
+        { type: 'thinking', thinking: '已拿到。', signature: 'sig-from-anthropic' },
+        { type: 'thinking', thinking: '再整理。', signature: '' },
+        { type: 'text', text: '现在 12 点' },
+      ] },
+      { role: 'user', content: '谢谢' },
+    ],
+  }, { stats });
+  assert.deepStrictEqual(out.messages.map(m => m.role), ['user', 'assistant', 'tool', 'assistant', 'user']);
+  const [, call, , answer] = out.messages;
+  assert.strictEqual(call.reasoning_content, '先查时区。');
+  assert.strictEqual(call.content, '');
+  assert.strictEqual(call.tool_calls[0].id, 'tu1');
+  assert.strictEqual(answer.reasoning_content, '已拿到。\n再整理。');
+  assert.strictEqual(answer.content, '现在 12 点');
+  assert.ok(!JSON.stringify(out).includes('sig-from-anthropic'), '签名不回上游');
+  assert.deepStrictEqual(stats, { think: 3, reasoning: 2 });
+});
+
+test('请求:没有可读思考的 assistant 轮次不补 reasoning_content,tool_calls 照旧', () => {
+  const stats = {};
+  const out = wire.anthropicToChat({
+    model: 'deepseek-v4.1-flash', messages: [
+      { role: 'user', content: '几点?' },
+      { role: 'assistant', content: [
+        { type: 'thinking', thinking: '  ', signature: '' },
+        { type: 'redacted_thinking', data: 'opaque' },
+        { type: 'tool_use', id: 'tu1', name: 'get_time', input: {} },
+      ] },
+      { role: 'user', content: [{ type: 'tool_result', tool_use_id: 'tu1', content: '12:00' }] },
+    ],
+  }, { stats });
+  const call = out.messages[1];
+  assert.strictEqual(Object.hasOwn(call, 'reasoning_content'), false, '不编造思考,也不塞空串');
+  assert.strictEqual(call.tool_calls.length, 1);
+  assert.strictEqual(call.tool_calls[0].id, 'tu1');
+  assert.deepStrictEqual(stats, { think: 1 }); // 计数照记:日志能看出「客户端回传了但没内容」
+});
+
 test('请求:tool_result 变独立 role:tool 消息,并排在用户补充文本前面', () => {
   const out = wire.anthropicToChat({
     model: 'm', messages: [
@@ -151,6 +202,46 @@ test('请求:顶层图片走 image_url data URI', () => {
   assert.strictEqual(c[1].image_url.url, 'data:image/png;base64,AAAA');
 });
 
+test('请求:tool_result 里的图片提成独立 user 消息,文字留在 tool 消息', () => {
+  const out = wire.anthropicToChat({
+    model: 'm', messages: [{ role: 'user', content: [{
+      type: 'tool_result', tool_use_id: 'tu_img',
+      content: [
+        { type: 'text', text: '截图:' },
+        { type: 'image', source: { type: 'base64', media_type: 'image/png', data: 'AAAA' } },
+        { type: 'image', source: { type: 'url', url: 'https://img.example/a.png' } },
+      ],
+    }] }],
+  });
+  assert.strictEqual(out.messages[0].role, 'tool');
+  assert.strictEqual(out.messages[0].content, '截图:', '文字必须留在对应的 tool 消息里');
+  assert.deepStrictEqual(out.messages[1], { role: 'user', content: [
+    { type: 'image_url', image_url: { url: 'data:image/png;base64,AAAA' } },
+    { type: 'image_url', image_url: { url: 'https://img.example/a.png' } },
+  ] }, 'tool_result 里的图不能被静默丢掉,按原序跟在 tool 消息后');
+});
+
+test('请求:无法表达的图片不生成空 data URI,降级为说明文字', () => {
+  const out = wire.anthropicToChat({
+    model: 'm', messages: [{ role: 'user', content: [
+      { type: 'image', source: { type: 'base64', media_type: 'image/png', data: '' } },
+      { type: 'text', text: '后文' },
+    ] }],
+  });
+  assert.strictEqual(out.messages[0].content[0].text, '[图片:该图片格式转不成上游可收的 image_url,此处只保留文字]');
+  assert.strictEqual(out.messages[0].content[1].text, '后文');
+  assert.ok(!JSON.stringify(out).includes('base64,'), '空 data URI 发上去就是坏图');
+  // tool_result 里的无效 URL 同样降级,不能把相对路径当 image_url 发出去
+  const tool = wire.anthropicToChat({
+    model: 'm', messages: [{ role: 'user', content: [{
+      type: 'tool_result', tool_use_id: 'tu_bad',
+      content: [{ type: 'image', source: { type: 'url', url: '/relative.png' } }],
+    }] }],
+  });
+  assert.strictEqual(tool.messages[0].content, '[图片:该图片格式转不成上游可收的 image_url,此处只保留文字]');
+  assert.ok(!tool.messages.some(m => m.role === 'user' && Array.isArray(m.content) && m.content.some(c => c.type === 'image_url')));
+});
+
 // ---------------------------------------------------------------- 非流响应
 test('非流:文本 + usage 减掉缓存命中(Anthropic 口径)', () => {
   const msg = wire.chatToAnthropic({
@@ -163,6 +254,19 @@ test('非流:文本 + usage 减掉缓存命中(Anthropic 口径)', () => {
   assert.strictEqual(msg.usage.input_tokens, 20, 'prompt_tokens 含缓存命中,不减掉就会按全价计');
   assert.strictEqual(msg.usage.output_tokens, 13);
   assert.strictEqual(msg.usage.cache_read_input_tokens, 5);
+});
+
+test('非流:上游把 content 回成多模态数组时正文不丢', () => {
+  const msg = wire.chatToAnthropic({
+    choices: [{ index: 0, finish_reason: 'stop', message: { role: 'assistant', content: [
+      { type: 'text', text: '前半' },
+      { type: 'text', text: '后半' },
+    ] } }],
+  }, 'm');
+  assert.strictEqual(msg.content.length, 1);
+  assert.strictEqual(msg.content[0].type, 'text');
+  assert.strictEqual(msg.content[0].text, '前半后半', '数组形状的 content 只认字符串就会整段丢掉');
+  assert.strictEqual(msg.stop_reason, 'end_turn');
 });
 
 test('非流:tool_calls 变 tool_use 块,stop_reason=tool_use', () => {
@@ -535,7 +639,7 @@ function rawRequest(port, method, reqPath, { headers = {}, body } = {}) {
     const data = body === undefined ? null : (typeof body === 'string' ? body : JSON.stringify(body));
     const creq = http.request({
       hostname: '127.0.0.1', port, method, path: reqPath,
-      headers: { ...(data ? { 'Content-Length': Buffer.byteLength(data) } : {}), ...headers },
+      headers: { ...(data ? { 'Content-Type': 'application/json', 'Content-Length': Buffer.byteLength(data) } : {}), ...headers },
     }, cres => {
       const cs = [];
       cres.on('data', c => cs.push(c));
@@ -560,10 +664,10 @@ test('e2e setup:chat 型 Claude 渠道 + mock 上游', async () => {
     }],
     codex: [],
   }));
-  fs.writeFileSync(path.join(TMP, 'routes.json'), JSON.stringify({
-    rules: [{ id: 'r1', match: 'claude-opus', provider: 'p1', model: 'glm-5.3-flash', enabled: true }],
-    default: { provider: 'p1', model: 'glm-5.3-flash' },
-  }));
+  // 通用 match/default 规则已删除:Claude 组固定槽位 main 钉到 p1,落点模型是该网关的 glm-5.3-flash。
+  fs.writeFileSync(path.join(TMP, 'routes.json'), JSON.stringify({ rules: [] }));
+  fs.writeFileSync(path.join(TMP, 'slots.json'), JSON.stringify({ version: 1,
+    claude: { main: { provider: 'p1', model: 'glm-5.3-flash' } }, codex: {} }));
   mod = require('../mixrouter.js');
   proxySrv = await mod.listen(0, mod.proxyHandler);
   uiSrv = await mod.listen(0, mod.apiHandler);
@@ -576,7 +680,7 @@ test('e2e setup:chat 型 Claude 渠道 + mock 上游', async () => {
 test('e2e 非流式:messages 翻成 chat 发上游,整包 JSON 翻回 Anthropic', async () => {
   const before = mock.requests.length;
   const r = await rawRequest(proxyPort, 'POST', '/v1/messages', {
-    body: { model: 'claude-opus-5', max_tokens: 64, messages: [{ role: 'user', content: '你好' }] },
+    body: { model: 'mixr-main', max_tokens: 64, messages: [{ role: 'user', content: '你好' }] },
   });
   assert.strictEqual(r.status, 200);
   const seen = mock.requests[before];
@@ -594,10 +698,45 @@ test('e2e 非流式:messages 翻成 chat 发上游,整包 JSON 翻回 Anthropic'
   assert.strictEqual(j.usage.cache_read_input_tokens, 4);
 });
 
+test('e2e Claude 速度档:chat 转换后写 service_tier,关闭后不写', async t => {
+  const prov = mod._state.store.claude.find(p => p.id === 'p1');
+  t.after(() => { delete prov.claude_speed_mode; });
+  const body = { model: 'mixr-main', max_tokens: 64, messages: [{ role: 'user', content: '你好' }] };
+  const send = () => rawRequest(proxyPort, 'POST', '/v1/messages', { body });
+
+  let before = mock.requests.length;
+  let r = await send();
+  assert.strictEqual(r.status, 200);
+  assert.strictEqual(mock.requests[before].url, '/v1/chat/completions');
+  assert.strictEqual(mock.requests[before].body.model, 'glm-5.3-flash', '速度档不能改写模型');
+  assert.strictEqual(Object.hasOwn(mock.requests[before].body, 'service_tier'), false);
+
+  prov.claude_speed_mode = 'fast';
+  before = mock.requests.length;
+  r = await send();
+  assert.strictEqual(r.status, 200);
+  assert.strictEqual(mock.requests[before].body.model, 'glm-5.3-flash');
+  assert.strictEqual(mock.requests[before].body.service_tier, 'fast');
+
+  prov.claude_speed_mode = 'ultrafast';
+  before = mock.requests.length;
+  r = await send();
+  assert.strictEqual(r.status, 200);
+  assert.strictEqual(mock.requests[before].body.model, 'glm-5.3-flash');
+  assert.strictEqual(mock.requests[before].body.service_tier, 'ultrafast');
+
+  delete prov.claude_speed_mode;
+  before = mock.requests.length;
+  r = await send();
+  assert.strictEqual(r.status, 200);
+  assert.strictEqual(mock.requests[before].body.model, 'glm-5.3-flash');
+  assert.strictEqual(Object.hasOwn(mock.requests[before].body, 'service_tier'), false, '关闭后不得残留旧档位');
+});
+
 test('e2e 流式:客户端要流,收 Anthropic SSE 事件序列', async () => {
   const before = mock.requests.length;
   const r = await rawRequest(proxyPort, 'POST', '/v1/messages', {
-    body: { model: 'claude-opus-5', max_tokens: 64, stream: true, messages: [{ role: 'user', content: '你好' }] },
+    body: { model: 'mixr-main', max_tokens: 64, stream: true, messages: [{ role: 'user', content: '你好' }] },
   });
   assert.strictEqual(r.status, 200);
   assert.ok(r.headers['content-type'].includes('text/event-stream'));
@@ -613,7 +752,7 @@ test('e2e 流式:客户端要流,收 Anthropic SSE 事件序列', async () => {
 test('e2e:count_tokens 在 chat 线上本地估算,不打上游', async () => {
   const before = mock.requests.length;
   const r = await rawRequest(proxyPort, 'POST', '/v1/messages/count_tokens', {
-    body: { model: 'claude-opus-5', messages: [{ role: 'user', content: '数一下这段的 token' }] },
+    body: { model: 'mixr-main', messages: [{ role: 'user', content: '数一下这段的 token' }] },
   });
   assert.strictEqual(r.status, 200);
   assert.ok(JSON.parse(r.text).input_tokens >= 1);
@@ -632,4 +771,55 @@ test('e2e:测试探活走 /v1/models 而不是裸 /models', async () => {
   // 路径对不对由 mock 决定:mock 只认含 /models 的 GET;裸拼接会 404
   const j = JSON.parse(r.text);
   assert.strictEqual(j.ok, true, `探活应通过(mock 的 GET /v1/models 回 200): ${r.text.slice(0, 200)}`);
+});
+
+test('请求:swe-2-max 不收 reasoning_effort,chat 线只丢这一个字段', () => {
+  // 实测 2026-10-01 Peach swe-2-max:不带 200,带 reasoning_effort 回 400
+  // `reasoning_effort is not supported by this provider adapter`
+  const r = wire.anthropicToChat({ model: 'swe-2-max', max_tokens: 100, output_config: { effort: 'high' },
+    messages: [{ role: 'user', content: '你好' }] });
+  assert.strictEqual(r.reasoning_effort, undefined);
+  assert.ok(r.messages.length > 0, '其余字段照常转换');
+  // 同名不同家:deepseek-flash 在 chat 线照收(aitoken 实测),不受这份清单影响
+  assert.strictEqual(wire.anthropicToChat({ model: 'deepseek-flash', max_tokens: 100,
+    output_config: { effort: 'low' }, messages: [{ role: 'user', content: '你好' }] }).reasoning_effort, 'low');
+});
+
+// ---------------------------------------------------------------- EOF 残行
+// 最后一行 data: 没有换行收尾(上游把 [DONE]/finish_reason 和 res.end() 写在一起)。
+test('流式:末行 [DONE] 没有换行收尾,EOF 仍按成功收尾', async () => {
+  const up = upstreamFake(); const res = sink();
+  const p = relay(up, res, { mayRetry: false });
+  up.write(sse({ id: 'c1', choices: [{ index: 0, delta: { content: '好' } }] }));
+  up.write(sse({ id: 'c1', choices: [{ index: 0, delta: {}, finish_reason: 'stop' }],
+    usage: { prompt_tokens: 5, completion_tokens: 1 } }));
+  up.end('data: [DONE]'); // 无换行
+  const r = await p;
+
+  assert.strictEqual(r.aborted, false, '残行里的 [DONE] 是正式终态');
+  assert.ok(res.text.includes('event: message_stop'));
+  assert.strictEqual(r.usage.output_tokens, 1);
+});
+
+test('流式:末行只有 finish_reason 且没有换行收尾,EOF 仍按成功收尾', async () => {
+  const up = upstreamFake(); const res = sink();
+  const p = relay(up, res, { mayRetry: false });
+  up.write(sse({ id: 'c1', choices: [{ index: 0, delta: { content: '好' } }] }));
+  up.end(`data: ${JSON.stringify({ id: 'c1', choices: [{ index: 0, delta: {}, finish_reason: 'stop' }] })}`);
+  const r = await p;
+
+  assert.strictEqual(r.aborted, false);
+  assert.ok(res.text.includes('event: message_stop'));
+});
+
+test('流式:末行 JSON 真截断仍判夭折', async () => {
+  const up = upstreamFake(); const res = sink();
+  const p = relay(up, res, { mayRetry: false });
+  up.write(sse({ id: 'c1', choices: [{ index: 0, delta: { content: '半截' } }] }));
+  up.end('data: {"choices":[{"delta":{"content":"半截"');
+  const r = await p;
+
+  assert.strictEqual(r.aborted, true);
+  assert.ok(!res.text.includes('event: message_stop'));
+  assert.ok(res.text.includes('event: error'));
 });

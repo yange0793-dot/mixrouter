@@ -194,16 +194,16 @@ function chatReply(res, body, model, text) {
 }
 
 // ------------------------------------------------------------------ 临时配置
-// logs/ 这一层必须自己建。mixrouter.js 写请求日志是「有就追加、写不动就算了」
-// (logRequest 里 try/catch 吞掉),它**不会**创建 DATA_DIR/logs;仓库自带的那份是
-// scripts/launchd-run.sh 里 `mkdir -p ... logs` 建的,而 test/ 下几个用例也都是自己先
-// mkdir 好再断言。所以 MIXR_DATA_DIR 指向干净目录时请求日志会静默不落盘,控制台的内存
-// ring 却照常有数据——只看 UI 看不出来。这里显式建目录,把「日志落盘」当验收行为。
+// logs/ 这一层这里**仍然自己建**,但它已经不是"日志能不能落盘"的前提了:
+// 请求日志目录现在由 lib/observability/request-log.js 在首次 append 时自己建(0700,
+// 见 test/request-log.test.js「首次 append 才建目录与文件」),require 它零副作用。
+// 保留这句 mkdir 是为了把「日志落盘」当成**被验收的行为**——目录先摆好,后面
+// 「请求日志确实落在临时数据目录里」那条断言才是在验落盘本身,而不是在验建目录。
 function writeTmpConfig(dataDir, upstreamBase) {
   fs.mkdirSync(path.join(dataDir, 'logs'), { recursive: true });
   const providers = {
     version: 2,
-    current: { claude: null, codex: null, zcode: null },
+    current: { claude: null, codex: null },
     claude: [
       { id: 'p-auth', name: 'smoke-anthropic', base_url: upstreamBase, api_key: KEY_CLAUDE_A,
         enabled: true, models: ['up-model-a'], ua: '', note: 'smoke' },
@@ -217,6 +217,9 @@ function writeTmpConfig(dataDir, upstreamBase) {
         enabled: true, model: 'gpt-smoke', wire_api: 'responses', drop_images: false, note: 'smoke' },
     ],
   };
+  // routes.json 仍按**旧格式**落一份(含通用规则与兜底):这是"历史磁盘数据"的夹具。
+  // 分发改由精确槽位与已登记模型决定,这些规则不再执行 —— 但启动与请求都不许把它们
+  // 删掉或改写(见下面「历史 routes.json 逐字节未动」那条断言)。
   const routes = {
     rules: [
       { id: 'r-auth', match: 'smoke-a', provider: 'p-auth', model: 'up-model-a', pool: [], strategy: 'round_robin', priority: 0, when: {}, enabled: true, app: 'claude' },
@@ -232,10 +235,11 @@ function writeTmpConfig(dataDir, upstreamBase) {
 
 // 子进程环境:先清掉调用方 shell 里所有 MIXR_/MIXROUTER_/MIXUI_ 残值,再显式给本次要用的
 // ——调用方 shell 里一个陈旧的 MIXR_DATA_DIR 就能让"隔离"变成写真实数据目录。
+// DSH_HOME 同理,但它是已移除的 Harness 集成留下的名字,不带前缀,只能按名剔。
 function childEnv(ports, dirs) {
   const env = {};
   for (const [k, v] of Object.entries(process.env)) {
-    if (/^(MIXR_|MIXROUTER_|MIXUI_)/.test(k)) continue;
+    if (/^(MIXR_|MIXROUTER_|MIXUI_)/.test(k) || k === 'DSH_HOME') continue;
     env[k] = v;
   }
   return {
@@ -244,9 +248,6 @@ function childEnv(ports, dirs) {
     MIXR_DATA_DIR: dirs.data,
     MIXR_CLAUDE_SETTINGS: path.join(dirs.home, '.claude', 'settings.json'),
     MIXR_CODEX_CONFIG: path.join(dirs.home, '.codex', 'config.toml'),
-    MIXR_ZCODE_CONFIG: path.join(dirs.home, '.zcode', 'v2', 'config.json'),
-    MIXR_IMAGE_INBOX: path.join(dirs.home, '.claude', 'vision-inbox'),
-    MIXR_VISION_HELPER: path.join(dirs.home, '.claude', 'bin', 'grok-vision'), // 故意不存在
     MIXR_UPSTREAM_PROXY: '',                           // 明确的空值:不回落到调用方 shell 的隧道
     MIXR_SESSION_LABEL: '0',
     MIXROUTER_PORT: String(ports.proxy),
@@ -279,7 +280,15 @@ async function waitHealthy(port, child, state, logs, deadlineMs = 20000) {
 // 就继续往那个口发请求:如果那个口上跑的是别的实例(用户正在用的那个),后面的 POST 就会
 // 打到**别人的真渠道**上去,那正是这套隔离要防的事。所以这里是 throw 而不是 step()。
 // /healthz 回 200 只说明那个口上有个 mixrouter 在跑,说明不了是谁:freePort 探完就关,
-// 到子进程 bind 之间端口可能被抢走。pid 与自报端口三项全对才算这个口是本次这个 child 的。
+// 到子进程 bind 之间端口可能被抢走。
+//
+// 判据的分量并不一样,**别把后两条当成"独立读到了真实端口"**:
+//   · pid 对得上 —— 这是**真正的归属证据**:应答者就是本次拉起的那个 child。
+//   · proxy_port / ui_port 对得上 —— 这是**接线一致性**检查。本脚本把探到的具体端口经
+//     MIXROUTER_PORT/MIXUI_PORT 传给子进程,而 /api/state 回的正是这对配置常量,
+//     所以这里比的是"子进程有没有按我们给的口起";它**不会**在端口被抢走时救场
+//     (那种情况由 pid 那条拦下)。若脚本改传 0,这两条就恒真、等于没查(见 docs 的 §2)。
+// 预探 + pid 这套**不消除** TOCTOU:探到 bind 之间那个窗口真实存在,只是抢输了会被明确判 FAIL。
 async function assertPortsOwned(child, state, ports, logs) {
   if (state.spawnError) throw new Error(`子进程起不来:${state.spawnError.message}\n${logs()}`);
   const pid = child.pid;
@@ -336,6 +345,8 @@ async function main() {
     //    不拿真实 ~/.claude 做这件事——那是运行中用户的文件,别的会话正常改写会让它误报,
     //    而且本轮边界本来就不读真配置。
     writeTmpConfig(dirs.data, upstreamBase);
+    // 启动前把这份**旧格式** routes.json 存一份字节:后面的请求与启动流程都不许改写它。
+    const legacyRoutes = fs.readFileSync(path.join(dirs.data, 'routes.json'), 'utf8');
     const claudeCfg = path.join(dirs.home, '.claude', 'settings.json');
     fs.mkdirSync(path.dirname(claudeCfg), { recursive: true });
     const sentinel = '{\n  "env": {\n    "SMOKE_SENTINEL": "untouched"\n  }\n}\n';
@@ -412,6 +423,12 @@ async function main() {
         must(typeof p.base_url === 'string' && p.base_url.includes(String(mockPort)), `渠道 ${p.id} 的 base_url 不是 mock 上游`);
       }
       must(!/sk-smoke/.test(r.text), '/api/state 里仍出现 sk-smoke 前缀');
+      // 瘦身后的快照契约:通用规则与已移除客户端不能再从 /api/state 冒出来。
+      // 前端若还按老形状读,这里的 key 就是唯一能提前拦住它的地方。
+      for (const gone of ['routes', 'routes_revision']) must(!Object.hasOwn(j, gone), `/api/state 不该再有 ${gone}`);
+      must(!Object.hasOwn(j.live || {}, 'zcode'), '/api/state 的 live 里不该再有 zcode');
+      must(!Object.hasOwn(j.current || {}, 'zcode'), '/api/state 的 current 里不该再有 zcode');
+      must(!(j.router && Object.hasOwn(j.router, 'zcode_base')), '/api/state 的 router 里不该再有 zcode_base');
     });
     await step('/api/health:只读健康视图可读', async () => {
       const r = await req(uiPort, 'GET', '/api/health');
@@ -429,7 +446,9 @@ async function main() {
     });
 
     // ---- 7) Anthropic 一进一出(直通)
-    const NOSTREAM = { model: 'smoke-a', max_tokens: 16, messages: [{ role: 'user', content: 'ping' }] };
+    // 请求模型名就是该渠道**登记的精确模型名** —— 分发只认精确槽位与已登记模型,
+    // 旧的冒烟名(smoke-a/b/c)在没有匹配规则之后不会再被分发到任何渠道。
+    const NOSTREAM = { model: 'up-model-a', max_tokens: 16, messages: [{ role: 'user', content: 'ping' }] };
     const anthHeaders = { 'Content-Type': 'application/json', 'anthropic-version': '2023-06-01' };
     await step('Anthropic 非流式:messages → 上游 /v1/messages,响应回到 message 形状', async () => {
       const n = mock.seen.length;
@@ -463,7 +482,7 @@ async function main() {
     await step('Claude 组 wire_api=responses:客户端说 Anthropic,出站打到 /v1/responses 并翻回来', async () => {
       const n = mock.seen.length;
       const r = await req(proxyPort, 'POST', '/v1/messages', {
-        headers: anthHeaders, body: { model: 'smoke-b', max_tokens: 16, messages: [{ role: 'user', content: 'ping' }] } });
+        headers: anthHeaders, body: { model: 'up-model-b', max_tokens: 16, messages: [{ role: 'user', content: 'ping' }] } });
       eq(r.status, 200, 'status');
       const j = JSON.parse(r.text);
       eq(j.type, 'message', 'type');
@@ -479,7 +498,7 @@ async function main() {
     await step('Claude 组 wire_api=chat:出站打到 /v1/chat/completions,整包翻回 Anthropic', async () => {
       const n = mock.seen.length;
       const r = await req(proxyPort, 'POST', '/v1/messages', {
-        headers: anthHeaders, body: { model: 'smoke-c', max_tokens: 16, messages: [{ role: 'user', content: 'ping' }] } });
+        headers: anthHeaders, body: { model: 'up-model-c', max_tokens: 16, messages: [{ role: 'user', content: 'ping' }] } });
       eq(r.status, 200, 'status');
       const j = JSON.parse(r.text);
       eq(j.type, 'message', 'type');
@@ -492,7 +511,7 @@ async function main() {
     });
     await step('Claude 组 wire_api=chat 流式:chat 的 finish_reason 终态要翻成 Anthropic 收尾', async () => {
       const r = await req(proxyPort, 'POST', '/v1/messages', {
-        headers: anthHeaders, body: { model: 'smoke-c', max_tokens: 16, messages: [{ role: 'user', content: 'ping' }], stream: true } });
+        headers: anthHeaders, body: { model: 'up-model-c', max_tokens: 16, messages: [{ role: 'user', content: 'ping' }], stream: true } });
       eq(r.status, 200, 'status');
       must(String(r.headers['content-type']).includes('text/event-stream'), `content-type 不是 SSE:${r.headers['content-type']}`);
       must(r.text.includes(MOCK_PREFIX + 'up-model-c'), 'SSE 里没有正文');
@@ -549,6 +568,57 @@ async function main() {
       const body = fs.readFileSync(f, 'utf8');
       must(!body.includes(KEY_CLAUDE_A), 'requests.jsonl 里落进了原始 Key');
       must(body.trim().split('\n').length >= 5, 'requests.jsonl 行数偏少');
+    });
+    await step('模型诊断与方案接口可读,分类统计不替代真实用量', async () => {
+      const requests = await req(uiPort, 'GET', '/api/insights/requests?limit=50');
+      eq(requests.status, 200, 'insights requests status');
+      const rows = JSON.parse(requests.text).requests;
+      must(rows.some(row => row.context && row.context.serialized_bytes > 0), '缺少真实代理的上下文统计');
+      must(rows.some(row => row.upstream_model), '缺少原始上游模型观察');
+      for (const row of rows.filter(row => row.context))
+        must(Object.values(row.context).every(value => typeof value === 'number'), '上下文只能保存数字');
+      for (const endpoint of ['/api/insights/models', '/api/profiles'])
+        eq((await req(uiPort, 'GET', endpoint)).status, 200, endpoint);
+      for (const asset of ['/js/insights.js', '/styles/insights.css', '/js/profiles.js', '/styles/profiles.css'])
+        eq((await req(uiPort, 'GET', asset)).status, 200, asset);
+      for (const name of ['profiles.json', 'model-specs.json'])
+        must(!fs.existsSync(path.join(dirs.data, name)), '只读访问不应创建 ' + name);
+    });
+    await step('历史 routes.json(含旧通用规则)逐字节未动:启动与请求都不改写磁盘数据', () => {
+      eq(fs.readFileSync(path.join(dirs.data, 'routes.json'), 'utf8'), legacyRoutes,
+        '旧 routes.json 在启动/转发之后被改写了');
+    });
+    // 这一步**会写盘**(压缩规则是唯一还能改路由配置的入口),所以必须排在
+    // 「历史 routes.json 逐字节未动」之后 —— 反过来会把那条断言弄成假绿。
+    await step('压缩规则是唯一写入口:GET/POST /api/compact 可用,PUT /api/routes 固定 410', async () => {
+      const got = await req(uiPort, 'GET', '/api/compact');
+      eq(got.status, 200, 'GET /api/compact status');
+      const before = JSON.parse(got.text).compact;
+      must(before && typeof before.revision === 'string', 'GET /api/compact 必须带 revision');
+      const post = await req(uiPort, 'POST', '/api/compact', { headers: { 'Content-Type': 'application/json' },
+        body: { provider: 'p-auth', model: 'up-model-a', expected_revision: before.revision } });
+      eq(post.status, 200, 'POST /api/compact status');
+      const after = JSON.parse(post.text).compact;
+      must(after.selection && after.selection.provider === 'p-auth' && after.selection.model === 'up-model-a',
+        `POST /api/compact 没落下选择:${JSON.stringify(after.selection)}`);
+      must(after.revision !== before.revision, 'POST /api/compact 之后 revision 必须变化');
+      const reread = JSON.parse((await req(uiPort, 'GET', '/api/compact')).text).compact;
+      must(reread.selection && reread.selection.provider === 'p-auth', 'GET /api/compact 读不回刚写下的选择');
+      // 旧入口必须 410 而不是 404:旧控制台/脚本看到的是"功能被移除",不是"路径写错"。
+      const put = await req(uiPort, 'PUT', '/api/routes', { headers: { 'Content-Type': 'application/json' },
+        body: { rules: [], default: {} } });
+      eq(put.status, 410, 'PUT /api/routes 必须回 410');
+      must(/压缩设置|已移除/.test(put.text), `410 要说清去哪改,实得 ${put.text.slice(0, 120)}`);
+      // 写完之后磁盘上确实换了内容:routes.json 是压缩规则的存储,不再只是历史残留。
+      const disk = JSON.parse(fs.readFileSync(path.join(dirs.data, 'routes.json'), 'utf8'));
+      must(Array.isArray(disk.rules) && disk.rules.length > 0, '写盘后 routes.json 里应有压缩规则');
+    });
+    await step('已移除的 Harness 端点不再存在:/api/harness 与 /harness/v1/* 都不服务', async () => {
+      eq((await req(uiPort, 'GET', '/api/harness')).status, 404, 'GET /api/harness');
+      eq((await req(uiPort, 'PUT', '/api/harness', { headers: anthHeaders, body: {} })).status, 404, 'PUT /api/harness');
+      eq((await req(proxyPort, 'POST', '/harness/v1/messages', { headers: anthHeaders,
+        body: { ...NOSTREAM, model: 'mixr-harness-main' } })).status, 404, 'POST /harness/v1/messages');
+      must(!fs.existsSync(path.join(dirs.home, '.dsh')), '请求不能创建 Harness profile');
     });
     await step('临时 HOME 里的哨兵客户端配置原样未动(本次跑没有触发客户端配置写入)', () => {
       eq(fs.readFileSync(claudeCfg, 'utf8'), sentinelBefore, '哨兵 settings.json 内容被改了');

@@ -17,6 +17,8 @@ process.env.MIXR_CLAUDE_SETTINGS = path.join(TMP, 'claude.json');
 process.env.MIXR_CODEX_CONFIG = path.join(TMP, 'codex.toml');
 process.env.MIXR_RESPONSE_ARCHIVE = 'off';
 process.env.MIXR_CONV_RETRIES = '1';
+// 重试间隔默认 1s:测试要的是重试次数本身,不是真的等一秒
+process.env.MIXR_RETRY_DELAY_MS = '0';
 const mod = require('../mixrouter');
 const ACTIVE = 'fixture-active-secret-value';
 const COMPACT = 'fixture-compact-secret-value';
@@ -54,7 +56,7 @@ const choose = key_id => api('POST', { provider: 'primary', model: 'chosen', key
 const provider = () => mod._state.store.claude[0];
 const makeRules = () => ({ rules: COMPACT_RULES.map(spec => ({ id: spec.kind, match: '', app: 'claude',
   enabled: true, provider: 'primary', model: 'chosen', priority: spec.priority, pool: [],
-  when: { body: spec.body }, strategy: 'priority' })), default: { provider: 'primary', model: 'ordinary' } });
+  when: { body: spec.body }, strategy: 'priority' })), default: {} });
 
 before(async () => {
   upstream = http.createServer((req, res) => {
@@ -81,7 +83,7 @@ beforeEach(() => {
     keys: [{ id: 'compact', label: 'Other account', key: 'fixture-other-secret' }] }], codex: [] };
   mod._state.routes = makeRules();
   mod._state.slotMap = { claude: { main: { provider: 'primary', model: 'ordinary' } }, codex: {} };
-  mod._state.cooldowns = {}; mod._state.sessions.clear(); mod._state.resetHealth(); mod._state.resetPools();
+  mod._state.cooldowns = {}; mod._state.sessions.clear(); mod._state.resetPools();
   hits.length = 0; onHit = null;
 });
 
@@ -160,13 +162,13 @@ const invalidMutations = [
   ['control', p => { p.keys[1].key = 'fixture\nsecret'; }],
   ['non-string', p => { p.keys[1].key = {}; }],
 ];
-for (const [name, mutate] of invalidMutations) test(`${name} pinned key returns 503 with zero upstream calls and no health/cooldown changes`, async () => {
+for (const [name, mutate] of invalidMutations) test(`${name} pinned key returns 503 with zero upstream calls and no cooldown changes`, async () => {
   await choose('compact'); mutate(provider());
-  const before = mod.health.view('primary'); const cooldowns = structuredClone(mod._state.cooldowns);
+  const cooldowns = structuredClone(mod._state.cooldowns);
   const r = await send();
   assert.equal(r.status, 503, r.text); assert.equal(r.data.error.type, 'provider_key_unavailable_error');
-  assert.equal(hits.length, 0); assert.deepEqual(mod.health.view('primary'), before);
-  assert.deepEqual(mod._state.cooldowns, cooldowns);
+  assert.equal(hits.length, 0);
+  assert.deepEqual(mod._state.cooldowns, cooldowns, '本地校验拒绝不该把渠道打进冷却');
   const view = (await api()).data.compact;
   assert.equal(view.mode, 'mixed'); assert.equal(view.selection, null);
   assert.equal(view.rules[0].targets[0].key_id, 'compact');
@@ -184,10 +186,10 @@ test('removed provider remains visible with the original pin and fails closed', 
   assert.equal(hits.length, 0);
 });
 
-test('provider DELETE preserves compact pin targets but still unbinds ordinary routes', async () => {
+test('provider DELETE preserves compact pin targets but unbinds model slots', async () => {
   await choose('compact');
   assert.equal((await api('DELETE', undefined, '/api/providers/primary')).status, 200);
-  assert.equal(mod._state.routes.default.provider, '');
+  assert.equal(mod._state.slotMap.claude.main, undefined);
   const view = (await api()).data.compact;
   assert.equal(view.rules[0].targets[0].provider, 'primary');
   assert.equal(view.rules[0].targets[0].key_id, 'compact');
@@ -244,15 +246,13 @@ test('normalization retains pins only for compact rules and rejects pin plus any
     assert.throws(() => normalizeRule({ ...rule, key_id: 'compact', pool }), e => e.statusCode === 400);
 });
 
-test('generic routes PUT preserves a valid compact pin and rejects a pin+pool atomically', async () => {
+test('removed routes PUT cannot bypass compact selection or change its pin', async () => {
   await choose('compact');
   const routes = structuredClone(mod._state.routes);
-  assert.equal((await api('PUT', routes, '/api/routes')).status, 200);
-  assert.equal(mod._state.routes.rules[0].key_id, 'compact');
   const disk = fs.readFileSync(path.join(TMP, 'routes.json'), 'utf8');
-  routes.rules[0].pool = ['other'];
-  assert.equal((await api('PUT', routes, '/api/routes')).status, 400);
-  assert.deepEqual(mod._state.routes.rules[0].pool, []);
+  routes.rules[0].key_id = 'active';
+  assert.equal((await api('PUT', routes, '/api/routes')).status, 410);
+  assert.equal(mod._state.routes.rules[0].key_id, 'compact');
   assert.equal(fs.readFileSync(path.join(TMP, 'routes.json'), 'utf8'), disk);
 });
 
@@ -290,27 +290,16 @@ for (const wire of ['chat', 'responses']) test(`${wire}: retry keeps the same ex
   assert.ok(hits.every(h => h.headers.authorization === 'Bearer ' + COMPACT));
 });
 
-test('retry re-reads the current store and a removed pin stops before a second acquire/call', async () => {
+test('retry re-reads the current store and a removed pin stops before a second upstream call', async () => {
   provider().wire_api = 'responses'; await choose('compact');
-  let afterUpstreamFailure;
-  const original = mod.health.acquire;
-  let acquired = 0;
-  mod.health.acquire = id => {
-    acquired++;
-    const release = original(id);
-    return (...args) => { release(...args); afterUpstreamFailure = mod.health.view(id); };
+  onHit = (req, res) => {
+    mod._state.store = structuredClone(mod._state.store); provider().keys.splice(1, 1);
+    res.writeHead(500, { 'content-type': 'application/json' }); res.end('{"error":{"message":"retry fixture"}}'); return true;
   };
-  try {
-    onHit = (req, res) => {
-      mod._state.store = structuredClone(mod._state.store); provider().keys.splice(1, 1);
-      res.writeHead(500, { 'content-type': 'application/json' }); res.end('{"error":{"message":"retry fixture"}}'); return true;
-    };
-    const r = await send();
-    assert.equal(r.status, 503); assert.equal(r.data.error.type, 'provider_key_unavailable_error');
-    assert.equal(hits.length, 1); assert.equal(acquired, 1);
-    assert.deepEqual(mod.health.view('primary'), afterUpstreamFailure);
-    assert.deepEqual(mod._state.cooldowns, {});
-  } finally { mod.health.acquire = original; }
+  const r = await send();
+  assert.equal(r.status, 503); assert.equal(r.data.error.type, 'provider_key_unavailable_error');
+  // 第二发在发出去之前就重查了 store:固定 Key 已被删,本地拒绝,上游只被打了这一次
+  assert.equal(hits.length, 1, '删除固定 Key 后不得再打上游');
 });
 
 for (const status of [401, 403]) test(`upstream ${status} remains an upstream error, not a local-key retry`, async () => {
@@ -333,7 +322,7 @@ test('preview uses direct compact texts and reports the same unavailable-pin err
   const state = JSON.stringify(mod._state.routes);
   const r = await preview({ compactTexts: [SUMMARY], bodyText: 'irrelevant' });
   assert.equal(r.status, 200);
-  assert.equal(r.data.matched.via, 'content');
+  assert.equal(r.data.matched.via, 'compact');
   assert.equal(r.data.selection.predicted.providerId, 'primary');
   assert.equal(r.data.selection.predicted.model, 'chosen');
   assert.equal(hits.length, 0, 'preview must never contact upstream');

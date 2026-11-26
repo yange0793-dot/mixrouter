@@ -17,6 +17,29 @@ slots.json
 slots.json.tmp
 slots.json.bak*
 
+# 独立 Bot 的模型绑定(本机配置)
+bots.json
+bots.json.*
+
+# 模型诊断声明与路由方案(本机配置)
+model-specs.json
+model-specs.json.*
+profiles.json
+profiles.json.*
+image-slim.json
+image-slim.json.*
+
+# Harness 主模型与白名单池(本机路由状态)
+harness.json
+harness.json.*
+
+# 已移除模块的遗留运行数据,仍不入库
+dsh.json
+dsh.json.*
+
+# 原子写入中断后可能残留的临时 JSON,同样可能含明文凭据
+*.json.*.tmp
+
 # 客户端配置切换时留下的备份
 *.bak-mixui-*
 # 手工排查/编辑备份也可能带本机路径或凭据,不进入交付仓库
@@ -24,12 +47,29 @@ slots.json.bak*
 *.bak-*
 *.bak.*
 
+# 归档的历史备份(内含明文 key 与渠道配置;只在本地留存,绝不入库)
+/backups/
+
+# 受管客户端字段的撤销账本(可能含写入前的凭据)
+client-managed.json
+client-managed.json.*
+
 # 运行时产物
 logs/
 .run/
+
+# 本机环境凭据(示例文件可以入库)
+.env
+.env.*
+!.env.example
 
 # 代理/子代理的临时工作区(不该入库)
 .claude/
 
 # 系统
 .DS_Store
+
+# 内部开发记录与取证:只留本地,不随公开仓库发布
+/evidence/
+/docs/changes/
+/AUDIT-2026-09-17.md

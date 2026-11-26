@@ -24,6 +24,21 @@ async function archiveText(root, text, extra = {}, ending = {}) {
   return { archive, meta };
 }
 
+test('Gemini archives keep native response bytes and extract only returned thought summaries', async t => {
+  const root = fixture(t);
+  const text = event({
+    candidates: [{ content: { parts: [
+      { thought: true, text: 'returned thought summary', thoughtSignature: 'opaque-native-signature' },
+      { text: 'public answer' },
+    ] }, finishReason: 'STOP' }],
+  });
+  const { archive, meta } = await archiveText(root, text, { format: 'gemini' });
+  assert.notEqual(meta.state, 'archive_error');
+  assert.equal(read(archive, 'raw-response.bin'), text);
+  assert.match(read(archive, 'returned-thinking.txt'), /returned thought summary/);
+  assert.doesNotMatch(read(archive, 'returned-thinking.txt'), /opaque-native-signature|public answer/);
+});
+
 test('disabled by default performs no IO and does not call secret source', async t => {
   const root = fixture(t);
   const a = createResponseArchive({ directory: path.join(root, 'absent'), secrets: () => { throw new Error('must not call'); } });

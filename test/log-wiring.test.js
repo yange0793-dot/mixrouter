@@ -16,11 +16,14 @@ const os = require('node:os');
 const path = require('node:path');
 
 const { createMockUpstream } = require('./mock-upstream.js');
+const { proxySource, PROXY_SOURCES } = require('./proxy-sources.js');
 
 const TMP = fs.mkdtempSync(path.join(os.tmpdir(), 'mixr-logwiring-'));
 process.env.MIXR_DATA_DIR = TMP;
 process.env.MIXR_CLAUDE_SETTINGS = path.join(TMP, 'settings.json');
 process.env.MIXR_CODEX_CONFIG = path.join(TMP, 'config.toml');
+// 打的是死端口:重试照打(要的就是 N 条失败日志),但间隔不必真等
+process.env.MIXR_RETRY_DELAY_MS = '0';
 
 const mock = createMockUpstream();
 // 渠道密钥 = 哨兵本身,而且**真的 seed 进 store**(下面的 providers.json)。这两件事缺一不可:
@@ -50,14 +53,21 @@ const ui = (m, p) => raw(uiPort, m, p);
 const ask = (model, extra = {}) => raw(proxyPort, 'POST', '/v1/messages',
   { model, max_tokens: 8, messages: [{ role: 'user', content: 'hi' }], ...extra });
 
-// 与 mixrouter.js 的 entry 字面量 + entry.X 赋值点逐字对应的 25 个字段。
+// 与 entry 字面量 + entry.X 赋值点逐字对应的运行时字段。
 // think / reasoning / tools_dropped 是**条件写入**(mixrouter.js 的 `if (dropped)` 与 `if (conv)`),
 // 本文件的用例都不触发那两个分支,所以它们不在**运行时**出现 —— 但它们是**活字段**,
 // 下面"白名单外字段会被静默丢弃"那条源码级断言才是它们的主场。
-const RUNTIME_FIELDS = ['app', 'attempts', 'cache_read', 'effort', 'err', 'err_class', 'failover', 'in', 'key_id', 'key_source', 'kind', 'model_in',
-  'model_out', 'ms', 'out', 'pool', 'provider', 'rule', 'session', 'session_kind', 'slot', 'status', 'sticky',
-  'strategy', 'stream', 'ts', 'wire'].sort();
+// request_id 也是运行时字段:它由入口写进字面量(没接 trace store 时是空串),
+// 所以无论 /api/attempts 有没有接线,日志键集都是同一套。
+const RUNTIME_FIELDS = ['app', 'attempts', 'bytes_in', 'cache_read', 'cache_write', 'context', 'effort', 'err', 'err_class', 'failover', 'in', 'key_id', 'key_source', 'kind', 'model_in',
+  'model_out', 'ms', 'out', 'pool', 'provider', 'provider_app', 'provider_id', 'request_id', 'rule', 'session', 'session_kind', 'slot', 'status', 'sticky',
+  'strategy', 'stream', 'ts', 'ttfb_ms', 'upstream_model', 'wire', 'source', 'usage_normalized'].sort();
 const keysOf = o => Object.keys(o).sort();
+// 槽位分组合计。瘦身后普通路由规则已删除,唯一能给请求打上 slot 标签的路径是槽位别名,
+// 但本文件前面那几条脱敏用例会故意打一条 `mixr-haiku`(要验"不在用渠道的密钥也脱敏"),
+// 于是全局口径不能再假设"除这一条之外全是 none" —— 一律按**分组合计**对齐总数。
+const slotReqs = bySlot => Object.values(bySlot || {}).reduce((a, s) => a + (s.reqs || 0), 0);
+const slotSum = (bySlot, field) => Object.values(bySlot || {}).reduce((a, s) => a + (s[field] || 0), 0);
 
 test('setup:mock 上游 + 两个服务;渠道没有任何可用目标', async () => {
   await new Promise(ok => mock.server.listen(0, '127.0.0.1', ok));
@@ -69,23 +79,20 @@ test('setup:mock 上游 + 两个服务;渠道没有任何可用目标', async ()
     claude: [
       // 绑定上游:用来产生"成功但有 err"的条目(上游 401 回显密钥)
       { id: 'p-echo', name: '回显渠道', base_url: `http://127.0.0.1:${mockPort}`, api_key: SENT_ERR, enabled: true, models: ['echo-model'] },
-      // 多账号渠道、且没有任何路由指向它:它的密钥只能通过"密钥清单"这一层被脱敏覆盖
+      // 多账号渠道:它的密钥只能通过"密钥清单"这一层被脱敏覆盖(没有槽位指向它)
       { id: 'p-multi', name: '多账号渠道', base_url: 'http://127.0.0.1:1', api_key: SENT_MODEL, enabled: true,
         keys: [{ id: 'k1', label: '账号1', key: SENT_ERR }, { id: 'k2', label: '账号2', key: SENT_MODEL }] },
     ],
     codex: [],
   }));
-  fs.writeFileSync(path.join(TMP, 'routes.json'), JSON.stringify({
-    rules: [
-      { id: 'r-echo', match: 'echo-model', provider: 'p-echo', model: 'echo-model', enabled: true },
-      // 规则把请求模型改写成 SENT_MODEL(另一个渠道的密钥)。落地后 entry.model_out 就是这把密钥
-      // —— 这正是模块注释点名的威胁:客户端把 Key 误填进 model。model_out 只可能是路由改写的结果,
-      // 所以这条用例要验的是"**不在用**的渠道的密钥同样被脱敏",即 secrets 取的是全量清单而非当前渠道。
-      { id: 'r-leak', match: 'leaky-model', provider: 'p-echo', model: SENT_MODEL, enabled: true },
-    ],
-    default: { provider: '', model: '' },
-  }));
-  fs.writeFileSync(path.join(TMP, 'slots.json'), JSON.stringify({ version: 1, claude: { opus: { provider: 'p-echo', model: 'echo-model' } }, codex: {} }));
+  fs.writeFileSync(path.join(TMP, 'routes.json'), JSON.stringify({ rules: [], default: {} }));
+  // haiku 槽把请求模型改写成 SENT_MODEL(另一个渠道的密钥)。落地后 entry.model_out 就是这把密钥
+  // —— 这正是模块注释点名的威胁:客户端把 Key 误填进 model。model_out 只可能是槽位改写的结果,
+  // 所以这条用例要验的是"**不在用**的渠道的密钥同样被脱敏",即 secrets 取的是全量清单而非当前渠道。
+  fs.writeFileSync(path.join(TMP, 'slots.json'), JSON.stringify({ version: 1, claude: {
+    opus: { provider: 'p-echo', model: 'echo-model' },
+    haiku: { provider: 'p-echo', model: SENT_MODEL },
+  }, codex: {} }));
   mod = require('../mixrouter.js');
   proxySrv = await mod.listen(0, mod.proxyHandler);
   uiSrv = await mod.listen(0, mod.apiHandler);
@@ -100,6 +107,8 @@ test('代理请求真的写进了 /api/logs(写侧接线)', async () => {
   const { logs } = JSON.parse((await ui('GET', '/api/logs')).text);
   assert.strictEqual(logs.length, 1, '一次请求恰好一条日志');
   assert.strictEqual(logs[0].provider, '回显渠道');
+  assert.strictEqual(logs[0].provider_id, 'p-echo', '渠道 id 与显示名一起记');
+  assert.strictEqual(logs[0].provider_app, 'claude');
   assert.strictEqual(logs[0].model_in, 'echo-model');
 });
 
@@ -130,10 +139,10 @@ test('上游 401 回显渠道密钥:err 里的密钥在响应与磁盘上都被�
 });
 
 test('非在用的渠道密钥也必须脱敏(secrets 取的是全量清单,不是当前渠道)', async () => {
-  // 真实泄漏路径:请求模型名被路由改写成 SENT_MODEL(p-multi 的密钥),落进 entry.model_out。
-  // p-multi 没有任何规则指向它,所以"按当前渠道取密钥"的实现拿不到这把 key —— 只有
+  // 真实泄漏路径:请求模型名被槽位改写成 SENT_MODEL(p-multi 的密钥),落进 entry.model_out。
+  // p-multi 没有任何槽位指向它,所以"按当前渠道取密钥"的实现拿不到这把 key —— 只有
   // "遍历全部渠道全部密钥"这一层能挡住它。
-  const r = await ask('leaky-model');
+  const r = await ask('mixr-haiku');
   assert.strictEqual(r.status, 200);
   const resp = await ui('GET', '/api/logs?limit=1');
   assert.ok(!resp.text.includes(SENT_MODEL), '不在用渠道的密钥也不得出现在 /api/logs');
@@ -141,7 +150,7 @@ test('非在用的渠道密钥也必须脱敏(secrets 取的是全量清单,不�
   assert.ok(!onDisk.includes(SENT_MODEL), '不在用渠道的密钥也不得落盘');
   // 前提:这条条目确实把改写后的模型名写进了 model_out(否则本用例是空转,测不到脱敏)
   const e = JSON.parse(resp.text).logs[0];
-  assert.strictEqual(e.rule, 'r-leak');
+  assert.strictEqual(e.rule, 'slot:claude/haiku');
   assert.strictEqual(e.model_out, '[redacted]', 'model_out 应是被脱敏后的值');
 });
 
@@ -153,10 +162,13 @@ test('全部既有端点在接线后仍返回原形状(回归闸门)', async () 
   assert.strictEqual(stats.reqs, all.logs.length, '统计总数须与全量日志一致');
   assert.strictEqual(stats.scope.source, 'memory');
   assert.strictEqual(stats.scope.timezone, 'UTC');
-  assert.strictEqual(stats.by_slot.none.reqs, stats.reqs);
+  assert.strictEqual(slotReqs(stats.by_slot), stats.reqs, '每一条请求都要归进某个槽位分组(none = 非槽位请求)');
   assert.deepStrictEqual(keysOf(stats.by_slot.none), ['cache', 'in', 'out', 'reqs']);
   const state = JSON.parse((await ui('GET', '/api/state')).text);
-  assert.deepStrictEqual(keysOf(state.stats), ['inTok', 'outTok', 'reqs']);
+  assert.deepStrictEqual(keysOf(state.stats), ['exact', 'inTok', 'outTok', 'reqs', 'since']);
+  assert.strictEqual(state.stats.exact, false);
+  assert.ok(Number.isFinite(Date.parse(state.stats.since)));
+  assert.match(state.ui_revision, /^[0-9a-f]{12}$/, '真实装配下 /api/state 带静态资源指纹');
   assert.strictEqual(state.stats.reqs, stats.reqs);
   assert.ok(Object.hasOwn(state, 'providers') && Object.hasOwn(state, 'slots'));
 });
@@ -164,7 +176,7 @@ test('全部既有端点在接线后仍返回原形状(回归闸门)', async () 
 test('/api/logs:limit 边界按修正后的语义(0/负数/非数/超大)', async () => {
   // 灌到 250 条:超过默认 200,才能把"默认 200"与"全量"区分开。
   // 用真代理请求而不是后门:写侧与读侧都必须是生产路径。
-  // (注:命不中路由的 503 在 entry 建出来之前就返回了,不落日志 —— 既有行为,与本次接线无关。)
+  // 入口拒绝的日志另由 test/proxy-route-errors.test.js 验证,这里仍用成功请求灌数据。
   const before = JSON.parse((await ui('GET', '/api/logs?limit=500')).text).logs.length;
   for (let i = before; i < 250; i++) {
     const r = await ask('echo-model');
@@ -205,7 +217,7 @@ test('GET /api/metrics:Prometheus 文本、标签有界、不含密钥', async (
 //
 // 断言 并集(entry.X 赋值 ∪ entry['X'] 赋值 ∪ 构造字面量的键) ⊆ LOG_FIELDS。
 // LOG_FIELDS 从 request-log.js **导出读**,不手抄 —— 手写常量会跟被测对象一起漂。
-const { LOG_FIELDS } = require('../lib/observability/request-log');
+const { LOG_FIELDS, USAGE_PERFORMANCE_FIELDS } = require('../lib/observability/request-log');
 
 // 去注释:**必须先剥再抽**,否则注释里出现的 `entry.xxx` 会被当成写入点。
 // 这不是假想风险 —— mixrouter.js 里就有一处注释正文写着 `entry.status = cres.statusCode`
@@ -245,6 +257,15 @@ function literalKeys(code, openIdx) {
   }
   return keys;
 }
+// 第二期把 `const entry = {` 的构造点从 mixrouter.js 搬到了 lib/http/proxy.js(代理入口编排),
+// 字段写入点则分散在 lib/proxy/*.js 与主入口的终态注入里。源码级抽取必须跟着走 —— 否则
+// 锚点失效会让这两条用例既测不到越界字段、也测不到死字段,却看起来"通过/失败得很合理"。
+//
+// 文件清单已抽到 test/proxy-sources.js(与 test/request-log.test.js 共用同一份)——
+// 两份手写清单会分叉,而漏掉一个参与 entry 生命周期的文件就是最坏的假绿。
+function entrySource() {
+  return proxySource();
+}
 function entryWriteFields(src) {
   const code = stripComments(src);
   const sites = new Map();
@@ -257,20 +278,48 @@ function entryWriteFields(src) {
   return sites;
 }
 
-test('源码级:mixrouter.js 写出的日志字段全部在 LOG_FIELDS 内(白名单外会被静默丢弃)', () => {
-  const src = fs.readFileSync(path.join(__dirname, '..', 'mixrouter.js'), 'utf8');
+test('源码级:代理写出的日志字段全部在 LOG_FIELDS 内(白名单外会被静默丢弃)', () => {
+  const src = entrySource();
   const sites = entryWriteFields(src);
   assert.ok(sites.size >= 20, `抽取器只抽到 ${sites.size} 个字段,锚点可能失效`);
   const extra = [...sites.keys()].filter(f => !LOG_FIELDS.includes(f));
   assert.deepStrictEqual(extra, [],
-    `mixrouter.js 写了白名单外的日志字段,它们会被 pick() 静默丢弃(响应与磁盘都看不见):\n` +
+    `代理写了白名单外的日志字段,它们会被 pick() 静默丢弃(响应与磁盘都看不见):\n` +
     extra.map(f => `  ${f}  ← ${sites.get(f).join(', ')}`).join('\n'));
 });
 
 test('源码级:白名单里的每个字段都确有写入点(死字段会让下游恒 undefined)', () => {
-  const src = fs.readFileSync(path.join(__dirname, '..', 'mixrouter.js'), 'utf8');
-  const unused = LOG_FIELDS.filter(f => !entryWriteFields(src).has(f));
-  assert.deepStrictEqual(unused, [], `白名单里这些字段在 mixrouter.js 里没有任何写入点:${unused.join(', ')}`);
+  const src = entrySource();
+  const unused = LOG_FIELDS.filter(f => !entryWriteFields(src).has(f) && !USAGE_PERFORMANCE_FIELDS.includes(f));
+  assert.deepStrictEqual(unused, [], `白名单里这些字段在代理源码里没有任何写入点:${unused.join(', ')}`);
+});
+
+// 清单漏文件的守卫。上面两条用例只扫 PROXY_SOURCES 里列出的文件,所以**一个参与 entry
+// 生命周期、却没被列进清单的文件,它写出的字段既测不到越界也测不到死字段,而用例照样全绿**
+// —— 这是最坏的一种假绿。实测漏过一个:lib/wire-anthropic-translator.js 从 ctx 解构 entry
+// 后直接写 entry.err/err_class/status 再 finishEntry(),原先不在任何清单里。
+// 这里按特征(path.join(__dirname,'..') 之外,凡出现 ctx 解构 entry / ctx.entry / finishEntry)
+// 反查全仓,要求它们**全部**已在清单内;新增写入点忘了登记会在这里报红,而不是静默漏掉。
+test('源码级:参与 entry 生命周期的文件都已列进 PROXY_SOURCES(漏文件=静默漏字段)', () => {
+  const root = path.join(__dirname, '..');
+  const listed = new Set(PROXY_SOURCES.map(rel => path.resolve(root, rel)));
+  const walk = dir => fs.readdirSync(path.join(root, dir), { withFileTypes: true }).flatMap(entry => {
+    const rel = path.join(dir, entry.name);
+    if (entry.isDirectory()) return walk(rel);
+    return entry.isFile() && entry.name.endsWith('.js') ? [rel] : [];
+  });
+  // 判据:从 ctx 拿到 entry,或显式写 ctx.entry,或调用 finishEntry —— 三者只认**去注释后**的代码,
+  // 免得被注释里的举例(如 err-text.js 顶部的说明)误报。
+  const participates = rel => {
+    const code = stripComments(fs.readFileSync(path.join(root, rel), 'utf8'));
+    return /\}\s*=\s*ctx\b/.test(code) && /\bentry\b/.test(code)
+      || /\bctx\.entry\b/.test(code)
+      || /\bfinishEntry\s*\(/.test(code);
+  };
+  const missing = ['mixrouter.js', ...walk('lib')].filter(rel => participates(rel) && !listed.has(path.resolve(root, rel)));
+  assert.deepStrictEqual(missing, [],
+    `这些文件参与 entry 生命周期却没列进 PROXY_SOURCES,它们写的日志字段会被源码级用例静默漏掉:\n` +
+    missing.map(f => `  ${f}`).join('\n') + `\n(若确认与请求日志无关,请在该文件或 test/proxy-sources.js 里写明理由)`);
 });
 
 
@@ -296,10 +345,10 @@ test('HTTP history pagination retains initial snapshot and stats counts disk sco
   assert.strictEqual(stats.reqs, expected.length + 1);
   assert.strictEqual(stats.scope.source, 'history');
   assert.strictEqual(stats.scope.timezone, 'UTC');
-  assert.strictEqual(stats.by_slot.none.reqs, stats.reqs);
-  assert.strictEqual(stats.by_slot.none.in, stats.inTok);
-  assert.strictEqual(stats.by_slot.none.out, stats.outTok);
-  assert.strictEqual(stats.by_slot.none.cache, stats.cache);
+  assert.strictEqual(slotReqs(stats.by_slot), stats.reqs, '分组合计要等于总量');
+  assert.strictEqual(slotSum(stats.by_slot, 'in'), stats.inTok);
+  assert.strictEqual(slotSum(stats.by_slot, 'out'), stats.outTok);
+  assert.strictEqual(slotSum(stats.by_slot, 'cache'), stats.cache);
   const at = expected[0].ts;
   const query = new URLSearchParams({ history: '1', since: at, until: at, limit: '1000' });
   const filtered = JSON.parse((await ui('GET', '/api/logs?' + query)).text);
@@ -340,7 +389,8 @@ test('real slot request records resolved slot and both stats scopes expose slot 
   for (const suffix of ['', '?history=1']) {
     const stats = JSON.parse((await ui('GET', '/api/stats' + suffix)).text);
     assert.strictEqual(stats.by_slot.opus.reqs, 1);
-    assert.strictEqual(stats.by_slot.none.reqs, stats.reqs - 1);
+    // 前面脱敏用例打的那条 mixr-haiku 也计入 haiku 分组,所以 none = 总数 − opus − haiku
+    assert.strictEqual(stats.by_slot.none.reqs, stats.reqs - 1 - ((stats.by_slot.haiku || {}).reqs || 0));
     assert.strictEqual(stats.by_slot.opus.in, recent[0].in);
     assert.strictEqual(stats.by_slot.opus.out, recent[0].out);
     assert.strictEqual(stats.by_slot.opus.cache, recent[0].cache_read);

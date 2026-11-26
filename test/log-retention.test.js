@@ -3,7 +3,7 @@
 // 全部只用 mkdtemp 临时目录 + 本机内存:不碰现役 logs/、不碰真实配置、不连上游、不删任何生产日志。
 //
 // requests.jsonl 的清理**不在这里**:它由 request-log/log-files 那套按天轮转管理,
-// 本模块明确不碰它。上面那条边界由 test/log-files.test.js 与这里的
+// 本模块明确不碰它。上面那条边界由 test/log-rotation.test.js 与这里的
 // 「不碰 requests.jsonl」用例各自从一侧钉住。
 const { test } = require('node:test');
 const assert = require('node:assert/strict');
@@ -161,6 +161,34 @@ test('ARCHIVE_ID 只认 13 位毫秒+32 位 hex;名字越界一律不匹配', ()
   assert.equal(ARCHIVE_ID.test(`${NOW}-short`), false);
   assert.equal(ARCHIVE_ID.test('responses'), false);
   assert.equal(ARCHIVE_ID.test(`${NOW}-${'a'.repeat(31)}`), false);
+});
+
+test('archiveOnly:只清 responses 归档,requests/.old/launchd 一律不动', t => {
+  const root = tmpDir();
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const logs = path.join(root, 'logs');
+  fs.mkdirSync(logs, { recursive: true });
+  const reqBody = [line(OLD), line(FRESH)].join('\n') + '\n';
+  const oldBody = line(OLD) + '\n';
+  const launchdBody = `${OLD} boot\n`;
+  fs.writeFileSync(path.join(logs, 'requests.jsonl'), reqBody);
+  fs.writeFileSync(path.join(logs, 'requests.jsonl.old'), oldBody);
+  fs.writeFileSync(path.join(logs, 'launchd.log'), launchdBody);
+  const resp = path.join(logs, 'responses');
+  fs.mkdirSync(path.join(resp, archiveName(NOW - 3 * DAY_MS)), { recursive: true });
+  fs.mkdirSync(path.join(resp, archiveName(NOW - 1 * DAY_MS)), { recursive: true });
+  const r = sweepLogs({ directory: logs, retainDays: 2, now: () => NOW, archiveOnly: true });
+  assert.deepEqual(r.errors, []);
+  assert.equal(r.archive_only, true);
+  assert.equal(r.requests, null);
+  assert.equal(r.rotation, null);
+  assert.equal(r.launchd, null);
+  assert.equal(r.responses.removed, 1);
+  assert.equal(fs.existsSync(path.join(resp, archiveName(NOW - 3 * DAY_MS))), false);
+  assert.equal(fs.existsSync(path.join(resp, archiveName(NOW - 1 * DAY_MS))), true);
+  assert.equal(fs.readFileSync(path.join(logs, 'requests.jsonl'), 'utf8'), reqBody);
+  assert.equal(fs.readFileSync(path.join(logs, 'requests.jsonl.old'), 'utf8'), oldBody);
+  assert.equal(fs.readFileSync(path.join(logs, 'launchd.log'), 'utf8'), launchdBody);
 });
 
 test('acquireLock fail-closed:非 EEXIST 的建锁失败返回 null(不放行)', t => {

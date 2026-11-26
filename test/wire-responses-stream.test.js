@@ -190,6 +190,111 @@ test('completed 里带 status=failed / error 事件:不发 message_stop', async 
   }
 });
 
+test('empty failed terminal preserves the following gateway error in the same or next chunk', async () => {
+  for (const separate of [false, true]) {
+    const up = upstreamFake(); const res = sink();
+    const p = relay(up, res, { mayRetry: true });
+    const failed = sse({ type: 'response.failed', response: { status: 'failed', output: [], error: null } });
+    const detail = sse({ type: 'error', error: { type: 'user_error', code: 'DeploymentNotFound',
+      headers: { 'x-ms-fe-error': 'true' },
+      message: 'Could not find an existing deployment to match the model in the request.' } });
+    if (separate) {
+      up.write(failed);
+      assert.strictEqual(res.headersSent, false, 'wait for the error detail before committing');
+      await new Promise(resolve => setImmediate(resolve));
+      up.end(detail);
+    } else up.end(failed + detail);
+    const result = await p;
+    assert.strictEqual(result.retryable, false, 'an unavailable deployment is not a generic transient error');
+    assert.strictEqual(result.aborted, true);
+    assert.match(result.detail, /DeploymentNotFound/);
+    assert.match(res.text, /Could not find an existing deployment/);
+    assert.doesNotMatch(res.text, /upstream failure|event: message_stop/);
+  }
+});
+
+test('empty failed terminal at EOF still closes as a failure', async () => {
+  const up = upstreamFake(); const res = sink();
+  const p = relay(up, res, { mayRetry: true });
+  up.end(sse({ type: 'response.failed', response: { status: 'failed', output: [], error: null } }));
+  const result = await p;
+  assert.strictEqual(result.retryable, false);
+  assert.strictEqual(result.aborted, true);
+  assert.match(result.detail, /response\.failed/);
+  assert.ok(res.writableEnded);
+  assert.doesNotMatch(res.text, /event: message_stop/);
+});
+
+test('pre-output transient failed terminals retry without leaking the failed stream', async () => {
+  for (const detailedTail of [false, true]) {
+    const up = upstreamFake(); const res = sink();
+    const p = relay(up, res, { mayRetry: true });
+    const error = { code: 'rate_limit_exceeded', type: 'too_many_requests',
+      message: 'Too many requests', headers: { 'x-ms-fe-error': 'true' } };
+    up.end(sse({ type: 'response.failed', response: { status: 'failed', output: [], error: detailedTail ? null : error } })
+      + (detailedTail ? sse({ type: 'error', error }) : ''));
+    const result = await p;
+    assert.strictEqual(result.retryable, true);
+    assert.strictEqual(res.headersSent, false);
+    assert.strictEqual(res.text, '');
+    assert.strictEqual(res.writableEnded, false);
+    assert.match(result.detail, /Too many requests/);
+  }
+});
+
+test('terminal auth errors and failures after output are never replayed', async () => {
+  for (const hasOutput of [false, true]) {
+    const up = upstreamFake(); const res = sink();
+    const p = relay(up, res, { mayRetry: true });
+    if (hasOutput) up.write(sse({ type: 'response.output_text.delta', output_index: 0, delta: 'already visible' }));
+    up.end(sse({ type: 'response.failed', response: { status: 'failed', output: [],
+      error: { code: hasOutput ? 'rate_limit_exceeded' : 'invalid_api_key', message: hasOutput ? 'Too many requests' : 'Invalid API key' } } }));
+    const result = await p;
+    assert.strictEqual(result.retryable, false);
+    assert.strictEqual(result.aborted, true);
+    assert.doesNotMatch(res.text, /event: message_stop/);
+    if (hasOutput) assert.match(res.text, /already visible/);
+  }
+});
+
+test('deployment recovery is scoped to official AgentRouter and an uncommitted empty response', async () => {
+  for (const [base_url, hasOutput, allowed] of [
+    ['https://agentrouter.org', false, true],
+    ['https://ps.air-outer.com', false, true],
+    ['https://other.example', false, false],
+    ['http://agentrouter.org', false, false],
+    ['https://agentrouter.org', true, false],
+  ]) {
+    const up = upstreamFake(); const res = sink();
+    const p = relay(up, res, { mayRetry: true, provider: { base_url } });
+    if (hasOutput) up.write(sse({ type: 'response.output_text.delta', output_index: 0, delta: 'already visible' }));
+    up.write(sse({ type: 'response.failed', response: { status: 'failed', output: [], error: null } }));
+    up.end(sse({ type: 'error', error: { type: 'user_error', code: 'DeploymentNotFound',
+      headers: { 'x-ms-fe-error': 'true' }, message: 'Could not find an existing deployment.' } }));
+    const result = await p;
+    assert.strictEqual(result.retryable, allowed, `${base_url}, output=${hasOutput}`);
+    assert.match(result.detail, /DeploymentNotFound/);
+    assert.doesNotMatch(res.text, /event: message_stop/);
+    if (allowed) assert.strictEqual(res.text, '');
+  }
+});
+
+test('a detailed error cannot replay a failed response with output or overwrite it with success', async () => {
+  for (const laterSuccess of [false, true]) {
+    const up = upstreamFake(); const res = sink();
+    const p = relay(up, res, { mayRetry: true });
+    up.write(sse({ type: 'response.failed', response: { status: 'failed', error: null,
+      output: laterSuccess ? [] : [{ type: 'function_call', call_id: 'do-once', name: 'Write', arguments: '{}' }] } }));
+    up.end(sse(laterSuccess
+      ? { type: 'response.completed', response: { status: 'completed', output: [] } }
+      : { type: 'error', error: { code: 'rate_limit_exceeded', message: 'Too many requests' } }));
+    const result = await p;
+    assert.strictEqual(result.retryable, false);
+    assert.strictEqual(result.aborted, true);
+    assert.doesNotMatch(res.text, /event: message_stop/);
+  }
+});
+
 // ---------------------------------------------------------------- 工具流完整性
 test('多工具交错:两个 function_call 各自成块,参数不串', async () => {
   const up = upstreamFake(); const res = sink();
@@ -239,6 +344,24 @@ test('工具参数残缺却报 completed:按失败处理,不当成可执行调�
   const r = await p;
   assert.ok(!res.text.includes('event: message_stop'));
   assert.ok(res.text.includes('event: error'));
+  assert.strictEqual(r.aborted, true);
+});
+
+test('output_item.done 带着非法 JSON 参数:工具块一个字节都不下行', async () => {
+  const up = upstreamFake(); const res = sink();
+  const p = relay(up, res, { mayRetry: false });
+  up.write(sse({ type: 'response.output_item.added', output_index: 0, item: { type: 'function_call', call_id: 'c1', name: 'Write' } }));
+  // 上游把截断的参数当"完整 item"发下来:以前这里先开 tool_use 块、把坏 JSON 当
+  // input_json_delta 发出去,随后 finishTerminal 才改口报错 —— 客户端已拿到可执行块。
+  up.write(sse({ type: 'response.output_item.done', output_index: 0,
+    item: { type: 'function_call', call_id: 'c1', name: 'Write', arguments: '{"file_path":"a.tx' } }));
+  up.write(sse({ type: 'response.completed', response: { status: 'completed', usage: {} } }));
+  const r = await p;
+
+  assert.ok(!res.text.includes('"type":"tool_use"'), `坏参数工具块不许下行:${res.text}`);
+  assert.ok(!res.text.includes('input_json_delta'), '坏参数不许当 partial_json 发给客户端');
+  assert.ok(res.text.includes('event: error'), '要给出协议级 error');
+  assert.ok(res.text.includes('工具调用参数不完整'));
   assert.strictEqual(r.aborted, true);
 });
 
@@ -414,4 +537,87 @@ test('思考转发:思考块之后的工具块不得把 signature 挤掉', async
   assert.ok(thinkStop < toolStart, '思考块先关,工具块后开');
   assert.strictEqual(evs.find(e => e.name === 'message_delta').json.delta.stop_reason, 'tool_use');
   assert.strictEqual(r.aborted, false);
+});
+
+// ---------------------------------------------------------------- EOF 残帧
+// 上游 res.end() 常常紧跟在最后一个事件后面:最后一条 `data:` 没有空行收尾。
+// transition 线以前只处理完整帧,残段里的 response.completed 从没被解析过。
+test('末帧 completed 没有 \\n\\n:EOF 补解析后判成功并结算 usage', async () => {
+  const up = upstreamFake(); const res = sink();
+  const p = relay(up, res, { mayRetry: false });
+  up.write(sse({ type: 'response.created', response: { id: 'r-eof', model: 'gpt-6-astra' } }));
+  up.write(sse({ type: 'response.output_text.delta', output_index: 0, delta: '答案' }));
+  up.end(`data: ${JSON.stringify({ type: 'response.completed', response: { id: 'r-eof', status: 'completed',
+    output: [], usage: { input_tokens: 12, output_tokens: 4 } } })}`); // 无收尾空行
+  const r = await p;
+
+  assert.strictEqual(r.aborted, false, '残帧是正常终态,不能记成夭折');
+  assert.strictEqual(r.retryable, false);
+  assert.strictEqual(r.usage.input_tokens, 12);
+  assert.strictEqual(r.usage.output_tokens, 4);
+  assert.ok(res.text.includes('答案'), '已经产出的正文要留给客户端');
+  assert.ok(res.text.includes('event: message_stop'));
+  assert.ok(!res.text.includes('event: error'));
+});
+
+test('末帧 JSON 真截断:EOF 补分隔符后仍判夭折', async () => {
+  const up = upstreamFake(); const res = sink();
+  const p = relay(up, res, { mayRetry: false });
+  up.write(sse({ type: 'response.output_text.delta', output_index: 0, delta: '半截' }));
+  up.end('data: {"type":"response.completed","response":{"status":"completed"');
+  const r = await p;
+
+  assert.strictEqual(r.aborted, true, '解析不出的残帧不能当成终态');
+  assert.ok(!res.text.includes('event: message_stop'), '不得伪造正常结束');
+  assert.ok(res.text.includes('event: error'));
+});
+
+// ---------------------------------------------------------------- 缓冲上限
+// 单条事件一直不闭合(上游卡死/畸形流)时,残段不能无界增长。
+test('单条事件超过 4MB 还不闭合:丢弃残段,后续帧在分隔符处重新对齐', () => {
+  const res = sink();
+  const st = new wire.AnthropicStream(res, 'gpt-6-astra', {});
+  st.feed(`data: {"type":"response.output_text.delta","delta":"${'x'.repeat(wire.SSE_BUFFER_LIMIT + 1)}`);
+  assert.strictEqual(st.buf, '', '超过上限的未闭合残段必须被丢掉');
+  // 丢弃点落在事件中间:下一块直到分隔符前都是坏 JSON,解析器忽略;之后的完整事件照常处理
+  st.feed('"}\n\ndata: {"type":"response.completed","response":{"status":"completed","usage":{}}}\n\n');
+  assert.strictEqual(st.finished, true, '重新对齐后的终态事件仍要认出');
+  assert.strictEqual(st.terminal, 'completed');
+});
+
+// ---------------------------------------------------------------- 输出序号缺一半
+// 同一 item 的早期事件只带 item_id、done 才带 output_index 的上游形状:
+// 键必须归一到同一个,否则正文会重发一遍、工具调用会变成两个 tool_use。
+test('output_index 只在 done 出现:正文不重复,同一次工具调用不拆成两块', async () => {
+  {
+    const up = upstreamFake(); const res = sink();
+    const p = relay(up, res, { mayRetry: false });
+    up.write(sse({ type: 'response.created', response: { id: 'r1', model: 'gpt-6-astra' } }));
+    up.write(sse({ type: 'response.output_item.added', item: { type: 'message', id: 'm1' } }));
+    up.write(sse({ type: 'response.output_text.delta', item_id: 'm1', delta: 'hello' }));
+    up.write(sse({ type: 'response.output_text.done', output_index: 0, item_id: 'm1', text: 'hello' }));
+    up.write(sse({ type: 'response.output_item.done', output_index: 0, item: { type: 'message', id: 'm1' } }));
+    up.write(sse({ type: 'response.completed', response: { id: 'r1', model: 'gpt-6-astra', usage: {} } }));
+    up.end();
+    await p;
+    const deltas = parseSse(res.text)
+      .filter(e => e.name === 'content_block_delta' && e.json?.delta?.type === 'text_delta')
+      .map(e => e.json.delta.text);
+    assert.deepEqual(deltas, ['hello'], 'done 自带的全文不能因为换了键就再发一遍');
+  }
+  {
+    const up = upstreamFake(); const res = sink();
+    const p = relay(up, res, { mayRetry: false });
+    up.write(sse({ type: 'response.created', response: { id: 'r1', model: 'gpt-6-astra' } }));
+    up.write(sse({ type: 'response.output_item.added', item: { type: 'function_call', call_id: 'c1', name: 'Write' } }));
+    up.write(sse({ type: 'response.function_call_arguments.delta', item_id: 'c1', delta: '{"p":"a"}' }));
+    up.write(sse({ type: 'response.output_item.done', output_index: 0, item: { type: 'function_call', call_id: 'c1', name: 'Write' } }));
+    up.write(sse({ type: 'response.completed', response: { id: 'r1', model: 'gpt-6-astra', usage: {} } }));
+    up.end();
+    await p;
+    const starts = parseSse(res.text)
+      .filter(e => e.name === 'content_block_start' && e.json?.content_block?.type === 'tool_use');
+    assert.equal(starts.length, 1, '同一次工具调用不能发两个 tool_use');
+    assert.equal(starts[0].json.content_block.id, 'c1');
+  }
 });

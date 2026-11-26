@@ -1,0 +1,1540 @@
+/* Mixrouter console — visual system (2026-11 redesign).
+   Layered neutrals: the sidebar and canvas share a soft-violet cast, with restrained borders.
+   One brand hue, indigo. It colors primary actions, focus and single-series charts; status
+   colors remain reserved for health. Light follows the system unless explicitly overridden.
+   Every token below is a public contract for the page stylesheets: rename nothing, add freely. */
+
+/* ---- Tokens: shared --------------------------------------------------------- */
+:root {
+  --radius-xs: 4px;
+  --radius-sm: 6px;
+  --radius: 8px;
+  --radius-lg: 12px;
+  --radius-xl: 16px;
+  --radius-pill: 999px;
+  --sans: -apple-system, BlinkMacSystemFont, "SF Pro Text", "Segoe UI", "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", "Helvetica Neue", Arial, sans-serif;
+  --mono: ui-monospace, SFMono-Regular, "SF Mono", "JetBrains Mono", Menlo, Consolas, "Liberation Mono", monospace;
+  --fs-xs: 12px;
+  --fs-sm: 13px;
+  --fs-md: 14px;
+  --fs-lg: 16px;
+  --fs-xl: 20px;
+  --fs-metric: 28px;
+  --control-h: 34px;
+  --control-h-sm: 30px;
+  --ease: cubic-bezier(.2, .7, .2, 1);
+  --dur: .14s;
+  --dur-slow: .22s;
+  --heat-gap: 3px;
+  --on-brand: #191923;
+  /* Status glyph for banners and alert rows, used as a CSS mask (it takes currentColor). */
+  --icon-alert: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16' fill='none' stroke='%23000' stroke-width='1.6' stroke-linecap='round'%3E%3Ccircle cx='8' cy='8' r='6.25'/%3E%3Cpath d='M8 4.9v3.6'/%3E%3Cpath d='M8 11.1h.01' stroke-width='2'/%3E%3C/svg%3E");
+}
+
+/* ---- Tokens: light (default) ------------------------------------------------ */
+:root {
+  color-scheme: light;
+  --sidebar: #f7f7fa;
+  --bg: #f5f6fa;
+  --surface: #ffffff;
+  --surface-2: #f0f1f7;
+  --surface-3: #e8eaf2;
+  --raised: #ffffff;
+  --panel: #f8f8fc;
+  --input: #ffffff;
+  --track: #eff0f6;
+  --thumb: #ffffff;
+  --border: #e2e4ed;
+  --border-soft: #ececf3;
+  --border-strong: #cdd0de;
+  --text: #191923;
+  --dim: #5e6070;
+  --muted: #5e6070;
+  --faint: #808295;
+  --accent: #5147c5;
+  --accent-hover: #4035ad;
+  --accent-text: #4940b8;
+  --accent-soft: rgba(81, 71, 197, .08);
+  --accent-line: rgba(81, 71, 197, .26);
+  --accent-glow: rgba(81, 71, 197, .16);
+  --on-accent: #ffffff;
+  --brand-gradient: linear-gradient(135deg, #7874e8 0%, #5147c5 58%, #414e81 100%);
+  --ok: #1f7a4d;
+  --ok-text: #166b41;
+  --ok-soft: #ebf5ef;
+  --ok-line: #c3e2ce;
+  --warn: #9a6a12;
+  --warn-text: #7a5208;
+  --warn-soft: #fcf4e4;
+  --warn-line: #ecd9b0;
+  --err: #b4342b;
+  --err-text: #a02a22;
+  --err-soft: #fcefed;
+  --err-line: #f0c9c4;
+  --tag-text: #484957;
+  --selection: rgba(81, 71, 197, .15);
+  --overlay: rgba(17, 18, 28, .38);
+  --topbar-bg: rgba(245, 246, 250, .84);
+  --highlight: inset 0 0 0 0 transparent;
+  --shadow-xs: 0 1px 2px rgba(24, 24, 38, .05);
+  --shadow-sm: 0 1px 2px rgba(24, 24, 38, .04), 0 1px 3px rgba(24, 24, 38, .06);
+  --shadow-md: 0 4px 12px -2px rgba(24, 24, 38, .08), 0 2px 4px -2px rgba(24, 24, 38, .05);
+  --shadow-lg: 0 16px 40px -8px rgba(24, 24, 38, .16), 0 4px 12px -4px rgba(24, 24, 38, .08);
+  --shadow-overlay: 0 24px 64px -12px rgba(17, 18, 28, .26), 0 8px 20px -8px rgba(17, 18, 28, .14);
+  --chart-series: #5147c5;
+  --chart-area: rgba(81, 71, 197, .10);
+  --chart-grid: #e8eaf2;
+  --focus: #5147c5;
+  --focus-ring: 0 0 0 3px rgba(81, 71, 197, .20);
+  --nav-hover: rgba(24, 24, 38, .045);
+  --nav-active: rgba(24, 24, 38, .065);
+  --select-chevron: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='12' height='12' viewBox='0 0 12 12' fill='none' stroke='%235d6370' stroke-width='1.5' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='m3 4.5 3 3 3-3'/%3E%3C/svg%3E");
+  /* Calendar usage: a validated one-hue ramp, plus separate zero/uncovered states. */
+  --heat-0: #e6e6fa;
+  --heat-1: #a4a3ea;
+  --heat-2: #8587db;
+  --heat-3: #6469c3;
+  --heat-4: #4e54a7;
+  --heat-outside: #f8f8fc;
+  --heat-outside-line: #dadde3;
+}
+
+/* ---- Tokens: dark (system preference unless explicitly light) --------------- */
+@media (prefers-color-scheme: dark) {
+  :root:not([data-theme="light"]) {
+    color-scheme: dark;
+    --sidebar: #14151e;
+    --bg: #11131b;
+    --surface: #191b26;
+    --surface-2: #222431;
+    --surface-3: #2c2e40;
+    --raised: #292b39;
+    --panel: #161822;
+    --input: #151720;
+    --track: #151720;
+    --thumb: #292b39;
+    --border: #303241;
+    --border-soft: #252735;
+    --border-strong: #494b5f;
+    --text: #e9e9f2;
+    --dim: #a2a3b6;
+    --muted: #a2a3b6;
+    --faint: #83859a;
+    --accent: #6b6dd1;
+    --accent-hover: #7d7fde;
+    --accent-text: #a5a7ef;
+    --accent-soft: rgba(119, 120, 220, .15);
+    --accent-line: rgba(143, 145, 237, .38);
+    --accent-glow: rgba(119, 120, 220, .28);
+    --on-accent: #11131b;
+    --brand-gradient: linear-gradient(135deg, #9893ef 0%, #7778dc 56%, #555d9a 100%);
+    --ok: #34c97f;
+    --ok-text: #5fd99a;
+    --ok-soft: rgba(52, 201, 127, .13);
+    --ok-line: rgba(52, 201, 127, .32);
+    --warn: #e0a83e;
+    --warn-text: #f0c060;
+    --warn-soft: rgba(224, 168, 62, .13);
+    --warn-line: rgba(224, 168, 62, .34);
+    --err: #f2706a;
+    --err-text: #ff8f87;
+    --err-soft: rgba(242, 112, 106, .13);
+    --err-line: rgba(242, 112, 106, .34);
+    --tag-text: #c6cad5;
+    --selection: rgba(119, 120, 220, .28);
+    --overlay: rgba(9, 10, 16, .66);
+    --topbar-bg: rgba(17, 19, 27, .90);
+    --highlight: inset 0 1px 0 0 rgba(255, 255, 255, .045);
+    --shadow-xs: 0 1px 2px rgba(0, 0, 0, .32);
+    --shadow-sm: 0 1px 2px rgba(0, 0, 0, .36), 0 2px 6px -2px rgba(0, 0, 0, .30);
+    --shadow-md: 0 6px 16px -4px rgba(0, 0, 0, .50), 0 2px 6px -2px rgba(0, 0, 0, .40);
+    --shadow-lg: 0 18px 44px -10px rgba(0, 0, 0, .62), 0 6px 14px -6px rgba(0, 0, 0, .45);
+    --shadow-overlay: 0 28px 72px -12px rgba(0, 0, 0, .72), 0 0 0 1px rgba(255, 255, 255, .04);
+    --chart-series: #7d7fde;
+    --chart-area: rgba(125, 127, 222, .14);
+    --chart-grid: #303241;
+    --focus: #a5a7ef;
+    --focus-ring: 0 0 0 3px rgba(143, 145, 237, .28);
+    --nav-hover: rgba(255, 255, 255, .045);
+    --nav-active: rgba(255, 255, 255, .075);
+    --select-chevron: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='12' height='12' viewBox='0 0 12 12' fill='none' stroke='%23a1a6b4' stroke-width='1.5' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='m3 4.5 3 3 3-3'/%3E%3C/svg%3E");
+    /* Dark ramp is defined independently: low steps sit near the dark surface,
+       the high step carries the brightness instead of the ink. */
+    --heat-0: #1f202d;
+    --heat-1: #484c75;
+    --heat-2: #61679d;
+    --heat-3: #7980c2;
+    --heat-4: #9398e2;
+    --heat-outside: #11131b;
+    --heat-outside-line: #303241;
+  }
+}
+:root[data-theme="dark"] {
+  color-scheme: dark;
+  --sidebar: #14151e;
+  --bg: #11131b;
+  --surface: #191b26;
+  --surface-2: #222431;
+  --surface-3: #2c2e40;
+  --raised: #292b39;
+  --panel: #161822;
+  --input: #151720;
+  --track: #151720;
+  --thumb: #292b39;
+  --border: #303241;
+  --border-soft: #252735;
+  --border-strong: #494b5f;
+  --text: #e9e9f2;
+  --dim: #a2a3b6;
+  --muted: #a2a3b6;
+  --faint: #83859a;
+  --accent: #6b6dd1;
+  --accent-hover: #7d7fde;
+  --accent-text: #a5a7ef;
+  --accent-soft: rgba(119, 120, 220, .15);
+  --accent-line: rgba(143, 145, 237, .38);
+  --accent-glow: rgba(119, 120, 220, .28);
+  --on-accent: #11131b;
+  --brand-gradient: linear-gradient(135deg, #9893ef 0%, #7778dc 56%, #555d9a 100%);
+  --ok: #34c97f;
+  --ok-text: #5fd99a;
+  --ok-soft: rgba(52, 201, 127, .13);
+  --ok-line: rgba(52, 201, 127, .32);
+  --warn: #e0a83e;
+  --warn-text: #f0c060;
+  --warn-soft: rgba(224, 168, 62, .13);
+  --warn-line: rgba(224, 168, 62, .34);
+  --err: #f2706a;
+  --err-text: #ff8f87;
+  --err-soft: rgba(242, 112, 106, .13);
+  --err-line: rgba(242, 112, 106, .34);
+  --tag-text: #c6cad5;
+  --selection: rgba(119, 120, 220, .28);
+  --overlay: rgba(9, 10, 16, .66);
+  --topbar-bg: rgba(17, 19, 27, .90);
+  --highlight: inset 0 1px 0 0 rgba(255, 255, 255, .045);
+  --shadow-xs: 0 1px 2px rgba(0, 0, 0, .32);
+  --shadow-sm: 0 1px 2px rgba(0, 0, 0, .36), 0 2px 6px -2px rgba(0, 0, 0, .30);
+  --shadow-md: 0 6px 16px -4px rgba(0, 0, 0, .50), 0 2px 6px -2px rgba(0, 0, 0, .40);
+  --shadow-lg: 0 18px 44px -10px rgba(0, 0, 0, .62), 0 6px 14px -6px rgba(0, 0, 0, .45);
+  --shadow-overlay: 0 28px 72px -12px rgba(0, 0, 0, .72), 0 0 0 1px rgba(255, 255, 255, .04);
+  --chart-series: #7d7fde;
+  --chart-area: rgba(125, 127, 222, .12);
+  --chart-grid: #303241;
+  --focus: #a5a7ef;
+  --focus-ring: 0 0 0 3px rgba(143, 145, 237, .28);
+  --nav-hover: rgba(255, 255, 255, .045);
+  --nav-active: rgba(255, 255, 255, .075);
+  --select-chevron: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='12' height='12' viewBox='0 0 12 12' fill='none' stroke='%23a1a6b4' stroke-width='1.5' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='m3 4.5 3 3 3-3'/%3E%3C/svg%3E");
+  --heat-0: #1f202d;
+  --heat-1: #484c75;
+  --heat-2: #61679d;
+  --heat-3: #7980c2;
+  --heat-4: #9398e2;
+  --heat-outside: #11131b;
+  --heat-outside-line: #303241;
+}
+:root[data-theme="light"] { color-scheme: light; }
+
+/* ---- Base ------------------------------------------------------------------ */
+* { box-sizing: border-box; margin: 0; padding: 0; }
+html { -webkit-text-size-adjust: 100%; }
+[hidden] { display: none !important; }
+body {
+  background: var(--bg); color: var(--text);
+  font: var(--fs-md)/1.55 var(--sans);
+  display: flex; min-height: 100vh; min-width: 0;
+  -webkit-font-smoothing: antialiased; text-rendering: optimizeLegibility;
+}
+h1, h2, h3, h4 { font-weight: 600; line-height: 1.3; letter-spacing: -.2px; }
+a { color: var(--accent-text); text-underline-offset: 2px; }
+code { font: 12.5px/1.5 var(--mono); color: var(--tag-text); background: var(--surface-2); border: 1px solid var(--border-soft); border-radius: var(--radius-xs); padding: 1px 5px; overflow-wrap: anywhere; }
+button, input, select, textarea { font: inherit; }
+button, a, input, select, textarea { -webkit-tap-highlight-color: transparent; }
+/* Buttons. Default = neutral chip; .primary = the one accent action; .danger stays neutral until
+   hover; .quiet is chrome (transparent until hover). A container can retint its default buttons
+   with --btn-bg (the topbar does: its buttons sit on the canvas, not on a card).
+   Segmented options (.seg) own their hover/active look, so the generic hover skips them. */
+button {
+  cursor: pointer; border: 1px solid var(--border); background: var(--btn-bg, var(--surface-2)); color: var(--text);
+  border-radius: var(--radius); padding: 5px 13px; min-height: var(--control-h);
+  font-size: 13.5px; font-weight: 500; line-height: 1.4;
+  transition: background-color var(--dur) var(--ease), border-color var(--dur) var(--ease),
+    color var(--dur) var(--ease), box-shadow var(--dur) var(--ease);
+}
+button:hover:not(:disabled):where(:not(.seg)) { background: var(--surface-3); border-color: var(--border-strong); }
+button.primary {
+  background: var(--accent); border-color: var(--accent); color: var(--on-accent); font-weight: 600;
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, .18), var(--shadow-xs);
+}
+button.primary:hover:not(:disabled) {
+  background: var(--accent-hover); border-color: var(--accent-hover);
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, .18), 0 2px 14px -2px var(--accent-glow);
+}
+button.danger:hover:not(:disabled) { background: var(--err-soft); border-color: var(--err-line); color: var(--err-text); }
+button.small { padding: 3px 10px; min-height: var(--control-h-sm); font-size: 13px; }
+button.small.cur { color: var(--accent-text); border-color: var(--accent-line); background: var(--accent-soft); }
+button.quiet { background: transparent; border-color: transparent; color: var(--dim); box-shadow: none; }
+button.quiet:hover:not(:disabled) { background: var(--nav-active); border-color: transparent; color: var(--text); }
+button:disabled { cursor: not-allowed; opacity: .45; }
+/* 禁用的主按钮退回中性:半透明的强调色在暗色下和「选中 / 激活」几乎一样,会被读成已开启。 */
+button.primary:disabled {
+  background: var(--surface-2); border-color: var(--border); color: var(--faint);
+  box-shadow: none; opacity: 1;
+}
+/* Icon button: a transparent control-height square. */
+.icon-button {
+  display: inline-grid; place-items: center; width: var(--control-h); height: var(--control-h); min-height: 0;
+  padding: 0; border: 1px solid transparent; background: transparent; color: var(--dim);
+  border-radius: var(--radius);
+}
+.icon-button:hover:not(:disabled) { background: var(--nav-active); border-color: transparent; color: var(--text); }
+/* One focus ring everywhere: 2px accent outline, offset 2. Inside scroll containers and pills
+   the offset goes negative so the ring is never clipped by the container edge. */
+:focus-visible { outline: 2px solid var(--focus); outline-offset: 2px; }
+nav a:focus-visible, .quick-nav-item:focus-visible, .apptabs button:focus-visible,
+.seg:focus-visible, .usage-detail-tabs button:focus-visible { outline-offset: -2px; }
+input[type=text], input[type=password], input[type=number], input[type=search], input[type=url], input:not([type]),
+select, textarea {
+  width: 100%; min-width: 0; color: var(--text); background-color: var(--input);
+  border: 1px solid var(--border); border-radius: var(--radius); padding: 6px 10px;
+  min-height: var(--control-h); font-size: 13.5px; line-height: 1.4;
+  transition: border-color var(--dur) var(--ease), box-shadow var(--dur) var(--ease);
+}
+textarea { line-height: 1.55; resize: vertical; }
+input:hover, select:hover, textarea:hover { border-color: var(--border-strong); }
+/* Text fields light up on focus (mouse or keyboard): accent border plus a soft ring. The outline
+   becomes a transparent stub, which forced-colors mode still paints as a visible ring. */
+:is(input:not([type=checkbox], [type=radio], [type=range], [type=color], [type=file]), select, textarea):focus,
+:is(input:not([type=checkbox], [type=radio], [type=range], [type=color], [type=file]), select, textarea):focus:hover {
+  border-color: var(--accent); box-shadow: var(--focus-ring); outline: 2px solid transparent; outline-offset: 0;
+}
+select { cursor: pointer; }
+/* Single-line selects draw their own chevron. Arrow and right padding share one slightly heavier
+   selector (:root) so a page-level `.x select { padding: …; background: … }` shorthand can't drop
+   the arrow or slide text under it. Pages recolor selects with background-color only. */
+:root select:not([multiple], [size]) {
+  appearance: none; -webkit-appearance: none;
+  background-image: var(--select-chevron); background-repeat: no-repeat;
+  background-position: right 9px center; background-size: 12px 12px;
+  padding-right: 28px;
+}
+input::placeholder, textarea::placeholder { color: var(--faint); opacity: 1; }
+input[type=checkbox] { accent-color: var(--accent); width: 15px; height: 15px; flex-shrink: 0; }
+input[type=radio] { accent-color: var(--accent); }
+label { color: var(--dim); font-size: 13px; }
+::selection { background: var(--selection); }
+* { scrollbar-width: thin; scrollbar-color: var(--border-strong) transparent; }
+.sr-only { position: absolute; width: 1px; height: 1px; padding: 0; margin: -1px; overflow: hidden; clip-path: inset(50%); white-space: nowrap; border: 0; }
+.skip-link { position: fixed; left: 16px; top: -72px; z-index: 100; background: var(--accent); color: var(--on-accent); padding: 9px 14px; border-radius: var(--radius); font-size: 13.5px; font-weight: 600; }
+.skip-link:focus { top: 12px; }
+
+/* ---- Shell: sidebar -------------------------------------------------------- */
+.sidebar {
+  width: 248px; flex-shrink: 0; background: var(--sidebar);
+  border-right: 1px solid var(--border-soft);
+  display: flex; flex-direction: column;
+  position: sticky; top: 0; height: 100vh; height: 100dvh;
+  overflow-y: auto; overscroll-behavior: contain;
+}
+/* 品牌行与顶栏同高(60px),两条横向的视觉中线对齐。 */
+.brand, .logo {
+  display: flex; align-items: center; gap: 11px; min-height: 60px;
+  padding: 12px 12px 8px 18px; font-size: 15px; font-weight: 650; letter-spacing: 0;
+}
+/* 品牌方块是全页唯一用品牌渐变的地方。字形用深色(--on-brand):渐变最亮那段是青色,
+   白字在那里只有约 2:1,深色字在整段渐变上都更清楚。 */
+.brand-mark, .logo .swap {
+  display: grid; place-items: center; width: 30px; height: 30px; flex-shrink: 0;
+  background: var(--brand-gradient); border: 0; border-radius: 9px; color: var(--on-brand);
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, .35), inset 0 0 0 1px rgba(255, 255, 255, .10), 0 2px 10px -2px var(--accent-glow);
+}
+.brand-mark svg, .logo .swap svg { width: 20px; height: 20px; display: block; }
+.logo-mark { width: 20px; height: 20px; stroke-width: 2.3; }
+.brand-copy, .logo > div, .logo-text { min-width: 0; display: block; }
+.logo-name { display: inline-block; font-size: 15px; font-weight: 650; letter-spacing: 0; line-height: 1.3; }
+.logo small, .brand small {
+  display: block; font-size: 12px; letter-spacing: 0; font-weight: 500;
+  color: var(--dim); margin-top: 1px; line-height: 1.35;
+}
+/* 收起开关只在桌面端出现(窄屏那里是抽屉开关),安静地待在品牌行右端。 */
+.sidebar-collapse { display: none; margin-left: auto; width: 30px; height: 30px; color: var(--faint); }
+.sidebar-collapse:hover:not(:disabled) { background: var(--nav-hover); border-color: transparent; color: var(--text); }
+.nav-group { padding: 0; }
+/* 分组标签与图标左缘对齐:nav 8px + 链接边框 1px + 内边距 10px = 图标从 19px 开始。 */
+.nav-label {
+  color: var(--dim); font-size: 12px; font-weight: 600; letter-spacing: 0;
+  padding: 16px 19px 6px;
+}
+.logo + .nav-label { padding-top: 10px; }
+nav { padding: 0 8px; display: flex; flex-direction: column; gap: 1px; }
+nav.nav-group { padding: 0 8px; }
+nav.nav-footer { margin-top: auto; padding-top: 8px; border-top: 1px solid var(--border-soft); margin-bottom: 2px; }
+nav a {
+  position: relative; display: flex; align-items: center; gap: 10px;
+  min-height: 34px; padding: 6px 10px;
+  border: 1px solid transparent; border-radius: var(--radius);
+  color: var(--dim); text-decoration: none; font-size: var(--fs-md); font-weight: 500;
+  transition: background-color var(--dur) var(--ease), color var(--dur) var(--ease);
+}
+/* 导航选中态立即落色；离屏 WebKit 不推进颜色过渡，不能留着旧页高亮。 */
+nav a { transition: none; }
+nav a .ic { color: var(--faint); transition: none; }
+nav a:hover { color: var(--text); background: var(--nav-hover); }
+nav a:hover .ic { color: var(--dim); }
+/* Quiet pill: the active page is told by weight + fill + an accent icon, never a colored side stripe. */
+nav a.active {
+  background: var(--nav-active); color: var(--text); font-weight: 600; border-color: transparent;
+}
+nav a.active .ic { color: var(--accent-text); }
+/* Direct client links under 客户端: one client highlighted at a time.
+   The dot carries the connection state: filled green = 客户端配置已写入, ring = 还没接入;
+   a halo marks the client being viewed. Two separate signals, never collapsed into one green dot.
+   The dot sits on the icon column's center (28px) and the label starts where the other labels do. */
+nav a[data-app] { padding-left: 38px; }
+nav a[data-app] .appdot {
+  position: absolute; left: 14px; top: 50%; transform: translateY(-50%);
+  width: 8px; height: 8px; border-radius: 50%;
+  background: transparent; box-shadow: inset 0 0 0 1.5px var(--faint);
+}
+nav a[data-app]:hover { background: var(--nav-hover); }
+nav a[data-app]:hover .appdot { box-shadow: inset 0 0 0 1.5px var(--dim); }
+nav a[data-app][data-conn="on"] .appdot { background: var(--ok); box-shadow: 0 0 6px -1px var(--ok-line); }
+nav a[data-app].active { background: var(--nav-active); }
+nav a[data-app].active .appdot { box-shadow: inset 0 0 0 1.5px var(--accent), 0 0 0 3px var(--accent-soft); }
+nav a[data-app][data-conn="on"].active .appdot { background: var(--ok); box-shadow: 0 0 0 3px var(--ok-soft), 0 0 8px var(--ok-line); }
+nav.nav-clients { gap: 1px; }
+.ic { width: 18px; height: 18px; display: inline-grid; place-items: center; flex-shrink: 0; font-size: 15px; }
+.icon { width: 18px; height: 18px; display: block; fill: none; stroke: currentColor; stroke-width: 1.6; stroke-linecap: round; stroke-linejoin: round; }
+.nav-caption { margin-left: auto; font: 12px var(--mono); color: var(--dim); }
+
+.sidebar-footer { margin-top: auto; padding: 10px 12px 12px; border-top: 1px solid var(--border-soft); display: flex; flex-direction: column; gap: 8px; }
+nav.nav-footer + .sidebar-footer { margin-top: 4px; }
+.status { margin: 0; padding: 0 2px; border-top: 0; font-size: 12.5px; color: var(--dim); }
+.status .run, .sidebar-status > summary .run { display: flex; align-items: center; gap: 7px; color: var(--dim); font-weight: 600; margin-bottom: 8px; font-size: 12.5px; }
+/* 连接状态点。inline 元素不认宽高,这里必须 inline-block,否则侧栏那行一直是「没有点」。
+   同一行还给了 .run 的 flex 布局兜底,两种父级下都画得出来。 */
+.dot { display: inline-block; width: 6px; height: 6px; border-radius: 50%; background: currentColor; flex-shrink: 0; }
+body[data-connection=online] .run { color: var(--ok-text); }
+body[data-connection=offline] .run { color: var(--err-text); }
+.status .row { display: flex; justify-content: space-between; gap: 10px; margin-top: 4px; }
+.status .row b { color: var(--text); font: 500 12.5px/1.5 var(--sans); font-variant-numeric: tabular-nums; }
+.status .row .row-scope { color: var(--warn-text); font-size: 11.5px; white-space: nowrap; }
+/* 连接状态是一颗发光点 + 一枚紧凑胶囊;端口与用量收进 <details>,st-* ID 一个不少。
+   summary 占满整行,箭头贴在侧栏右缘,不浮在文字中间。 */
+details.sidebar-status { border: 0; padding: 0; }
+details.sidebar-status > summary {
+  list-style: none; display: flex; align-items: center; gap: 6px;
+  padding: 4px 6px 4px 4px; margin: 0 -6px 0 -4px; border: 0; border-radius: var(--radius);
+  font-size: 12.5px; color: var(--dim);
+}
+details.sidebar-status > summary:hover { background: var(--nav-hover); color: var(--text); }
+details.sidebar-status > summary::-webkit-details-marker { display: none; }
+details.sidebar-status > summary .run {
+  display: inline-flex; flex: 0 1 auto; min-width: 0; margin-bottom: 0;
+  min-height: 24px; padding: 2px 10px 2px 8px; border-radius: var(--radius-pill);
+  background: var(--surface-2); border: 1px solid var(--border-soft);
+}
+body[data-connection=online] details.sidebar-status > summary .run { background: var(--ok-soft); border-color: var(--ok-line); }
+body[data-connection=offline] details.sidebar-status > summary .run { background: var(--err-soft); border-color: var(--err-line); }
+details.sidebar-status > summary .dot { width: 7px; height: 7px; }
+body[data-connection=online] .run .dot { box-shadow: 0 0 0 2px var(--ok-soft), 0 0 8px 1px var(--ok-line); }
+body[data-connection=offline] .run .dot { box-shadow: 0 0 0 2px var(--err-soft); }
+details.sidebar-status > summary::after {
+  content: "›"; margin-left: auto; flex-shrink: 0; color: var(--faint); font-size: 15px; line-height: 1;
+  transition: transform var(--dur) var(--ease); display: inline-block;
+}
+details.sidebar-status[open] > summary::after { transform: rotate(90deg); }
+details.sidebar-status[open] > summary { margin-bottom: 6px; }
+details.sidebar-status .status { padding-left: 4px; }
+.sidebar-tools { display: flex; align-items: center; gap: 8px; min-width: 0; }
+.sidebar-tools .version, .version { margin-left: auto; flex-shrink: 0; font: 12px var(--mono); color: var(--dim); }
+.theme-control { display: flex; align-items: center; gap: 6px; margin: 0; min-width: 0; flex: 0 1 auto; font-size: 12px; color: var(--dim); }
+.theme-control select {
+  width: auto; max-width: 116px; flex: 0 1 auto; min-width: 0; min-height: 28px;
+  padding: 2px 6px 2px 8px; font-size: 12.5px; background-color: transparent; border-color: var(--border-soft);
+}
+.theme-control select:hover { background-color: var(--nav-hover); border-color: var(--border); }
+#sidebar-toggle, .sidebar-toggle { display: none; }
+/* 桌面端收起侧栏:整条收起,顶栏出现同一个开关把它叫回来。偏好落在 <html data-sidebar="rail">,
+   在 <head> 里就生效,不会刷新后先闪一下完整侧栏再收。 */
+@media (min-width: 861px) {
+  :root[data-sidebar="rail"] .sidebar { display: none; }
+  :root[data-sidebar="rail"] #sidebar-toggle { display: inline-grid; }
+  .sidebar-collapse { display: inline-grid; }
+}
+@media (max-width: 860px) { .sidebar-collapse { display: none; } }
+.sidebar-backdrop, #sidebar-backdrop {
+  display: none; position: fixed; inset: 0; z-index: 55;
+  background: var(--overlay); border: 0; padding: 0; border-radius: 0;
+  -webkit-backdrop-filter: blur(4px); backdrop-filter: blur(4px);
+}
+
+/* ---- Shell: topbar --------------------------------------------------------- */
+.workspace { flex: 1; min-width: 0; max-width: 100%; }
+/* 顶栏与画布同色且不透正文;滚动时页名和操作不会叠在上方槽位文字上。 */
+.topbar {
+  --btn-bg: var(--surface);
+  min-height: 60px; display: flex; gap: 18px; align-items: center; justify-content: space-between;
+  padding: 10px 28px; border-bottom: 1px solid var(--border-soft);
+  background: var(--bg);
+  position: sticky; top: 0; z-index: 30;
+}
+.topbar-heading { display: flex; align-items: center; gap: 10px; min-width: 0; }
+.topbar-title, .breadcrumb strong {
+  color: var(--text); font-weight: 650; font-size: var(--fs-xl); line-height: 1.3; letter-spacing: -.2px;
+  overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+}
+/* 页名是顶栏主角:图标只给一层淡底,不另加卡片边框或阴影。 */
+.topbar-view-icon, #topbar-view-icon {
+  display: inline-grid; place-items: center; width: 28px; height: 28px; flex-shrink: 0;
+  color: var(--accent-text); background: var(--accent-soft); border: 0;
+  border-radius: var(--radius); box-shadow: none;
+}
+.topbar-view-icon:empty, #topbar-view-icon:empty { display: none; }
+.topbar-view-icon svg, #topbar-view-icon svg { width: 16px; height: 16px; display: block; fill: none; stroke: currentColor; stroke-width: 1.6; stroke-linecap: round; stroke-linejoin: round; }
+/* Legacy breadcrumb markup, if an older shell renders it. */
+.breadcrumb { display: flex; align-items: center; gap: 12px; color: var(--dim); font-size: 14px; min-width: 0; }
+.breadcrumb-base { color: var(--dim); font-size: 14px; }
+.breadcrumb-sep { color: var(--border-strong); }
+body.shell-ready .breadcrumb-base, body.shell-ready .breadcrumb-sep { display: none; }
+.topbar-actions { display: flex; align-items: center; gap: 12px; flex-shrink: 1; min-width: 0; margin-left: auto; }
+.top-meta { display: flex; align-items: center; gap: 8px; color: var(--dim); font-size: 12.5px; flex-shrink: 0; }
+/* Section actions are moved here by the shell; the same DOM nodes get the toolbar look.
+   Every control in the tray is one height (32px), so a row of mixed small/normal buttons and
+   selects lines up. Primary/quiet/danger keep their own colors (the base rules). */
+.topbar-page-actions, #topbar-page-actions {
+  display: flex; align-items: center; justify-content: flex-end; gap: 8px; min-width: 0; flex-wrap: wrap;
+}
+.topbar-page-actions .actions, #topbar-page-actions .actions {
+  display: flex; gap: 8px; flex-wrap: wrap; align-items: center; margin: 0;
+}
+.topbar-page-actions button, #topbar-page-actions button {
+  min-height: 32px; padding: 4px 12px; border-radius: var(--radius); font-size: 13px;
+}
+.topbar-page-actions label, #topbar-page-actions label { font-size: 13px; color: var(--dim); }
+/* Tray selects restate the chevron at id weight: a page rule that resets `background` (shorthand)
+   on its own select would otherwise drop the arrow, and appearance:none leaves no native one. */
+#topbar-page-actions select {
+  width: auto; min-width: 0; min-height: 32px; font-size: 13px; padding: 3px 28px 3px 8px;
+  background-image: var(--select-chevron); background-repeat: no-repeat;
+  background-position: right 9px center; background-size: 12px 12px;
+}
+#topbar-page-actions .rc-mini { display: flex; align-items: center; gap: 6px; white-space: nowrap; }
+.usage-last-sync { font-size: 12.5px; color: var(--dim); white-space: nowrap; }
+.topbar-quiet { display: flex; align-items: center; gap: 6px; flex-shrink: 0; }
+/* Page actions and the global chrome (跳转) are two different jobs. When the page has
+   actions, a hairline separates them so the row never reads as one long button strip. */
+.topbar-actions.has-page-actions .topbar-quiet {
+  padding-right: 12px; border-right: 1px solid var(--border-soft);
+}
+/* 全局刷新属于安静的同步组,不与本页主操作争抢。 */
+.topbar-refresh, #refresh-btn {
+  min-height: 32px; padding: 4px 10px; flex-shrink: 0;
+  background: transparent; border-color: transparent; color: var(--dim); box-shadow: none;
+}
+.topbar-refresh:hover:not(:disabled), #refresh-btn:hover:not(:disabled) {
+  background: var(--nav-hover); border-color: transparent; color: var(--text);
+}
+.local-tag { border: 1px solid var(--border); border-radius: var(--radius-sm); padding: 2px 7px; color: var(--dim); font-size: 12px; letter-spacing: 0; }
+/* ⌘K 跳转按钮画成一枚搜索框:输入框底色、胶囊形、左侧放大镜、右端快捷键提示。 */
+.quick-nav-button {
+  display: inline-flex; align-items: center; gap: 8px;
+  width: clamp(150px, 16vw, 232px); min-height: 32px; padding: 4px 6px 4px 11px;
+  background: transparent; border: 1px solid var(--border-soft); border-radius: var(--radius-pill);
+  color: var(--dim); font-size: 13px; font-weight: 400; text-align: left;
+  box-shadow: none;
+}
+.quick-nav-button:hover:not(:disabled) { color: var(--text); border-color: var(--border); background: var(--nav-hover); }
+.quick-nav-button .icon { width: 15px; height: 15px; flex-shrink: 0; color: var(--faint); }
+.quick-nav-button:hover .icon { color: var(--dim); }
+.quick-nav-button > span, .quick-nav-label { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; min-width: 0; }
+.quick-nav-button .kbd { margin-left: auto; }
+.kbd, kbd {
+  font: 500 11.5px/1.5 var(--mono); background: var(--surface-2); border: 1px solid var(--border);
+  border-radius: var(--radius-xs); padding: 0 5px; color: var(--dim); white-space: nowrap;
+}
+
+/* ---- Page frame ------------------------------------------------------------ */
+main { width: 100%; max-width: 1440px; margin: 0 auto; padding: 20px 28px 48px; min-width: 0; }
+section { min-width: 0; }
+.head { display: flex; align-items: flex-start; justify-content: space-between; gap: 24px; margin-bottom: 18px; }
+.head > div { min-width: 0; }
+.eyebrow { font: 13px/1.5 var(--sans); letter-spacing: 0; color: var(--dim); margin-bottom: 5px; text-transform: none; }
+.head h1 { font-size: var(--fs-xl); line-height: 1.3; font-weight: 650; letter-spacing: -.2px; }
+/* 主说明只占一行;完整语义由 title 或详情承载,不再把首屏铺成说明文。 */
+.head .sub {
+  color: var(--dim); font-size: var(--fs-sm); line-height: 1.6; margin-top: 4px; max-width: 80ch;
+  overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+}
+.actions { display: flex; gap: 8px; flex-wrap: wrap; align-items: center; flex-shrink: 0; }
+.section-label { font-size: 12.5px; letter-spacing: 0; color: var(--dim); font-weight: 600; margin-bottom: 5px; }
+/* Shell shows the same title in the topbar; keep the page heading for the a11y tree only. */
+body.shell-ready .head h1 {
+  position: absolute; width: 1px; height: 1px; padding: 0; margin: -1px;
+  overflow: hidden; clip-path: inset(50%); white-space: nowrap; border: 0;
+}
+body.shell-ready .head { margin-bottom: 18px; }
+body.shell-ready .head > div { max-width: 100%; }
+body.shell-ready .head .sub { margin-top: 0; }
+body.shell-ready .overview-heading .overview-intro { margin-top: 6px; }
+body.shell-ready .providers-heading .sub { font-size: 13px; }
+body.shell-ready .head .actions:empty { display: none; }
+
+/* ---- Metric cards ---------------------------------------------------------- */
+/* Separate bordered cards with real gaps — never one metric strip with internal dividers.
+   Anatomy: small dim label, a 28px tabular number, one dim line of context. An optional
+   .metric-icon tile sits in the top-right corner (accent-soft fill, accent line icon). */
+.metrics {
+  display: grid; grid-template-columns: repeat(auto-fit, minmax(200px, 1fr));
+  gap: 16px; margin-bottom: 16px;
+  background: transparent; border: 0; border-radius: 0; overflow: visible;
+}
+.metric {
+  position: relative; min-width: 0;
+  background: var(--surface); border: 1px solid var(--border);
+  border-radius: var(--radius-lg); padding: 18px;
+  box-shadow: var(--highlight), var(--shadow-sm);
+}
+.metric:first-child { border-left: 1px solid var(--border); }
+.metric-label { display: block; font-size: 13px; font-weight: 500; color: var(--dim); line-height: 1.45; }
+.metric b {
+  display: block; font: 650 var(--fs-metric)/1.2 var(--sans); letter-spacing: -.4px;
+  margin: 8px 0 0; font-variant-numeric: tabular-nums;
+}
+.metric small { display: block; font-size: var(--fs-sm); color: var(--dim); line-height: 1.5; margin-top: 6px; overflow-wrap: anywhere; }
+/* 修订号与进程/端口是要核对的标识:等宽数字。 */
+#ov-revision, #ov-pid { font-family: var(--mono); font-size: 12px; }
+.metric:has(> .metric-icon) .metric-label { padding-right: 40px; }
+/* 「今日请求」不是全天精确数时,标签后跟一句计数起点(自 HH:mm 起 / 本次运行)。 */
+.metric-scope:not(:empty) { color: var(--warn-text); font-size: 12px; font-weight: 400; margin-left: 4px; white-space: nowrap; }
+.metric-icon {
+  position: absolute; top: 16px; right: 16px;
+  display: grid; place-items: center; width: 30px; height: 30px;
+  border-radius: var(--radius); background: var(--accent-soft); color: var(--accent-text);
+  box-shadow: inset 0 0 0 1px var(--accent-soft);
+}
+.metric-icon svg { width: 16px; height: 16px; display: block; fill: none; stroke: currentColor; stroke-width: 1.6; stroke-linecap: round; stroke-linejoin: round; }
+
+/* ---- Shared surfaces ------------------------------------------------------- */
+/* Card = surface + hairline border + lg radius + highlight/shadow. A sub-block inside a card is
+   --panel with a soft border and no shadow. A third level gets a divider or spacing, not a box. */
+.panel {
+  background: var(--surface); border: 1px solid var(--border); border-radius: var(--radius-lg);
+  padding: 18px; margin-bottom: 16px; min-width: 0;
+  box-shadow: var(--highlight), var(--shadow-sm);
+}
+.panel h2 { font-size: 15px; font-weight: 600; letter-spacing: -.2px; margin-bottom: 4px; }
+.panel .hint { color: var(--dim); font-size: 13px; line-height: 1.6; margin-bottom: 14px; }
+.panel .hint:last-child { margin-bottom: 0; }
+.hint { color: var(--dim); font-size: 13px; line-height: 1.6; overflow-wrap: anywhere; }
+.muted { color: var(--dim); }
+.bk-dir { border: 1px solid var(--border-soft); border-radius: var(--radius); padding: 12px 14px; margin-bottom: 12px; background: var(--panel); }
+.bk-dir .bk-head { display: flex; flex-wrap: wrap; gap: 10px; align-items: center; font-size: 13.5px; }
+.bk-dir .bk-head .mono { margin-left: auto; }
+.split-status { margin: 12px 0 0; border: 1px solid var(--border-soft); border-radius: var(--radius); padding: 10px 14px; background: var(--panel); }
+.split-status .ss-title { font-size: 12.5px; font-weight: 600; color: var(--dim); margin-bottom: 6px; }
+.split-status .ss-row { display: flex; flex-wrap: wrap; gap: 6px 18px; }
+.split-status .ss-item { font-size: 13px; color: var(--dim); }
+.split-status .ss-item b { font-weight: 650; font-variant-numeric: tabular-nums; }
+.split-status .ss-item.ok { color: var(--ok-text); }
+.split-status .ss-item.no { color: var(--err-text); }
+.empty {
+  text-align: left; color: var(--dim); padding: 26px 24px;
+  border: 1px dashed var(--border-strong); border-radius: var(--radius-lg);
+  background: var(--panel); font-size: 13.5px; line-height: 1.65;
+}
+.empty b { display: block; font-size: 14.5px; color: var(--text); margin-bottom: 4px; font-weight: 600; letter-spacing: 0; }
+.empty button { display: block; margin: 16px 0 0; }
+#sess-empty-why { display: block; margin: 12px 0 0; max-width: 720px; font: 13px/1.7 var(--mono); color: var(--dim); overflow-wrap: anywhere; }
+#sess-empty button { display: block; margin: 16px 0 0; }
+/* Banner: tinted line + soft fill + status-colored text, a 16px status glyph on the left
+   (CSS mask, so it takes the text color) and the action button on the right. */
+.banner {
+  display: none; align-items: flex-start; gap: 10px;
+  border: 1px solid var(--warn-line); background: var(--warn-soft);
+  border-radius: var(--radius); padding: 10px 14px; margin-bottom: 18px;
+  font-size: 13px; line-height: 1.65; color: var(--warn-text); overflow-wrap: anywhere;
+}
+.banner::before {
+  content: ""; flex-shrink: 0; width: 16px; height: 16px; margin-top: 3px;
+  background-color: currentColor;
+  -webkit-mask: var(--icon-alert) center / 16px 16px no-repeat; mask: var(--icon-alert) center / 16px 16px no-repeat;
+}
+.banner.show { display: flex; }
+.banner.offline { border-color: var(--err-line); background: var(--err-soft); color: var(--err-text); }
+.banner.ui-update { align-items: center; border-color: var(--accent-line); background: var(--accent-soft); color: var(--accent-text); }
+.banner.ui-update::before { margin-top: 0; }
+.banner.ui-update button { min-height: 32px; }
+/* The message takes the free width and wraps inside it, so the glyph and the button never get
+   pushed onto lines of their own. */
+.banner > :not(button) { flex: 1 1 0; min-width: 0; }
+.banner button { margin: -4px 0 -4px auto; flex-shrink: 0; }
+
+/* ---- Form rows ------------------------------------------------------------- */
+.field { display: flex; flex-direction: column; gap: 6px; font-size: 13px; min-width: 0; }
+.savebar { display: flex; gap: 10px; flex-wrap: wrap; align-items: center; margin-top: 16px; }
+.savebar .msg, .msg { font-size: 13px; color: var(--dim); }
+.rc-mini { display: flex; align-items: center; gap: 6px; font-size: 13px; color: var(--dim); }
+.rc-mini input[type=number] { width: 64px; }
+.rc-mini select { width: auto; max-width: 180px; }
+.rc-line { display: flex; align-items: flex-end; gap: 10px; flex-wrap: wrap; }
+.rc-line > .field { flex: 1; min-width: 150px; }
+/* 槽位别名列(名称 + 别名 + 环境变量)。固定宽度让每行的渠道/模型下拉起点一致:
+   以前靠行内 style 写 170px,但内容一长就被撑开,五行控件各错一截。 */
+/* 身份块和右侧下拉同高、贴底(rc-line 是 align-items:flex-end),内容在这个高度里垂直居中:
+   中线对准下拉,而不是对准「标签 + 下拉」整列。两行的 env 名会上下溢出这个高度,落在标签行的空白里。 */
+.rc-line > .slot-ident {
+  flex: 0 0 216px; min-width: 0; height: var(--control-h); justify-content: center; gap: 2px;
+  font-size: 13px; font-weight: 600; color: var(--text);
+}
+/* 别名 / env 名只在空格、「·」处换行,不从单词中间断开(ANTHROPIC_DEFAULT_SONNET_MODEL 整段保留)。 */
+.rc-line > .slot-ident .mono { font-size: 11px; line-height: 1.5; font-weight: 400; color: var(--dim); overflow-wrap: break-word; word-break: normal; }
+/* 行内小图标按钮:默认悬停是中性的(上移 / 下移也用它);删除、清空这类再加 .danger,悬停才变危险色。 */
+.iconbtn { color: var(--dim); padding: 4px 8px; }
+.iconbtn:hover:not(:disabled) { background: var(--nav-active); color: var(--text); }
+.iconbtn.danger { color: var(--dim); }
+.iconbtn.danger:hover:not(:disabled) { color: var(--err-text); background: var(--err-soft); border-color: var(--err-line); }
+summary { cursor: pointer; color: var(--dim); font-size: 13px; padding: 8px 0; transition: color var(--dur) var(--ease); }
+summary:hover { color: var(--text); }
+summary::marker { color: var(--faint); }
+
+/* ---- Segmented controls & client tabs -------------------------------------- */
+/* One language for every segmented control: a sunken track (--track + border, outer radius 8,
+   padding 3) and a raised thumb for the active option (--thumb + xs shadow + top highlight).
+   Inactive options are dim and only brighten on hover; the thumb never moves on hover. */
+.apptabs {
+  display: inline-flex; max-width: 100%; background: var(--track);
+  border: 1px solid var(--border); border-radius: var(--radius); padding: 3px; gap: 2px;
+  margin-bottom: 16px; overflow-x: auto;
+}
+.apptabs button {
+  border: 1px solid transparent; background: transparent; min-height: 30px;
+  padding: 4px 14px; font-size: 13.5px; color: var(--dim); border-radius: var(--radius-sm);
+  display: flex; align-items: center; justify-content: center; gap: 8px; white-space: nowrap;
+}
+.apptabs button:hover:not(:disabled):not(.active) { background: transparent; border-color: transparent; color: var(--text); }
+.apptabs button.active, .apptabs button.active:hover:not(:disabled) {
+  background: var(--thumb); color: var(--text); border-color: transparent; font-weight: 600;
+  box-shadow: var(--shadow-xs), var(--highlight);
+}
+.appdot { width: 6px; height: 6px; border-radius: 50%; background: var(--accent); flex-shrink: 0; }
+.count {
+  font: 500 11.5px/1.5 var(--mono); color: var(--dim); background: var(--surface-2);
+  border: 1px solid var(--border-soft); border-radius: var(--radius-pill); padding: 0 7px;
+  font-variant-numeric: tabular-nums;
+}
+.usage-range, .usage-tabs {
+  display: inline-flex; flex-wrap: wrap; gap: 2px;
+  background: var(--track); border: 1px solid var(--border);
+  border-radius: var(--radius); padding: 3px;
+}
+.seg, .usage-tabs button {
+  min-height: 26px; padding: 3px 12px; border: 1px solid transparent; background: transparent;
+  color: var(--dim); border-radius: var(--radius-sm); font-size: 13px; white-space: nowrap;
+}
+.seg:hover:not(:disabled), .usage-tabs button:hover:not(:disabled) { color: var(--text); }
+.seg.active, .seg[aria-selected="true"], .seg[aria-pressed="true"],
+.usage-range .seg.active, .usage-range .seg[aria-selected="true"], .usage-range .seg[aria-pressed="true"],
+.usage-tabs button.active, .usage-tabs button[aria-selected="true"], .usage-tabs button[aria-pressed="true"] {
+  background: var(--thumb); color: var(--text); font-weight: 600; border-color: transparent;
+  box-shadow: var(--shadow-xs), var(--highlight);
+}
+
+/* ---- Provider page: client state ------------------------------------------- */
+.integration-note { font-size: 14px; color: var(--dim); line-height: 1.7; }
+.integration-note { margin-top: 6px; }
+.liveinfo { margin-bottom: 14px; }
+.mode-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 12px; }
+.mode-card { padding: 14px 16px; background: var(--panel); border: 1px solid var(--border); border-radius: var(--radius); min-width: 0; }
+.mode-card.selected { border-color: var(--accent-line); background: var(--accent-soft); }
+.mode-card .top { display: flex; justify-content: space-between; align-items: center; gap: 12px; margin-bottom: 3px; }
+.mode-card h2 { font-size: 14px; font-weight: 600; }
+.mode-card p { font-size: 13.5px; color: var(--dim); margin-top: 2px; overflow-wrap: anywhere; }
+.config-line { margin-top: 6px; color: var(--dim); font-size: 13.5px; line-height: 1.65; overflow-wrap: anywhere; }
+.current-config {
+  display: grid; grid-template-columns: 1.6fr 1.2fr 1fr; gap: 0;
+  padding: 0; margin: 14px 0;
+  border-top: 1px solid var(--border-soft); border-bottom: 1px solid var(--border-soft);
+}
+.current-config > div { min-width: 0; padding: 12px 14px 12px 0; }
+.current-config > div + div { border-left: 1px solid var(--border-soft); padding-left: 14px; }
+.current-config dt { color: var(--dim); font-size: 13.5px; margin-bottom: 3px; }
+.current-config dd { font-size: 14px; font-weight: 550; overflow-wrap: anywhere; }
+.current-config dd.mono { font: 13px/1.6 var(--mono); font-weight: 400; }
+.current-config small { display: block; font-size: 13px; color: var(--dim); margin-top: 3px; overflow-wrap: anywhere; }
+.connection-details { margin: 0 0 14px; }
+.connection-details > summary { padding: 6px 0; }
+
+.codex-models { display: grid; gap: 14px; padding: 4px 0 14px; margin-bottom: 14px; border-bottom: 1px solid var(--border-soft); }
+.codex-models > .hint { order: -1; }
+.codex-models .model-fields { display: contents; }
+#codex-slot-main { order: 0; }
+#codex-compact-panel { order: 1; }
+#codex-slot-reviewer { order: 2; }
+.codex-models .model-actions { order: 3; }
+#codex-config-details { order: 4; }
+.codex-compact { padding: 12px 14px; background: var(--panel); border: 1px solid var(--border-soft); border-radius: var(--radius); min-width: 0; }
+.codex-compact-head { display: flex; flex-wrap: wrap; align-items: baseline; gap: 4px 12px; margin-bottom: 10px; }
+.codex-compact-head h3 { font-size: 14px; }
+.codex-compact .hint { font-size: 13px; line-height: 1.65; }
+.codex-compact-controls { display: flex; flex-wrap: wrap; align-items: flex-end; gap: 8px; }
+.codex-compact-controls .field { flex: 0 1 240px; }
+.codex-compact-facts dl { display: flex; flex-wrap: wrap; gap: 6px 22px; margin: 10px 0; }
+.codex-compact-facts dl > div { min-width: 0; }
+.codex-compact-facts dt { display: inline; font-size: 13px; color: var(--dim); }
+.codex-compact-facts dd { display: inline; margin-left: 6px; font-size: 13px; font-variant-numeric: tabular-nums; overflow-wrap: anywhere; }
+#codex-compact-status { margin-top: 6px; }
+#codex-compact-status.err { color: var(--err-text); }
+#codex-compact-status.warn { color: var(--warn-text); }
+.codex-slot-line { display: grid; grid-template-columns: 216px minmax(0, 1fr) minmax(0, 1fr) auto 32px; align-items: end; }
+.codex-slot-line > .field { min-width: 0; }
+.codex-slot-line > .slot-ident { align-self: end; }
+.codex-slot-line .slot-state { align-self: center; }
+.codex-slot-line select, .codex-slot-line input { width: 100%; min-width: 0; min-height: var(--control-h); font: 14px var(--sans); }
+.codex-slot-line select {
+  appearance: none; -webkit-appearance: none; padding-right: 30px;
+  background-image: linear-gradient(45deg, transparent 50%, var(--dim) 50%), linear-gradient(135deg, var(--dim) 50%, transparent 50%);
+  background-position: calc(100% - 16px) 50%, calc(100% - 12px) 50%;
+  background-size: 4px 4px; background-repeat: no-repeat;
+}
+.codex-models select { max-width: 100%; }
+.codex-models .model-actions { display: flex; align-items: center; flex-wrap: wrap; gap: 10px; margin-top: 12px; }
+.codex-models .config-facts { margin: 14px 0 0; display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 10px 20px; }
+.codex-models .config-facts dt { color: var(--dim); font-size: 13.5px; }
+.codex-models .config-facts dd { margin: 2px 0 0; overflow-wrap: anywhere; font-size: 14px; }
+.codex-models .config-warnings { color: var(--dim); font-size: 13.5px; line-height: 1.7; padding-left: 18px; }
+
+/* ---- Shared badges and inline values --------------------------------------- */
+/* Status badge: a 20px pill, soft fill + tinted line + status text. .badge-dot adds a 6px
+   currentColor dot in front. on/ok = good, drift/warn = attention, err = failure, info = accent. */
+.badge {
+  display: inline-flex; align-items: center; gap: 6px; min-height: 20px; padding: 0 8px;
+  border-radius: var(--radius-pill); border: 1px solid transparent;
+  font-size: 12px; font-weight: 500; line-height: 1.5; white-space: nowrap;
+  background: var(--surface-2); color: var(--dim);
+}
+.badge.badge-dot::before { content: ""; width: 6px; height: 6px; border-radius: 50%; background: currentColor; flex-shrink: 0; }
+.badge.on, .badge.ok { background: var(--ok-soft); color: var(--ok-text); border-color: var(--ok-line); }
+.badge.off { background: var(--surface-2); color: var(--dim); border-color: var(--border-soft); }
+.badge.drift, .badge.warn { background: var(--warn-soft); color: var(--warn-text); border-color: var(--warn-line); }
+.badge.err { background: var(--err-soft); color: var(--err-text); border-color: var(--err-line); }
+.badge.info { background: var(--accent-soft); color: var(--accent-text); border-color: var(--accent-line); }
+.mono { font-family: var(--mono); font-size: 12.5px; color: var(--dim); overflow-wrap: anywhere; }
+.tag {
+  max-width: 100%; overflow-wrap: anywhere;
+  font: 12px/1.5 var(--mono); background: var(--surface-2); border: 1px solid var(--border-soft);
+  border-radius: var(--radius-sm); padding: 1px 7px; color: var(--tag-text);
+}
+.note { color: var(--dim); font-size: 13px; line-height: 1.6; overflow-wrap: anywhere; }
+
+/* Advanced slots disclosure: right after the client state, above the library, for every client. */
+.advanced-slots,
+details.advanced-slots {
+  margin-top: 16px; border: 1px solid var(--border); border-radius: var(--radius-lg);
+  background: var(--surface); overflow: hidden;
+}
+.advanced-slots > summary, details.advanced-slots > summary {
+  padding: 13px 18px; font-size: 13.5px; font-weight: 600; color: var(--text);
+}
+.advanced-slots > summary > span, details.advanced-slots > summary > span { color: var(--dim); font-weight: 400; font-size: 12.5px; margin-left: 6px; }
+.advanced-slots[open] > summary, details.advanced-slots[open] > summary { border-bottom: 1px solid var(--border-soft); }
+.advanced-slots > .panel, .advanced-slots > #slots-panel {
+  border: 0; border-radius: 0; margin: 0; background: transparent; padding: 18px;
+}
+.advanced-slots[open] { padding-bottom: 0; }
+
+/* Definition pairs used by the health/config readers on several pages. */
+.config-facts { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 220px), 1fr)); gap: 12px 20px; margin: 12px 0 0; }
+.config-facts dt { color: var(--dim); font-size: 13px; }
+.config-facts dd { margin: 3px 0 0; font-size: 14px; font-variant-numeric: tabular-nums; overflow-wrap: anywhere; }
+
+/* ---- Tables ---------------------------------------------------------------- */
+/* The wrap is the card (border, lg radius, surface, shadow); wide tables scroll inside it only.
+   Header strip = --panel with a 12px/600 dim label; rows are divided by soft lines, no zebra. */
+.table-wrap {
+  width: 100%; overflow-x: auto; border: 1px solid var(--border);
+  border-radius: var(--radius-lg); margin-bottom: 14px;
+  overscroll-behavior-x: contain; background: var(--surface);
+  box-shadow: var(--highlight), var(--shadow-sm);
+}
+table { width: 100%; min-width: 980px; border-collapse: collapse; background: transparent; }
+th {
+  text-align: left; font-size: 12px; color: var(--dim); font-weight: 600;
+  padding: 9px 14px; background: transparent; border-bottom: 1px solid var(--border);
+  letter-spacing: 0; white-space: nowrap;
+}
+thead th { background: var(--panel); }
+tbody th { border-bottom: 0; border-top: 1px solid var(--border-soft); }
+td {
+  padding: 10px 14px; font-size: 13px; line-height: 1.5;
+  border-top: 1px solid var(--border-soft); max-width: 300px;
+  overflow-wrap: anywhere; font-variant-numeric: tabular-nums;
+}
+/* 首列是标签列:不换行,也不受 td 的 300px 上限(窄屏时会溢出压到第二列;表格本身在 .table-wrap 里横向滚)。
+   写在 td.mono 前面,首列的等宽单元格才不会被 inherit 盖掉。 */
+td:first-child { font-family: inherit; color: var(--dim); white-space: nowrap; max-width: none; }
+td.mono, td .mono { font-family: var(--mono); font-size: 12.5px; }
+tbody tr:first-child > * { border-top: 0; }
+tbody tr { transition: background-color var(--dur) var(--ease); }
+tbody tr:hover { background: var(--nav-hover); }
+th.num, td.num { text-align: right; font-variant-numeric: tabular-nums; }
+#slot-stats-table table { min-width: 560px; }
+#slot-stats-table tbody th { white-space: normal; overflow-wrap: anywhere; max-width: 220px; color: var(--text); }
+#slot-stats-table td { text-align: right; font-variant-numeric: tabular-nums; }
+#slot-stats-status.stale { color: var(--warn-text); }
+.st2 { color: var(--ok-text); }
+.st4, .st5 { color: var(--err-text); }
+.sess-tag { font: 12.5px var(--mono); border-radius: 5px; padding: 2px 7px; background: var(--surface-2); border: 1px solid var(--border-soft); color: var(--text); }
+.sess-intro { font-size: 14px; color: var(--dim); line-height: 1.75; margin-bottom: 16px; max-width: 980px; }
+.actual-cell { display: flex; flex-direction: column; gap: 2px; }
+.actual-cell .sum { color: var(--text); }
+.actual-cell .sub { font-size: 13px; color: var(--dim); }
+.actual-cell.diff .sum, .actual-cell.diff .sub { color: var(--warn-text); }
+.sessbar { margin-bottom: 16px; }
+.sessbar label { max-width: 340px; }
+.sessbar button { margin-left: auto; }
+.cool { color: var(--warn-text); font-size: 13px; }
+.lbl { display: block; max-width: 220px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.sess-acts { display: flex; gap: 5px; }
+.sess-acts button { white-space: nowrap; }
+/* ---- Diagnostics chips & logs ---------------------------------------------- */
+.chips { display: flex; gap: 12px; margin-bottom: 18px; flex-wrap: wrap; }
+.chip { flex: 1 1 150px; background: var(--surface); border: 1px solid var(--border); border-radius: var(--radius-lg); padding: 12px 16px; font-size: 13.5px; color: var(--dim); min-width: 120px; }
+.chip b { display: block; font: 650 22px/1.3 var(--sans); color: var(--text); margin-top: 4px; font-variant-numeric: tabular-nums; }
+.logbar { display: flex; gap: 12px; margin-bottom: 18px; align-items: flex-end; flex-wrap: wrap; }
+.logbar label { display: flex; flex-direction: column; gap: 4px; flex: 1; min-width: 130px; font-size: 13.5px; }
+
+/* ---- Overlays -------------------------------------------------------------- */
+/* Mask = blurred overlay; modal = surface card, xl radius, overlay shadow, 24px padding.
+   Entrance: fade + 8px rise + .98 scale (reduced motion: fade only, see the a11y block). */
+.mask {
+  position: fixed; inset: 0; background: var(--overlay);
+  -webkit-backdrop-filter: blur(6px); backdrop-filter: blur(6px);
+  display: none; align-items: center; justify-content: center; padding: 24px; z-index: 50;
+}
+.mask.show { display: flex; animation: mixr-fade var(--dur-slow) var(--ease); }
+.modal {
+  --modal-pad: 24px; --modal-pad-x: var(--modal-pad);
+  background: var(--surface); border: 1px solid var(--border);
+  border-radius: var(--radius-xl); width: 560px; max-width: 100%; padding: var(--modal-pad) var(--modal-pad-x);
+  max-height: 90vh; max-height: 90dvh; overflow-y: auto; overscroll-behavior: contain;
+  box-shadow: var(--highlight), var(--shadow-overlay);
+}
+.mask.show .modal { animation: mixr-pop var(--dur-slow) var(--ease); }
+.modal h3 { font-size: 18px; font-weight: 650; letter-spacing: 0; }
+.modal .description { font-size: 13px; color: var(--dim); line-height: 1.65; margin-top: 6px; }
+.modal label { display: block; margin: 14px 0 6px; font-size: 13px; }
+/* 页脚吸底:长表单不用滚到底才能保存。负外边距贴齐弹窗内边距,bottom 取负的内边距,
+   让页脚落在弹窗下边缘;底色要实心,正文从它下面滚过。页面要改弹窗内边距时改
+   --modal-pad / --modal-pad-x,不要直接写 padding,否则页脚会和边缘错开。 */
+.modal .foot {
+  position: sticky; bottom: calc(-1 * var(--modal-pad)); z-index: 1;
+  display: flex; justify-content: flex-end; flex-wrap: wrap; gap: 8px;
+  margin: 24px calc(-1 * var(--modal-pad-x)) calc(-1 * var(--modal-pad));
+  padding: 16px var(--modal-pad-x) var(--modal-pad);
+  background: var(--surface); border-top: 1px solid var(--border-soft);
+}
+.modal .chk { display: flex; align-items: center; gap: 8px; margin-top: 14px; }
+.modal .grid2 { display: grid; grid-template-columns: 1fr 1fr; gap: 0 12px; }
+.modal fieldset { border: 0; margin-top: 14px; }
+.modal legend { font-size: 13px; color: var(--dim); }
+@keyframes mixr-fade { from { opacity: 0; } to { opacity: 1; } }
+@keyframes mixr-pop { from { opacity: 0; transform: translateY(8px) scale(.98); } to { opacity: 1; transform: none; } }
+@keyframes mixr-rise { from { opacity: 0; transform: translateY(8px); } to { opacity: 1; transform: none; } }
+/* ---- 渠道弹窗:从上游获取模型 ------------------------------------------------ */
+.md-panel { margin-top: 14px; border: 1px solid var(--border-soft); border-radius: var(--radius); background: var(--panel); padding: 12px 13px; }
+.md-head { display: flex; flex-wrap: wrap; align-items: baseline; gap: 4px 10px; margin-bottom: 9px; }
+.md-head b { font-size: 13px; }
+.md-head .hint { font-size: 13px; line-height: 1.6; margin: 0; }
+.md-head .hint.ok { color: var(--ok-text); }
+.md-head .hint.err { color: var(--err-text); }
+.md-head .hint.busy { color: var(--accent-text); }
+.md-controls { display: flex; flex-wrap: wrap; align-items: flex-end; gap: 8px 10px; }
+.modal .md-search { display: flex; flex-direction: column; gap: 4px; margin: 0; font-size: 12.5px; color: var(--dim); flex: 1 1 180px; min-width: 0; }
+#m-fetch-key-wrap { display: flex; flex-direction: column; gap: 4px; flex: 1 1 180px; min-width: 0; }
+#m-fetch-key-wrap label { margin: 0; font-size: 12.5px; color: var(--dim); }
+.md-results { margin-top: 10px; }
+/* 结果可能上百条:只滚这一块,弹窗本身不跟着长高。 */
+.md-results.has-models { max-height: 220px; overflow: auto; overscroll-behavior: contain; border: 1px solid var(--border-soft); border-radius: var(--radius); background: var(--surface); padding: 3px 0; }
+.md-results > .muted { margin: 0; font-size: 13px; line-height: 1.6; }
+.md-list { display: flex; flex-direction: column; }
+.modal .md-item { display: flex; align-items: center; gap: 8px; margin: 0; padding: 5px 10px; font-size: 13px; line-height: 1.5; cursor: pointer; }
+.modal .md-item:hover { background: var(--surface-2); }
+.md-item input { margin: 0; flex: none; }
+.md-item .mono { overflow-wrap: anywhere; }
+.md-apply { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 10px; margin-top: 10px; }
+.md-apply .muted { font-size: 12.5px; line-height: 1.6; }
+#confirm-mask .modal { width: 460px; }
+#confirm-text { white-space: pre-line; overflow-wrap: anywhere; color: var(--dim); font-size: 13.5px; line-height: 1.65; margin-top: 10px; }
+/* Toast: bottom-right raised card with an 8px status dot. app.js flips display none/block,
+   so the rise animation replays on every new message. */
+#toast {
+  position: fixed; right: 20px; bottom: 20px; z-index: 99;
+  /* 用户要求停用右下角浮动提示卡片:JS 仍把结果写进 #toast 供测试/排障读取,
+     但界面永远不显示它(内联 display:block 也被 !important 压住)。 */
+  display: none !important; max-width: min(440px, calc(100vw - 32px));
+  pointer-events: none;
+  padding: 11px 16px 11px 34px; background: var(--raised); color: var(--text);
+  border: 1px solid var(--border); border-radius: var(--radius-lg);
+  box-shadow: var(--highlight), var(--shadow-lg);
+  font-size: 13.5px; line-height: 1.55; white-space: pre-line; overflow-wrap: anywhere;
+  animation: mixr-rise var(--dur-slow) var(--ease);
+}
+#toast::before {
+  content: ""; position: absolute; left: 15px; top: 18px;
+  width: 8px; height: 8px; border-radius: 50%;
+  background: var(--accent); box-shadow: 0 0 0 3px var(--accent-soft);
+}
+#toast.ok::before { background: var(--ok); box-shadow: 0 0 0 3px var(--ok-soft); }
+#toast.warn::before { background: var(--warn); box-shadow: 0 0 0 3px var(--warn-soft); }
+#toast.err::before { background: var(--err); box-shadow: 0 0 0 3px var(--err-soft); }
+
+/* ---- Quick navigation palette (native <dialog>) ---------------------------- */
+/* Raycast-like: a big search row, items with icon tiles, the selected item on --nav-active,
+   keyboard hints in the footer. */
+.search-mask { align-items: flex-start; padding: 12vh 16px 16px; }
+dialog.quick-nav-dialog {
+  width: 600px; max-width: calc(100vw - 32px); padding: 0;
+  margin: 12vh auto auto; overflow: hidden;
+  background: var(--surface); color: var(--text);
+  border: 1px solid var(--border); border-radius: var(--radius-xl);
+  box-shadow: var(--highlight), var(--shadow-overlay);
+}
+dialog.quick-nav-dialog:not([open]) { display: none; }
+dialog.quick-nav-dialog[open] { display: flex; flex-direction: column; animation: mixr-pop var(--dur-slow) var(--ease); }
+dialog.quick-nav-dialog::backdrop {
+  background: var(--overlay, rgba(3, 4, 8, .6));
+  -webkit-backdrop-filter: blur(6px); backdrop-filter: blur(6px);
+}
+dialog.quick-nav-dialog[open]::backdrop { animation: mixr-fade var(--dur-slow) var(--ease); }
+.search-mask .modal { max-height: min(70vh, 560px); }
+.quick-nav-field {
+  display: flex; align-items: center; gap: 12px; padding: 0 18px;
+  border-bottom: 1px solid var(--border-soft);
+  transition: border-color var(--dur) var(--ease);
+}
+.quick-nav-field:focus-within { border-bottom-color: var(--accent-line); }
+.quick-nav-field > .icon { width: 18px; height: 18px; flex-shrink: 0; color: var(--faint); }
+/* 用元素+类提高优先级:全局 input[type=search] 的 0,1,1 会压掉纯类名规则,
+   那样跳转框会退回 34px 高的小输入框。焦点由整行的强调色底线表示,输入框自己不再画光圈。 */
+dialog.quick-nav-dialog .quick-nav-input,
+input.quick-nav-input {
+  flex: 1 1 auto; border: 0; border-radius: 0; background-color: transparent;
+  padding: 16px 0; font-size: 16px; min-height: 56px;
+}
+dialog.quick-nav-dialog .quick-nav-input:focus,
+dialog.quick-nav-dialog .quick-nav-input:focus:hover { border: 0; box-shadow: none; }
+.quick-nav-input:focus-visible { outline-offset: -2px; }
+.quick-nav-list { max-height: 360px; overflow-y: auto; padding: 6px; display: flex; flex-direction: column; gap: 1px; }
+.quick-nav-group { font-size: 12px; color: var(--dim); font-weight: 600; padding: 8px 10px 4px; }
+.quick-nav-item {
+  display: flex; align-items: center; gap: 12px; width: 100%; text-align: left;
+  border: 1px solid transparent; background: transparent; border-radius: var(--radius);
+  padding: 6px 10px; min-height: 44px; font-size: 14px; color: var(--text);
+}
+.quick-nav-item:hover:not(:disabled) { background: var(--nav-hover); color: var(--text); border-color: transparent; }
+.quick-nav-item[aria-selected="true"], .quick-nav-item[aria-selected="true"]:hover:not(:disabled) { background: var(--nav-active); color: var(--text); border-color: transparent; }
+.quick-nav-icon {
+  display: grid; place-items: center; width: 28px; height: 28px; flex-shrink: 0;
+  border-radius: var(--radius); background: var(--surface-2); border: 1px solid var(--border-soft);
+  color: var(--dim); transition: color var(--dur) var(--ease), background-color var(--dur) var(--ease), border-color var(--dur) var(--ease);
+}
+.quick-nav-icon svg { width: 15px; height: 15px; display: block; }
+.quick-nav-item[aria-selected="true"] .quick-nav-icon { background: var(--accent-soft); border-color: var(--accent-line); color: var(--accent-text); }
+.quick-nav-item .icon { width: 16px; height: 16px; color: var(--dim); }
+.quick-nav-item-label { flex: 0 0 auto; font-weight: 550; }
+.quick-nav-item .mono {
+  margin-left: auto; min-width: 0; text-align: right; font-family: var(--sans); color: var(--dim); font-size: 12.5px;
+  overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+}
+.quick-nav-empty { padding: 22px 18px; color: var(--dim); font-size: 13.5px; }
+.quick-nav-hint {
+  display: flex; flex-wrap: wrap; gap: 6px 16px; align-items: center;
+  padding: 10px 18px; border-top: 1px solid var(--border-soft); background: var(--panel);
+  font-size: 12px; color: var(--dim);
+}
+.quick-nav-hint > span { display: inline-flex; align-items: center; gap: 6px; }
+
+/* ---- Usage page: toolbar --------------------------------------------------- */
+/* One orientation line under the title: where the numbers come from and what the filters scope. */
+.usage-intro { margin: 0 0 16px; font-size: 14px; line-height: 1.7; color: var(--dim); }
+/* 控件底部对齐:标签在上、控件在下,协议组与右侧下拉落在同一条基线上。 */
+.usage-bar { display: flex; flex-wrap: wrap; align-items: flex-end; gap: 12px; margin-bottom: 20px; }
+.usage-bar .rc-mini select { min-width: 0; }
+.usage-apps { display: inline-flex; flex-wrap: wrap; gap: 2px; padding: 3px; background: var(--surface-2); border: 1px solid var(--border); border-radius: 9px; }
+.usage-apps button, .usage-apps .seg {
+  min-height: 32px; padding: 4px 14px; border: 1px solid transparent; background: transparent;
+  color: var(--dim); border-radius: 6px; font-size: 13.5px; white-space: nowrap;
+}
+.usage-apps button:hover:not(:disabled), .usage-apps .seg:hover:not(:disabled) { background: transparent; color: var(--text); }
+.usage-apps button.active, .usage-apps button[aria-pressed="true"], .usage-apps button[aria-selected="true"] {
+  background: var(--surface); color: var(--text); font-weight: 600; border-color: var(--border);
+}
+.usage-filters { display: flex; flex-wrap: wrap; align-items: center; gap: 10px 12px; margin-left: auto; }
+/* Each filter is a labelled select: the label sits above the control, not beside it. */
+.usage-filter { display: flex; flex-direction: column; gap: 3px; min-width: 0; font-size: 13px; color: var(--dim); }
+.usage-filter > span { padding-left: 2px; }
+.usage-filter select { width: auto; min-width: 148px; max-width: 100%; min-height: 36px; font-size: 13.5px; }
+.usage-filters button { min-height: 36px; align-self: flex-end; }
+/* Unlabelled selects sitting directly in the toolbar (legacy/compat markup) stay compact. */
+.usage-bar > select { width: auto; min-width: 132px; max-width: 100%; flex: 0 1 auto; min-height: 36px; padding: 4px 10px; font-size: 13.5px; }
+#usage-clear-filters { min-height: 36px; }
+/* Source disclosure: prose lives in its own panel, not in the page hero. */
+.usage-source { margin-bottom: 20px; }
+.usage-source h2 { margin-bottom: 8px; }
+.usage-source .hint { margin-bottom: 0; }
+
+/* ---- Usage page: four separate metric cards -------------------------------- */
+.usage-grid {
+  display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 16px;
+  margin-bottom: 20px; background: transparent; border: 0; border-radius: 0; overflow: visible;
+}
+.usage-more-metrics { margin: -6px 0 20px; font-size: 13.5px; color: var(--dim); }
+.usage-more-metrics > summary { padding: 6px 2px; font-size: 13px; }
+.usage-more-metrics .usage-more-grid {
+  display: grid; grid-template-columns: repeat(auto-fit, minmax(180px, 1fr));
+  gap: 14px; margin-top: 10px;
+}
+.usage-more-grid > div {
+  display: flex; flex-direction: column; gap: 4px;
+  background: var(--surface); border: 1px solid var(--border); border-radius: var(--radius);
+  padding: 14px 16px;
+}
+.usage-more-grid > div > span { font-size: 13.5px; color: var(--dim); }
+.usage-more-grid > div > b { font: 600 22px/1.25 var(--sans); color: var(--text); font-variant-numeric: tabular-nums; }
+.usage-more-metrics .metrics { margin: 12px 0 0; }
+
+/* ---- Usage page: calendar heatmap ------------------------------------------ */
+.usage-chart {
+  position: relative; background: var(--surface); border: 1px solid var(--border);
+  border-radius: var(--radius-lg); padding: 20px 22px 16px; margin-bottom: 20px; overflow: hidden;
+}
+.usage-chart-head {
+  display: flex; align-items: flex-start; justify-content: space-between; flex-wrap: wrap;
+  gap: 12px; margin-bottom: 16px; color: var(--text);
+}
+.usage-chart-title { min-width: 0; }
+.usage-chart-head h2, .usage-chart-title h2 { font-size: 16px; font-weight: 650; letter-spacing: 0; }
+.usage-chart-title .hint, #usage-range-label { color: var(--dim); font-size: 13.5px; margin: 4px 0 0; line-height: 1.6; }
+.usage-chart-head .usage-tabs { margin-bottom: 0; }
+#usage-calendar-summary { font-size: 13.5px; color: var(--dim); margin: 0; line-height: 1.65; }
+#usage-chart-holder { position: relative; min-width: 0; min-height: 132px; overflow-x: auto; overflow-y: hidden; overscroll-behavior-x: contain; }
+/* JS places the calendar parts; these rules only paint them. Seven rows, Monday first. */
+.heatmap { min-width: 0; }
+/* The renderer ships a two-column layout (weekday gutter + calendar). Keeping the
+   geometry here too means the calendar still aligns if that wrapper is ever rebuilt. */
+.heatmap-layout {
+  display: grid; grid-template-columns: auto minmax(0, 1fr);
+  column-gap: 8px; row-gap: 6px; align-items: start;
+}
+.heatmap-months {
+  display: grid; grid-auto-flow: column; grid-auto-columns: 1fr; gap: var(--heat-gap);
+  font: 12px/1.4 var(--sans); color: var(--dim); margin-bottom: 2px; white-space: nowrap;
+}
+/* A leading partial month can be narrower than its label; let the text spill into the
+   empty gap instead of clipping it. */
+.heatmap-month { overflow: visible; }
+.heatmap-weekdays {
+  display: grid; grid-template-rows: repeat(7, minmax(0, 1fr)); gap: var(--heat-gap);
+  font: 12px/1 var(--sans); color: var(--dim); width: 30px; align-items: center;
+}
+.heatmap-grid {
+  display: grid; grid-auto-flow: column; grid-template-rows: repeat(7, minmax(0, 1fr));
+  grid-auto-columns: minmax(9px, 1fr); gap: var(--heat-gap); min-width: 0;
+}
+.heatmap-cell {
+  min-width: 0; min-height: 8px; aspect-ratio: 1 / 1; border-radius: 2px;
+  background: var(--heat-0); border: 0; padding: 0; cursor: pointer;
+}
+.heatmap-cell[data-level="0"] { background: var(--heat-0); }
+.heatmap-cell[data-level="1"] { background: var(--heat-1); }
+.heatmap-cell[data-level="2"] { background: var(--heat-2); }
+.heatmap-cell[data-level="3"] { background: var(--heat-3); }
+.heatmap-cell[data-level="4"] { background: var(--heat-4); }
+/* Uncovered dates are a different thing from "zero usage": hatch, not a ramp step. */
+.heatmap-cell[data-coverage="outside"],
+.heatmap-cell[data-level="outside"] {
+  background-color: var(--heat-outside);
+  background-image: repeating-linear-gradient(135deg, var(--heat-outside-line) 0 1px, transparent 1px 4px);
+}
+/* Dates outside the selected range stay readable but recede (the renderer also dims them). */
+.heatmap-cell[data-inactive="true"], .heatmap-cell[data-active="false"] { opacity: .35; }
+.heatmap-cell[data-future="true"] { background-color: transparent; box-shadow: inset 0 0 0 1px var(--border-soft); }
+.heatmap-cell:hover { outline: 1px solid var(--text); outline-offset: 1px; }
+.heatmap-cell:focus-visible { outline: 2px solid var(--focus); outline-offset: 1px; position: relative; z-index: 2; }
+.usage-chart-foot {
+  display: flex; flex-wrap: wrap; align-items: center; gap: 10px 18px; margin-top: 16px;
+}
+.usage-chart-foot #usage-calendar-expand { margin-left: auto; }
+.heatmap-legend { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 8px; font-size: 13px; color: var(--dim); }
+.heatmap-legend-label { white-space: nowrap; }
+.heatmap-legend-extra { display: inline-flex; flex-wrap: wrap; gap: 4px 10px; align-items: center; }
+.heatmap-legend-swatch, .heatmap-legend [data-level] {
+  width: 12px; height: 12px; border-radius: 2px; background: var(--heat-0); flex-shrink: 0;
+  display: inline-block; box-shadow: inset 0 0 0 1px rgba(0, 0, 0, .06);
+}
+.heatmap-legend [data-level="1"], .heatmap-legend-swatch[data-level="1"] { background: var(--heat-1); }
+.heatmap-legend [data-level="2"], .heatmap-legend-swatch[data-level="2"] { background: var(--heat-2); }
+.heatmap-legend [data-level="3"], .heatmap-legend-swatch[data-level="3"] { background: var(--heat-3); }
+.heatmap-legend [data-level="4"], .heatmap-legend-swatch[data-level="4"] { background: var(--heat-4); }
+.heatmap-legend [data-level="outside"], .heatmap-legend [data-level="uncovered"],
+.heatmap-legend [data-coverage="outside"], .heatmap-legend-outside {
+  background-color: var(--heat-outside);
+  background-image: repeating-linear-gradient(135deg, var(--heat-outside-line) 0 1px, transparent 1px 4px);
+  box-shadow: inset 0 0 0 1px var(--heat-outside-line);
+}
+.heatmap-legend-swatch[data-active="false"] { opacity: .35; }
+.heatmap-legend-swatch[data-future="true"] {
+  background: transparent; box-shadow: inset 0 0 0 1px var(--border-strong);
+}
+#usage-chart-empty { display: block; margin: 8px 0 0; padding: 6px 2px; font-size: 13.5px; color: var(--dim); }
+.chart-tip {
+  position: absolute; z-index: 5; pointer-events: none;
+  background: var(--surface); border: 1px solid var(--border);
+  border-radius: var(--radius); padding: 7px 10px;
+  font: 13px/1.55 var(--sans); color: var(--text);
+  box-shadow: var(--shadow-overlay);
+  max-width: min(260px, calc(100vw - 48px)); overflow-wrap: anywhere;
+}
+/* Legacy area chart (kept so an older usage.js still renders sensibly). */
+.usage-chart svg { display: block; width: 100%; height: 260px; overflow: visible; }
+.chart-holder { position: relative; min-width: 0; }
+.chart-holder[data-chart="loading"]::before,
+.chart-holder[data-chart="error"]::before {
+  position: absolute; inset: 0; display: grid; place-items: center;
+  font-size: 13px; color: var(--dim); pointer-events: none;
+}
+.chart-holder[data-chart="loading"]::before { content: "正在读取用量…"; }
+.chart-holder[data-chart="error"]::before { content: "用量读取失败，可点「立即同步」重试"; color: var(--err-text); }
+.chart-axis { font: 13px var(--sans); fill: var(--dim); font-variant-numeric: tabular-nums; }
+.chart-axis text { fill: inherit; }
+.chart-axis line, .chart-grid line { stroke: var(--chart-grid); stroke-width: 1; }
+.chart-area:not([fill]) { fill: var(--chart-area); stroke: none; }
+.chart-line { fill: none; stroke-width: 2; stroke-linejoin: round; stroke-linecap: round; }
+.chart-line:not([stroke]) { stroke: var(--chart-series); }
+.chart-dot { fill: var(--surface); stroke: var(--chart-series); stroke-width: 2; }
+
+/* ---- Usage page: tabs, status, tables -------------------------------------- */
+.usage-detail-head { display: flex; flex-wrap: wrap; align-items: flex-end; justify-content: space-between; gap: 12px 16px; margin: 4px 0 14px; }
+/* Unboxed table tabs: a rule under the row, weight + underline for the active tab. */
+.usage-detail-tabs {
+  display: flex; flex-wrap: wrap; gap: 2px; background: transparent; border: 0;
+  border-bottom: 1px solid var(--border); border-radius: 0; padding: 0; margin-bottom: -1px;
+}
+.usage-detail-tabs button {
+  min-height: 40px; padding: 8px 14px; margin-bottom: -1px;
+  background: transparent; border: 0; border-bottom: 2px solid transparent; border-radius: 0;
+  color: var(--dim); font-size: 14.5px; white-space: nowrap;
+}
+.usage-detail-tabs button:hover:not(:disabled) { background: transparent; color: var(--text); border-bottom-color: var(--border-strong); }
+.usage-detail-tabs button.active,
+.usage-detail-tabs button[aria-selected="true"],
+.usage-detail-tabs button[aria-pressed="true"] {
+  background: transparent; color: var(--text); font-weight: 600;
+  border: 0; border-bottom: 2px solid var(--accent); border-radius: 0;
+}
+.usage-detail-head .usage-filters { margin-left: 0; }
+#usage-status-filter { min-width: 150px; }
+#usage-count { font-size: 13.5px; color: var(--dim); margin: 0 0 2px; align-self: flex-end; }
+.usage-status { font-size: 14px; color: var(--dim); line-height: 1.7; margin-bottom: 16px; }
+.usage-note { font-size: 14px; color: var(--dim); line-height: 1.7; margin-bottom: 16px; }
+.usage-table { width: 100%; overflow-x: auto; border: 0; border-radius: 0; margin-bottom: 8px; overscroll-behavior-x: contain; background: transparent; }
+.usage-table table { min-width: 860px; }
+.usage-table th {
+  padding: 10px 14px; font-size: 13.5px; line-height: 1.4; background: transparent;
+  border-bottom: 1px solid var(--border);
+}
+.usage-table td { padding: 11px 14px; font-size: 14.5px; line-height: 1.45; white-space: nowrap; border-top: 1px solid var(--border-soft); }
+.usage-table th.num, .usage-table td.num { text-align: right; font-variant-numeric: tabular-nums; }
+.usage-table th:nth-child(n+2), .usage-table td:nth-child(n+2) { text-align: right; font-variant-numeric: tabular-nums; }
+.usage-table td:first-child { color: var(--text); }
+.usage-table tbody tr:hover { background: var(--surface-2); }
+.usage-pagination { display: flex; align-items: center; justify-content: flex-end; gap: 10px; margin: 8px 0 20px; font-size: 13.5px; color: var(--dim); }
+.usage-pagination button { min-height: 34px; }
+#usage-page-label { font-variant-numeric: tabular-nums; }
+.usage-detail-panel { min-width: 0; }
+.usage-trend-table {
+  margin: 0 0 20px; border: 1px solid var(--border); border-radius: var(--radius-lg);
+  background: var(--surface); overflow: hidden;
+}
+.usage-trend-table > summary { padding: 12px 18px; font-size: 13.5px; color: var(--text); font-weight: 600; }
+.usage-trend-table[open] > summary { border-bottom: 1px solid var(--border-soft); }
+.usage-trend-table table { min-width: 560px; }
+.usage-trend-table th, .usage-trend-table td { padding: 9px 14px; font-size: 13.5px; }
+.usage-trend-table .table-wrap { border: 0; border-radius: 0; margin: 0; }
+#usage-source-detail { color: var(--dim); margin-top: 8px; }
+#usage-source-toggle { margin-bottom: 0; }
+#usage-source-toggle[aria-expanded="true"] { border-color: var(--border-strong); background: var(--surface-2); }
+#usage-data-frame { min-width: 0; }
+#usage-data-frame[data-stale="true"], #usage-data-frame.is-stale { opacity: .72; }
+#usage-status.stale { color: var(--warn-text); }
+
+/* ---- Offline / state overrides -------------------------------------------- */
+body[data-connection=offline] .mode-card.selected { border-color: var(--border); background: var(--panel); }
+body[data-connection=offline] .badge.on { color: var(--dim); background: var(--surface-2); border-color: var(--border-soft); }
+body[data-connection=offline] .card.cur { border-color: var(--border); }
+/* 离线数据仍可读，但应与实时数值视觉区分。 */
+body[data-connection=offline] #view-overview .metric > b,
+body[data-connection=offline] .sidebar-status .status b { color: var(--dim); }
+#prov-health { margin-bottom: 12px; }
+
+/* ---- Codex: structural only (theme is shared for every client) ------------- */
+@scope (body[data-client="codex"]) {
+  #view-providers > .section-label { display: none; }
+  #agent-panel { display: block; }
+  .grid { gap: 0; }
+  .card { padding: 14px 18px; gap: 8px; }
+  .current-config { grid-template-columns: 2fr 1.2fr 1fr; }
+  .codex-models .model-fields { display: contents; }
+  .codex-models .config-facts { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  @media (max-width: 640px) {
+    .current-config { grid-template-columns: 1fr; gap: 0; }
+    .current-config > div + div { border-left: 0; border-top: 1px solid var(--border-soft); padding-left: 0; }
+    .codex-models .model-fields, .codex-models .config-facts { grid-template-columns: 1fr; }
+    .metrics { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  }
+}
+
+/* ---- Responsive ------------------------------------------------------------ */
+@media (min-width: 1500px) {
+  main { max-width: 1560px; padding-top: 32px; }
+}
+@media (max-width: 1180px) {
+  main { padding: 20px 24px 48px; }
+  .topbar { padding: 10px 24px; }
+  .head { flex-wrap: wrap; gap: 14px; }
+  .codex-slot-line { grid-template-columns: 160px minmax(0, 1fr) minmax(0, 1fr) auto 32px; }
+}
+@media (max-width: 1020px) {
+  .usage-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+}
+@media (max-width: 860px) {
+  body.nav-open { overflow: hidden; }
+  .sidebar {
+    position: fixed; left: 0; top: 0; z-index: 60;
+    width: 272px; height: 100vh; height: 100dvh;
+    transform: translateX(-100%); transition: transform var(--dur-slow) var(--ease);
+    /* 收起的抽屉整块移出视口,阴影会从边缘漏进来一条灰边;只有打开时才该有浮层阴影。 */
+    box-shadow: none;
+  }
+  body.nav-open .sidebar { transform: none; box-shadow: var(--shadow-overlay); }
+  #sidebar-backdrop { display: none; }
+  body.nav-open #sidebar-backdrop, #sidebar-backdrop.show, .sidebar-backdrop.show { display: block; }
+  #sidebar-toggle, .sidebar-toggle { display: inline-grid; }
+  .nav-label, .nav-caption { display: block; }
+  nav { display: flex; flex-direction: column; gap: 2px; padding: 0 10px 8px; }
+  nav a { justify-content: flex-start; gap: 10px; padding: 8px 10px; min-height: 40px; margin: 0; font-size: 14.5px; white-space: nowrap; }
+  nav a[data-app] { padding-left: 38px; min-height: 38px; }
+  nav a[data-app] .appdot { left: 14px; }
+  .theme-control select { min-height: 32px; }
+  .seg, .usage-tabs button, .apptabs button, button.small { min-height: 32px; }
+  .apptabs button { padding: 4px 8px; }
+  .workspace { width: 100%; }
+  /* 手机顶栏两行:第一行 = 菜单 + 页名 + 跳转/刷新(右端);第二行 = 本页动作,整行可横向滚动。
+     做法是把 .topbar-actions 摊平成 display:contents,让它的两个孩子直接参与顶栏的
+     flex 排布 —— 否则「跳转/刷新」和本页动作被绑在同一个盒子里,只能一起换行或一起溢出。 */
+  .topbar {
+    min-height: 56px; padding: 8px 16px; gap: 6px 10px; flex-wrap: wrap;
+    align-items: center; align-content: center;
+  }
+  .topbar-title, .breadcrumb strong { font-size: var(--fs-xl); white-space: nowrap; }
+  .topbar-view-icon, #topbar-view-icon { width: 26px; height: 26px; }
+  .quick-nav-button { width: auto; }
+  .topbar-heading { flex: 1 1 auto; min-width: 0; gap: 8px; }
+  .topbar-actions { display: contents; }
+  .topbar-quiet { order: 1; flex: 0 0 auto; margin-left: auto; gap: 4px; padding-right: 0; border-right: 0; }
+  .topbar-refresh, #refresh-btn { order: 1; }
+  /* 本页动作:一行横向滚动,不换行也不缩字;溢出用滚动而不是挤成两行。 */
+  .topbar-page-actions, #topbar-page-actions {
+    order: 2; flex: 1 1 100%; min-width: 0; justify-content: flex-start; gap: 6px;
+    margin-left: 0; flex-wrap: nowrap; overflow-x: auto; overscroll-behavior-x: contain;
+    scrollbar-width: none; padding-bottom: 1px;
+  }
+  .topbar-page-actions::-webkit-scrollbar, #topbar-page-actions::-webkit-scrollbar { display: none; }
+  /* 横向滚动容器会把 2px 外扩的焦点环裁掉,这里收回内侧。 */
+  .topbar-page-actions :focus-visible, #topbar-page-actions :focus-visible { outline-offset: -2px; }
+  .topbar-page-actions button, #topbar-page-actions button { min-height: 34px; flex-shrink: 0; white-space: nowrap; }
+  .topbar-page-actions .actions, #topbar-page-actions .actions { flex-wrap: nowrap; gap: 6px; }
+  .topbar-page-actions label, #topbar-page-actions label,
+  .topbar-page-actions .rc-mini, #topbar-page-actions .rc-mini { flex-shrink: 0; }
+  .topbar-page-actions .usage-last-sync, #topbar-page-actions .usage-last-sync { display: none; }
+  /* display:contents 之后 .topbar-actions 不再当盒子:第一行的右端对齐交给 .topbar-quiet 自己,
+     竖分隔线只在同一行真的有本页动作时才有意义,窄屏去掉(这里要压过上面的 :has 规则)。 */
+  .topbar-actions.has-page-actions .topbar-quiet { padding-right: 0; border-right: 0; }
+  .breadcrumb { font-size: 13px; gap: 8px; }
+  .top-meta { font-size: 12.5px; gap: 8px; flex-wrap: wrap; }
+  .local-tag { display: none; }
+  main { padding: 18px 16px 40px; }
+  .head { flex-direction: column; gap: 12px; }
+  .head h1 { font-size: var(--fs-xl); }
+  .actions { max-width: 100%; }
+  .metrics { grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 12px; }
+  .metric { padding: 18px; }
+  .metric b { font-size: var(--fs-metric); }
+  .metric-icon { top: 14px; right: 14px; width: 26px; height: 26px; }
+  .metric:has(> .metric-icon) .metric-label { padding-right: 32px; }
+  .usage-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 12px; }
+  .apptabs { width: 100%; }
+  .apptabs button { flex: 1 1 auto; padding: 6px 8px; }
+  .mode-grid { grid-template-columns: 1fr; }
+  .panel { padding: 18px; }
+  .rc-line > .field { min-width: 100%; }
+  .rc-line > .slot-ident { height: auto; }
+  .codex-slot-line { grid-template-columns: minmax(0, 1fr) 32px; }
+  .codex-slot-line > .field { grid-column: 1 / -1; min-width: 0; }
+  .codex-slot-line .slot-state { grid-column: 1; }
+  .codex-compact-controls .field { flex-basis: 100%; }
+  .codex-compact-controls button { flex: 1 1 auto; }
+  .codex-compact-facts dl { flex-direction: column; gap: 4px; }
+  .current-config { grid-template-columns: minmax(0, 1fr); }
+  .current-config > div { padding: 10px 0; }
+  .current-config > div + div { border-left: 0; border-top: 1px solid var(--border-soft); padding-left: 0; }
+  .sessbar { align-items: stretch; }
+  .sessbar label { max-width: 100%; }
+  .sessbar button { margin-left: 0; justify-content: center; }
+  .modal { --modal-pad: 20px; border-radius: var(--radius-xl); }
+  .mask { padding: 12px; }
+  .modal .grid2 { grid-template-columns: 1fr; }
+  .logbar label { min-width: calc(50% - 10px); }
+  .logbar button { min-height: 38px; }
+  .card .foot button { min-height: 36px; }
+  .usage-bar { gap: 8px; }
+  .usage-apps { width: 100%; }
+  .usage-apps button, .usage-apps .seg { flex: 1 1 auto; }
+  .usage-filters { width: 100%; margin-left: 0; gap: 10px; }
+  .usage-filter { flex: 1 1 46%; }
+  .usage-filter select, .usage-filters select { width: 100%; min-width: 0; }
+  .usage-range { width: 100%; }
+  .usage-range .seg { flex: 1 1 auto; min-height: 36px; }
+  .usage-chart { padding: 16px 14px 14px; }
+  .usage-chart-head { gap: 10px; }
+  /* Columns get narrower than a month label here; a smaller label keeps neighbours apart. */
+  .heatmap-months { font-size: 11.5px; }
+  .usage-chart-foot { gap: 10px; }
+  .usage-chart-foot #usage-calendar-expand { margin-left: 0; }
+  .usage-detail-head { flex-direction: column; align-items: stretch; }
+  #usage-count { align-self: flex-start; }
+  .usage-detail-tabs { width: 100%; }
+  .usage-detail-tabs button { flex: 1 1 auto; padding: 8px 10px; min-height: 38px; }
+  .usage-table th, .usage-table td { padding: 11px 12px; }
+  .usage-pagination { justify-content: space-between; }
+  /* 窄屏放不下 53 周:日历在自己的滚动区里横向滚动,并锚定在**最近**一周。
+     用 RTL 滚动容器实现右侧锚定,格子与标签本身仍是 LTR;不这样做时手机上一进来
+     看到的是半年前的旧数据,得手动往右拖才看得到最近用量。 */
+  @media (max-width: 720px) {
+    #usage-chart-holder { direction: rtl; }
+    #usage-chart-holder > * { direction: ltr; }
+    #usage-heatmap { width: max-content; min-width: 100%; }
+  }
+  #toast { right: 12px; bottom: 12px; }
+  .search-mask { padding-top: 8vh; }
+  dialog.quick-nav-dialog { margin-top: 8vh; }
+}
+@media (max-width: 560px) {
+  .head h1 { font-size: var(--fs-xl); }
+  .metrics { grid-template-columns: minmax(0, 1fr); }
+  .usage-grid { grid-template-columns: minmax(0, 1fr); }
+  .quick-nav-button .kbd { display: none; }
+  .quick-nav-button > span:not(.kbd) { display: none; }
+  .quick-nav-button { width: var(--control-h); min-height: var(--control-h); padding: 0; justify-content: center; }
+  .theme-control { gap: 0; }
+  .theme-control > span { display: none; }
+  .theme-control select { max-width: 100px; }
+  .topbar-title, .breadcrumb strong { font-size: var(--fs-xl); }
+  .usage-last-sync { display: none; }
+  /* 手机顶栏只留当前页名:带「工作区 /」前缀会在 375px 被挤成两行,顶栏高度跟着跳。 */
+  .breadcrumb { flex: 1 1 auto; min-width: 0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .breadcrumb-base, .breadcrumb-sep { display: none; }
+  .usage-filter { flex: 1 1 100%; }
+  .usage-range .seg { flex: 1 1 40%; }
+  .chart-tip { max-width: calc(100vw - 56px); font-size: 13px; }
+  .search-mask .modal { max-height: 80vh; }
+  .heatmap-weekdays { width: 22px; font-size: 11px; }
+  .heatmap-cell { border-radius: 1.5px; }
+  /* 模型发现:窄屏下按钮、Key 选择、搜索各占一整行,勾选列表仍只在自身滚动。 */
+  .md-controls > *, .md-apply > * { flex: 1 1 100%; }
+  .md-controls > button, .md-apply > button { width: 100%; }
+  .md-results.has-models { max-height: 44vh; }
+}
+
+/* ---- Accessibility & output modes ----------------------------------------- */
+@media (prefers-reduced-motion: reduce) {
+  *, *::before, *::after { scroll-behavior: auto !important; transition: none !important; }
+  /* Entrances keep only the fade: no rise, no scale. */
+  .mask.show .modal, dialog.quick-nav-dialog[open], #toast { animation-name: mixr-fade; }
+}
+@media print {
+  /* Match the specificity of the dark-mode media block so print always wins. Every color and
+     depth token is pinned light, so printing from the dark theme still comes out light. */
+  :root, :root[data-theme="light"], :root[data-theme="dark"], :root:not([data-theme="light"]) {
+    color-scheme: light;
+    --bg: #ffffff; --sidebar: #ffffff; --surface: #ffffff; --surface-2: #ffffff;
+    --surface-3: #ffffff; --panel: #ffffff; --input: #ffffff; --raised: #ffffff;
+    --track: #ffffff; --thumb: #ffffff; --topbar-bg: #ffffff;
+    --border: #b8b8c0; --border-soft: #dcdce2; --border-strong: #9a9aa4;
+    --text: #111114; --dim: #4a4a54; --muted: #4a4a54; --faint: #6b6b74; --tag-text: #2c2c33;
+    --accent: #0a6f88; --accent-hover: #0a6f88; --accent-text: #0a6f88; --accent-soft: #eef7f9;
+    --accent-line: #b9dde6; --accent-glow: transparent; --on-accent: #ffffff;
+    --ok: #1f7a4d; --ok-text: #166b41; --ok-soft: #ffffff; --ok-line: #c3e2ce;
+    --warn: #9a6a12; --warn-text: #7a5208; --warn-soft: #ffffff; --warn-line: #ecd9b0;
+    --err: #b4342b; --err-text: #a02a22; --err-soft: #ffffff; --err-line: #f0c9c4;
+    --selection: transparent; --overlay: transparent;
+    --highlight: inset 0 0 0 0 transparent;
+    --shadow-xs: 0 0 0 0 transparent; --shadow-sm: 0 0 0 0 transparent; --shadow-md: 0 0 0 0 transparent;
+    --shadow-lg: 0 0 0 0 transparent; --shadow-overlay: 0 0 0 0 transparent;
+    --focus: #0a6f88; --focus-ring: 0 0 0 0 transparent;
+    --nav-hover: transparent; --nav-active: #f2f2f4;
+    --select-chevron: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='12' height='12' viewBox='0 0 12 12' fill='none' stroke='%234a4a54' stroke-width='1.5' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='m3 4.5 3 3 3-3'/%3E%3C/svg%3E");
+    --chart-series: #087f9b; --chart-area: rgba(8, 127, 155, .14); --chart-grid: #dcdce2;
+    /* Print reuses the validated light ramp on a white surface (level 0 goes pure white). */
+    --heat-0: #ffffff; --heat-1: #79c2d3; --heat-2: #3c9db4; --heat-3: #0f83a0; --heat-4: #065c72;
+    --heat-outside: #ffffff; --heat-outside-line: #c4c4cc;
+  }
+  body { display: block; background: var(--surface); }
+  .sidebar, .topbar, .actions, .layout-switch, .quick-nav-button, .theme-control,
+  #sidebar-toggle, #sidebar-backdrop, .mask, #toast, .skip-link { display: none !important; }
+  main { max-width: none; padding: 0; }
+  .panel, .card, .table-wrap, .usage-chart, .metric { break-inside: avoid; }
+  .table-wrap, .usage-table, #usage-chart-holder { overflow: visible; }
+  table { min-width: 0 !important; }
+  .card { border-color: var(--border); }
+  a { color: inherit; text-decoration: none; }
+}
+@media (forced-colors: active) {
+  .badge, .tag, .metric, .panel, .card, .modal, .table-wrap, .empty, .banner, .usage-chart { border: 1px solid CanvasText; }
+  nav a.active, .seg.active, .usage-tabs button.active, .usage-apps button.active,
+  .usage-detail-tabs button.active, .apptabs button.active { outline: 2px solid Highlight; outline-offset: -2px; }
+  /* 透明边框在强制配色里会被刷成可见的 LinkText,整列导航变成一排黄框;
+     这里直接去掉边框,当前页仍由上面的 outline 标出。 */
+  nav a { border: 0; }
+  button.primary, .skip-link { background: Highlight; color: HighlightText; border-color: Highlight; }
+  .dot { forced-color-adjust: none; background: CanvasText; }
+  /* 状态点在强制配色里不能用 box-shadow 画环:改成实描边,已接入再加内实心。 */
+  nav a[data-app] .appdot, .ov-ok::before {
+    forced-color-adjust: none; background: Canvas; border: 1px solid CanvasText; box-shadow: none;
+  }
+  nav a[data-app][data-conn="on"] .appdot { background: CanvasText; border-color: CanvasText; }
+  /* Mask-drawn glyphs and status dots paint with background-color, which forced colors would
+     flatten to Canvas (invisible). Pin them to the text color instead. */
+  .banner::before, .ov-todo li[data-level]::before, #toast::before, .badge.badge-dot::before {
+    forced-color-adjust: none; background: CanvasText; box-shadow: none;
+  }
+  /* Heat levels must stay distinguishable without color: border weight carries magnitude. */
+  .heatmap-cell, .heatmap-legend [data-level], .heatmap-legend .heatmap-swatch {
+    forced-color-adjust: none; background: Canvas; border: 1px solid CanvasText; border-radius: 2px;
+  }
+  .heatmap-cell[data-level="1"], .heatmap-legend [data-level="1"] { border-width: 2px; }
+  .heatmap-cell[data-level="2"], .heatmap-legend [data-level="2"] { border-width: 3px; }
+  .heatmap-cell[data-level="3"], .heatmap-legend [data-level="3"] { border-width: 4px; }
+  .heatmap-cell[data-level="4"], .heatmap-legend [data-level="4"] { background: CanvasText; }
+  .heatmap-cell[data-coverage="outside"], .heatmap-legend [data-level="outside"] {
+    background: Canvas; border: 1px dashed CanvasText;
+  }
+  .heatmap-cell[data-future="true"] { background: Canvas; border: 1px dotted CanvasText; }
+  .heatmap-cell:focus-visible { outline: 3px solid Highlight; outline-offset: 1px; }
+  .chart-line, .chart-axis line, .chart-grid line { stroke: CanvasText; }
+  .chart-area { fill: Canvas; }
+  .chart-dot { fill: Canvas; stroke: CanvasText; }
+  :focus-visible { outline: 2px solid Highlight; }
+}

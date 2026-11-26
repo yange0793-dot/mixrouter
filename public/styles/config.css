@@ -1,0 +1,226 @@
+/* Config pages: compact settings, settings and backups.
+   Owned by the config pages. Shared tokens come from base.css; do not redefine them here.
+   层次:卡片里的次级块一律是凹陷块(panel 底 + border-soft 边、无阴影),凹陷块里不再套框,
+   分组只用细分隔线或留白。状态一律画成胶囊:中性 / ok / err,不用整段彩字。 */
+
+/* ---- 面板头:标题与一句话说明同行,说明不再独占一整段 -------------------------- */
+.cfg-panel-head { display: flex; flex-wrap: wrap; align-items: baseline; gap: 4px 12px; margin-bottom: 14px; }
+.cfg-panel-head h2 { margin: 0; }
+.cfg-panel-hint { color: var(--dim); font-size: 13px; line-height: 1.6; min-width: 0; flex: 1 1 320px; }
+.cfg-panel-hint code { font-size: 12.5px; }
+
+/* ---- 折叠的次要设置:安静的文字开关,箭头随展开转向 ---------------------------- */
+.cfg-more { margin-top: 12px; }
+.cfg-more > summary {
+  display: flex; align-items: center; gap: 8px; width: fit-content; max-width: 100%;
+  min-height: 32px; padding: 4px 0; list-style: none; font-size: 13px; color: var(--dim);
+}
+.cfg-more > summary::-webkit-details-marker { display: none; }
+.cfg-more > summary::before {
+  content: ""; width: 6px; height: 6px; flex-shrink: 0;
+  border-right: 1.5px solid currentColor; border-bottom: 1.5px solid currentColor;
+  transform: rotate(-45deg); transition: transform var(--dur) var(--ease);
+}
+.cfg-more[open] > summary::before { transform: translateY(-1px) rotate(45deg); }
+.cfg-more > summary:hover { color: var(--text); }
+.cfg-more > .hint { margin: 6px 0 0; font-size: 13px; max-width: 80ch; }
+/* 必须在展开说明前看见的区别；不是普通灰色说明，也不冒充故障。 */
+#view-compact .cfg-critical, #view-settings .cfg-critical {
+  margin: 12px 0 0; padding-left: 10px; border-left: 2px solid var(--accent-line);
+  color: var(--text); font-size: 13px; line-height: 1.6;
+}
+#view-compact .cfg-critical strong, #view-settings .cfg-critical strong { font-weight: 600; }
+
+/* ---- 压缩设置 ------------------------------------------------------------------ */
+/* 当前落点是只读事实:凹陷块,和下面「改成什么」的控件分开。 */
+#view-compact #compact-current {
+  margin: 0 0 14px; padding: 10px 12px;
+  background: var(--panel); border: 1px solid var(--border-soft); border-radius: var(--radius);
+  font-size: 13px; line-height: 1.7; color: var(--text); overflow-wrap: anywhere;
+}
+#view-compact #compact-current > b { display: block; margin-bottom: 6px; font-weight: 600; color: var(--warn-text); }
+/* 每条压缩规则一行:规则名加粗、原 id 用 mono 小字、状态是胶囊;目标链在下一行。 */
+#view-compact #compact-current .cc-rule + .cc-rule { margin-top: 8px; padding-top: 8px; border-top: 1px solid var(--border-soft); }
+#view-compact #compact-current .cc-rule-head { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 8px; }
+#view-compact #compact-current .cc-rule-head > b { font-weight: 600; color: var(--text); }
+#view-compact #compact-current .cc-rule-chain { margin-top: 2px; }
+#view-compact #compact-current .cc-rule-chain .badge { margin-left: 6px; vertical-align: 1px; }
+#view-compact #compact-current .cc-arrow { color: var(--dim); }
+/* 三个选择框等宽三列、标签在上;模型列的自定义输入出现时直接叠在下拉下面。 */
+#view-compact .rc-line { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 12px; align-items: start; }
+#view-compact .rc-line > .field { min-width: 0; gap: 6px; font-size: 12.5px; line-height: 1.5; color: var(--dim); }
+#view-compact .rc-line select, #view-compact .rc-line input { width: 100%; min-height: var(--control-h); }
+#view-compact #compact-key-hint, #view-compact #window-current { margin: 8px 0 0; font-size: 13px; line-height: 1.6; }
+#view-compact #compact-key-hint.is-warning { color: var(--warn-text); }
+#view-compact #window-current { color: var(--text); font-weight: 600; font-variant-numeric: tabular-nums; }
+/* 保存结果:没保存过与保存过都是同一块凹陷块,四段各是一枚胶囊;
+   只有 ok / no 着色,「尚未保存过」「不适用」「客户端需重开」保持中性。 */
+#view-compact .split-status {
+  display: flex; flex-wrap: wrap; align-items: center; gap: 6px 8px;
+  margin: 14px 0 0; padding: 10px 12px;
+  background: var(--panel); border: 1px solid var(--border-soft); border-radius: var(--radius);
+}
+#view-compact .split-status .ss-title { margin: 0 4px 0 0; font-size: 12.5px; font-weight: 600; color: var(--dim); }
+#view-compact .split-status .ss-row { display: contents; }
+#view-compact .split-status .ss-item {
+  display: inline-flex; align-items: center; gap: 5px; min-height: 22px; padding: 0 9px;
+  border: 1px solid var(--border-soft); border-radius: var(--radius-lg);
+  background: var(--surface-2); color: var(--dim); font-size: 12.5px; line-height: 1.45;
+}
+#view-compact .split-status .ss-item b { font-weight: 700; }
+#view-compact .split-status .ss-item.ok { background: var(--ok-soft); border-color: var(--ok-line); color: var(--ok-text); }
+#view-compact .split-status .ss-item.no { background: var(--err-soft); border-color: var(--err-line); color: var(--err-text); }
+/* 尚无保存结果时只占一行；四项语义收在原生 details，真实结果仍全部显式显示。 */
+#view-compact .split-status.is-pending { column-gap: 8px; padding: 0; border: 0; background: none; }
+#view-compact .split-status .ss-details { margin-top: 0; }
+#view-compact .split-status .ss-details .ss-row { display: flex; flex-wrap: wrap; gap: 6px 14px; padding: 4px 0 0; }
+#view-compact .split-status.is-pending .ss-item { min-height: 0; padding: 0; border: 0; background: none; }
+
+/* savebar 里是「保存压缩模型」按钮加一行状态字,状态字为空时按钮仍要显示。 */
+#view-compact #compact-panel .savebar { margin-top: 10px; }
+#view-compact .msg { font-size: 13px; color: var(--dim); }
+#view-compact #compact-window-panel .savebar {
+  margin-top: 16px; padding-top: 14px; border-top: 1px solid var(--border-soft); gap: 10px;
+}
+#view-compact #compact-window-panel .savebar button { min-height: var(--control-h); }
+
+/* 覆盖提示:说明常显但用中性色,只有真覆盖(.offline)才是错误色。
+   注意排除 .offline:同权重的选择器加了 id 会盖掉 base.css 里 .banner.offline 的错误色。 */
+#view-compact #window-coverage.banner { margin: 14px 0 0; padding: 9px 12px; gap: 10px; font-size: 13px; line-height: 1.6; }
+#view-compact #window-coverage.banner:not(.offline) { border-color: var(--border-soft); background: var(--panel); color: var(--dim); }
+#view-compact #window-coverage.banner strong { font-weight: 500; color: inherit; flex: 1 1 0; min-width: 0; }
+#view-compact #window-coverage.banner::before {
+  content: ""; flex: 0 0 16px; width: 16px; height: 16px; margin-top: 2px; background-color: currentColor;
+  -webkit-mask: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16' fill='none' stroke='%23000' stroke-width='1.5' stroke-linecap='round'%3E%3Ccircle cx='8' cy='8' r='6.25'/%3E%3Cpath d='M8 7.25v4'/%3E%3Ccircle cx='8' cy='4.9' r='.4' fill='%23000'/%3E%3C/svg%3E") center / 16px no-repeat;
+  mask: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16' fill='none' stroke='%23000' stroke-width='1.5' stroke-linecap='round'%3E%3Ccircle cx='8' cy='8' r='6.25'/%3E%3Cpath d='M8 7.25v4'/%3E%3Ccircle cx='8' cy='4.9' r='.4' fill='%23000'/%3E%3C/svg%3E") center / 16px no-repeat;
+}
+#view-compact #window-coverage.banner.offline::before {
+  -webkit-mask-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16' fill='none' stroke='%23000' stroke-width='1.5' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='M8 2.2 14.4 13.4H1.6z'/%3E%3Cpath d='M8 6.4v3.2'/%3E%3Ccircle cx='8' cy='11.5' r='.4' fill='%23000'/%3E%3C/svg%3E");
+  mask-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16' fill='none' stroke='%23000' stroke-width='1.5' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='M8 2.2 14.4 13.4H1.6z'/%3E%3Cpath d='M8 6.4v3.2'/%3E%3Ccircle cx='8' cy='11.5' r='.4' fill='%23000'/%3E%3C/svg%3E");
+}
+#view-compact #window-edit-override { margin-left: auto; flex-shrink: 0; }
+/* 各层来源:一层一行,层名 / 值(右对齐、等宽数字)/ 文件路径 / 状态胶囊。 */
+#view-compact #window-layers { margin: 10px 0 0; font-size: 13px; line-height: 1.6; color: var(--dim); }
+#view-compact #window-layers:empty { display: none; }
+#view-compact #window-layers .wl-row { display: flex; flex-wrap: wrap; align-items: baseline; gap: 2px 12px; padding: 5px 0; border-top: 1px solid var(--border-soft); }
+#view-compact #window-layers .wl-row:first-child { border-top: 0; padding-top: 0; }
+#view-compact #window-layers .wl-scope { flex: 0 0 5.5em; }
+#view-compact #window-layers .wl-value { flex: 0 0 7.5em; text-align: right; color: var(--text); font-weight: 600; font-variant-numeric: tabular-nums; }
+#view-compact #window-layers .mono { flex: 1 1 240px; min-width: 0; }
+#view-compact #window-layers .badge { align-self: center; }
+#view-compact .panel:last-child { margin-bottom: 0; }
+/* ---- 设置与备份 ---------------------------------------------------------------- */
+#view-settings .image-slim-section { margin-bottom: 24px; padding: 0 0 20px; border-bottom: 1px solid var(--border-soft); }
+#view-settings .image-slim-section h2 { font-size: 15px; font-weight: 600; letter-spacing: 0; }
+#view-settings #image-slim-fields { min-width: 0; margin: 0; padding: 0; border: 0; }
+#view-settings .image-slim-switches { display: flex; flex-wrap: wrap; gap: 8px 24px; margin-bottom: 14px; }
+#view-settings .image-slim-switches label { display: flex; align-items: center; gap: 8px; min-height: var(--control-h); font-size: 13px; }
+#view-settings .image-slim-inputs { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 12px; max-width: 720px; }
+#view-settings .image-slim-inputs input { min-height: var(--control-h); font-variant-numeric: tabular-nums; }
+#view-settings .image-slim-stats { margin-top: 20px; }
+#view-settings .image-slim-stats h3 { margin: 0 0 8px; font-size: 13px; font-weight: 500; color: var(--dim); }
+#view-settings .image-slim-stats dl { display: flex; flex-wrap: wrap; gap: 12px 32px; margin: 0; }
+#view-settings .image-slim-stats dt { font-size: 12px; color: var(--dim); }
+#view-settings .image-slim-stats dd { margin: 4px 0 0; font-size: 15px; font-weight: 600; font-variant-numeric: tabular-nums; overflow-wrap: anywhere; }
+#view-settings #health-status, #view-settings #backup-status { margin: 0 0 12px; font-size: 13px; }
+/* 状态行:读失败但下面还留着上一次的结果是"过期"(警告色、数据区变淡);什么都没有才是错误色。 */
+#view-settings .hint.stale { color: var(--warn-text); }
+#view-settings .hint.is-err { color: var(--err-text); }
+#view-settings .is-stale { opacity: .72; }
+/* 备份池:细线分隔的列表行,不再一池一框(卡片里套框再套表就是三层)。 */
+#view-settings .bk-dir { background: none; border: 0; border-radius: 0; margin: 0; padding: 14px 0; border-top: 1px solid var(--border-soft); }
+#view-settings .bk-dir:first-child { border-top: 0; padding-top: 2px; }
+#view-settings .bk-dir:last-child { padding-bottom: 0; }
+#view-settings .bk-dir .bk-head { gap: 6px 10px; }
+#view-settings .bk-dir .bk-head > b { font-size: 14px; font-weight: 600; color: var(--text); }
+#view-settings .bk-dir .bk-head .mono { margin-left: auto; font: 12.5px/1.5 var(--mono); color: var(--dim); overflow-wrap: anywhere; min-width: 0; }
+#view-settings .bk-dir.is-failed .badge.off { background: var(--err-soft); color: var(--err-text); border-color: var(--err-line); }
+#view-settings .bk-dir > .hint { margin: 6px 0 0; font-size: 13px; line-height: 1.6; }
+#view-settings .bk-dir > .hint + .hint { margin-top: 2px; }
+#view-settings .bk-dir.is-failed > .hint:first-of-type { color: var(--err-text); }
+#view-settings .bk-dir.is-failed > .hint:first-of-type .mono { color: inherit; }
+#view-settings .bk-next { color: var(--dim); }
+#view-settings .bk-next.has-next { color: var(--warn-text); }
+#view-settings .bk-legacy { margin-left: 8px; font-family: var(--sans); vertical-align: 1px; }
+/* 卡片里的表:凹陷块,不加阴影。 */
+#view-settings .table-wrap {
+  margin: 12px 0 0; background: var(--panel); border: 1px solid var(--border-soft);
+  border-radius: var(--radius); box-shadow: none;
+}
+#view-settings .table-wrap table { min-width: 520px; }
+#view-settings .bk-dir .table-wrap td { white-space: nowrap; }
+#view-settings .bk-dir .table-wrap { margin-top: 10px; }
+/* 三个池的表上下对齐:列宽固定,文件名列吃掉剩下的宽度(窄屏横向滚动,极端情况省略号 + title)。 */
+#view-settings .bk-dir .table-wrap table { min-width: 800px; table-layout: fixed; }
+#view-settings .bk-dir .table-wrap th:nth-child(2) { width: 92px; }
+#view-settings .bk-dir .table-wrap th:nth-child(3) { width: 132px; }
+#view-settings .bk-dir .table-wrap th:nth-child(4) { width: 148px; }
+#view-settings .bk-dir .table-wrap td:first-child { overflow: hidden; text-overflow: ellipsis; }
+#view-settings .table-wrap th.num, #view-settings .table-wrap td.num { text-align: right; white-space: nowrap; font-variant-numeric: tabular-nums; }
+#view-settings .table-wrap td.mono { font-family: var(--mono); font-size: 12.5px; color: var(--dim); }
+#view-settings .table-wrap td:first-child, #view-settings .table-wrap td.mono:first-child { color: var(--text); }
+/* 健康事实与预测结论:四列凹陷网格,格与格之间用细线分开,数字等宽。 */
+#view-settings .config-facts {
+  display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 0; margin: 0;
+  background: var(--panel); border: 1px solid var(--border-soft); border-radius: var(--radius); overflow: hidden;
+}
+#view-settings .config-facts > div { min-width: 0; padding: 10px 14px; border-top: 1px solid var(--border-soft); border-left: 1px solid var(--border-soft); }
+#view-settings .config-facts > div:nth-child(4n + 1) { border-left: 0; }
+#view-settings .config-facts > div:nth-child(-n + 4) { border-top: 0; }
+#view-settings .config-facts dt { font-size: 12px; line-height: 1.5; color: var(--dim); }
+#view-settings .config-facts dd { margin: 2px 0 0; font-size: 15px; font-weight: 600; line-height: 1.4; color: var(--text); font-variant-numeric: tabular-nums; overflow-wrap: anywhere; }
+#view-settings #preview-body .config-facts dd { font-size: 14px; }
+/* 枚举值的人话标签后跟原值:mono 小字,不抢数字的分量。 */
+#view-settings .config-facts dd .mono, #view-settings .table-wrap td .mono { font-size: 12px; font-weight: 400; }
+/* 路由解释:协议组 / 模型名 / 按钮同一行,底边对齐。 */
+#view-settings .rc-line { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 2fr) auto; gap: 12px; align-items: end; }
+#view-settings .rc-line > .field { min-width: 0; gap: 6px; font-size: 12.5px; line-height: 1.5; color: var(--dim); }
+#view-settings .rc-line select, #view-settings .rc-line input { min-height: var(--control-h); }
+#view-settings .rc-line > button { min-height: var(--control-h); white-space: nowrap; }
+#view-settings #preview-status { margin: 10px 0 0; font-size: 13px; }
+#view-settings #preview-body > .hint { margin: 12px 0 10px; font-size: 13px; }
+#view-settings #preview-body > .hint:last-child { margin-bottom: 0; }
+#view-settings .config-warnings {
+  margin: 12px 0 0; padding: 8px 12px 8px 28px; font-size: 13px; line-height: 1.65;
+  color: var(--warn-text); background: var(--warn-soft); border: 1px solid var(--warn-line); border-radius: var(--radius);
+}
+#view-settings .msg { font-size: 13px; color: var(--dim); }
+
+/* ---- 窄屏:表单行一律单列,控件不被挤成一半 -------------------------------- */
+@media (max-width: 860px) {
+  #view-compact .rc-line, #view-settings .rc-line { grid-template-columns: minmax(0, 1fr); }
+  #view-compact .split-status { flex-direction: column; align-items: flex-start; }
+  #view-compact .split-status .ss-row { display: flex; flex-direction: column; align-items: flex-start; gap: 6px; }
+  #view-compact .split-status .ss-item { padding: 2px 9px; align-items: flex-start; }
+  #view-compact #compact-window-panel .savebar button { flex: 1 1 auto; }
+  #view-compact #window-coverage.banner strong { flex-basis: calc(100% - 26px); }
+  #view-compact #window-edit-override { margin-left: 26px; }
+  #view-compact button, #view-settings button { min-height: 36px; }
+  #view-settings .bk-dir .bk-head .mono { margin-left: 0; flex-basis: 100%; }
+  #view-settings .cfg-panel-hint { flex-basis: 100%; }
+  /* 超时/重试这类短数字在手机上两列就放得下,八行竖排会把下面的表推出屏。 */
+  #view-settings .config-facts { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  #view-settings .config-facts > div { border-top: 1px solid var(--border-soft); border-left: 1px solid var(--border-soft); }
+  #view-settings .config-facts > div:nth-child(odd) { border-left: 0; }
+  #view-settings .config-facts > div:nth-child(-n + 2) { border-top: 0; }
+  #view-settings .rc-line > button { width: 100%; }
+  /* 健康表只有三列:手机上不强制 520px,渠道名允许换行,「路由状态」不被挤出屏外。 */
+  #view-settings #health-body .table-wrap table { min-width: 0; }
+  #view-settings #health-body .table-wrap td:first-child { white-space: normal; }
+}
+/* 手机：备份表一行一份。文件名可换行占满第一行；大小 · 时间并成第二行 dim 小字；摘要列收起（文件名的 title 里有）。 */
+@media (max-width: 560px) {
+  #view-settings .image-slim-inputs { grid-template-columns: minmax(0, 1fr); }
+  #view-settings #image-slim-status { flex-basis: 100%; }
+  #view-settings .bk-dir .table-wrap { overflow: visible; }
+  #view-settings .bk-dir .table-wrap table { display: block; width: 100%; min-width: 0; table-layout: auto; }
+  #view-settings .bk-dir .table-wrap thead { position: absolute; width: 1px; height: 1px; overflow: hidden; clip: rect(0 0 0 0); white-space: nowrap; }
+  #view-settings .bk-dir .table-wrap tbody { display: block; }
+  #view-settings .bk-dir .table-wrap tbody tr { display: flex; flex-wrap: wrap; align-items: baseline; gap: 2px 10px; padding: 8px 12px; border-top: 1px solid var(--border-soft); }
+  #view-settings .bk-dir .table-wrap tbody tr:first-child { border-top: 0; }
+  #view-settings .bk-dir .table-wrap td { display: block; padding: 0; border-top: 0; max-width: none; }
+  #view-settings .bk-dir .table-wrap td.bk-name { flex: 1 1 100%; white-space: normal; overflow: visible; word-break: break-all; font-size: 12.5px; line-height: 1.5; }
+  #view-settings .bk-dir .table-wrap td.bk-size, #view-settings .bk-dir .table-wrap td.bk-time { font-size: 12px; color: var(--dim); text-align: left; }
+  #view-settings .bk-dir .table-wrap td.bk-size::after { content: " ·"; }
+  #view-settings .bk-dir .table-wrap td.bk-sha { display: none; }
+}

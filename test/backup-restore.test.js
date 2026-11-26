@@ -170,6 +170,28 @@ test('generated Codex config and trusted project tables are supported; arrays ex
   assert.throws(() => restoreBackup(f.opts), { code: 'unsupported_toml' });
 });
 
+test('a wider Codex parser does not widen the restore safety boundary', t => {
+  // lib/codex-config.js 是唯一的 TOML 实现,它按文档结构读,能吃下数组、内联表、多行
+  // 字符串、日期等。**解析器能力更宽不等于放宽还原**:恢复仍只接受能完整验证的保守子集,
+  // 超出子集一律 unsupported_toml 拒绝。这条把"两个边界是分开的"钉在代码里 ——
+  // 否则将来有人顺手把 validateToml 也接到新解析器上,还原就会静默接受没验证过的文件。
+  const config = require('../lib/codex-config');
+  const f = fixture(t, 'config.toml');
+  const beyond = ['x = [1, 2]', 'x = { a = 1 }', 'x = """\nmulti\n"""', 'x = 2026-10-16', 'x = 0xff', 'x = 01', 'a.b = 1', '[[t]]\nx = 1'];
+  for (const text of beyond) {
+    assert.doesNotThrow(() => config.parse(text), `新解析器应当能吃下: ${JSON.stringify(text)}`);
+    assert.throws(() => validateToml(text), `恢复的安全边界不能被放宽: ${JSON.stringify(text)}`);
+    fs.writeFileSync(f.backup, text);
+    const before = snapshot(f.root);
+    assert.throws(() => restoreBackup({ ...f.opts, yes: true }), { code: 'unsupported_toml' });
+    assert.deepEqual(snapshot(f.root), before, '被拒绝的备份一个字节都不许动盘');
+  }
+  // 反证方向:支持子集里的写法仍然放行,上面那组不是"一律拒绝"。
+  for (const text of ['model = "gpt-test"\n', '[model_providers.mixr-test]\nname = "n"\n', 'x = -1.25e+2\n', 'b = true\n']) {
+    assert.doesNotThrow(() => validateToml(text), `受支持子集必须放行: ${JSON.stringify(text)}`);
+  }
+});
+
 test('providers validates group and entry types and supports legacy arrays', t => {
   const f = fixture(t), file = path.join(f.root, 'providers.json');
   fs.writeFileSync(file, '{"claude":[],"codex":[]}');

@@ -11,7 +11,16 @@ const TEST_TIMEOUT_MS = 30000;
 const TOTAL_TIMEOUT_MS = 300000;
 
 function testFiles(root = ROOT) {
-  return fs.readdirSync(path.join(root, 'test'))
+  const dir = path.join(root, 'test');
+  let names;
+  try { names = fs.readdirSync(dir); }
+  catch {
+    // Release 制品是**运行包**,不含开发测试套件(见 lib/paths.js 的 RELEASE_ITEMS 与
+    // scripts/release-manifest.js)。这里必须明确失败:报一个空测试集"通过",等于把
+    // "没有测试"伪装成"测试全绿"。
+    throw new Error(`没有找到 ${dir}:此运行包不含开发测试套件。请在 GitHub 源码仓库运行 npm test,或在当前包运行 npm run smoke`);
+  }
+  return names
     .filter(name => name.endsWith('.test.js'))
     .sort()
     .map(name => path.join(root, 'test', name));
@@ -23,8 +32,10 @@ function testArgs(files, help) {
 }
 
 function testEnv(parent, root) {
+  // DSH_HOME 不在 MIXR_* 前缀里,必须单独剔掉,避免本地用量测试读取真实 Harness 会话。
   const env = Object.fromEntries(Object.entries(parent)
-    .filter(([key]) => !/^(MIXR_|MIXROUTER_|MIXUI_)/.test(key) && key !== 'NODE_TEST_CONTEXT'));
+    .filter(([key]) => !/^(MIXR_|MIXROUTER_|MIXUI_)/.test(key)
+      && key !== 'NODE_TEST_CONTEXT' && key !== 'DSH_HOME'));
   // 从 node:test 派生时不能继承 child-v8,否则内层 --test 会跳过全部文件却退出 0。
   const home = path.join(root, 'home');
   return {
@@ -38,9 +49,6 @@ function testEnv(parent, root) {
     MIXR_DATA_DIR: path.join(root, 'data'),
     MIXR_CLAUDE_SETTINGS: path.join(home, '.claude', 'settings.json'),
     MIXR_CODEX_CONFIG: path.join(home, '.codex', 'config.toml'),
-    MIXR_ZCODE_CONFIG: path.join(home, '.zcode', 'v2', 'config.json'),
-    MIXR_IMAGE_INBOX: path.join(root, 'images'),
-    MIXR_VISION_HELPER: path.join(root, 'missing-vision-helper'),
     MIXR_UPSTREAM_PROXY: '',
     MIXROUTER_PORT: '0',
     MIXUI_PORT: '0',

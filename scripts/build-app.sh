@@ -16,8 +16,11 @@ APP_DIR="$SRC_ROOT/app"
 SOURCE="$APP_DIR/MixrouterApp.swift"
 ICON="$APP_DIR/appicon.icns"
 APP_BUNDLE="${MIXROUTER_APP_BUNDLE:-$HOME/Applications/Mixrouter.app}"
-BUNDLE_ID="com.tufu.mixrouter.app"
-VERSION="2.0"
+# 通用反向域名标识,不带任何个人用户名;要在自己机器上换一个就设 MIXROUTER_BUNDLE_ID。
+BUNDLE_ID="${MIXROUTER_BUNDLE_ID:-io.github.mixrouter.app}"
+# 外壳有**自己的**版本号,与 mixrouter 服务的版本无关(它只是包住本机控制台的 WKWebView,
+# 不随服务每次发版都改)。要在自己的构建里换一个就设 MIXROUTER_APP_VERSION。
+VERSION="${MIXROUTER_APP_VERSION:-2.0}"
 
 # ---- 仓库根 ----------------------------------------------------------------
 REPO_ROOT="${MIXROUTER_REPO:-$SRC_ROOT}"

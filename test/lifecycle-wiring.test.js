@@ -43,7 +43,8 @@ const RESERVED_PORTS = [8787, 8788];
 
 // ---------------------------------------------------------------- 判据的真值:从源码取
 const entrySrc = () => fs.readFileSync(ENTRY, 'utf8');
-const wiredDrainMs = () => Number(entrySrc().match(/drainTimeoutMs:\s*(\d+)/)[1]);
+const applicationSrc = () => fs.readFileSync(path.join(ROOT, 'lib/application.js'), 'utf8');
+const wiredDrainMs = () => Number(applicationSrc().match(/drainTimeoutMs:\s*(\d+)/)[1]);
 // 接线口径:排空上限 + 落盘下限 必须落在 mixctl 强杀线以内(余量留给进程启动/信号投递/抖动)
 const budgetCeilingMs = () => wiredDrainMs() + MIN_FLUSH_BUDGET_MS;
 
@@ -100,17 +101,17 @@ function get(port, p) {
 const tmpData = () => fs.mkdtempSync(path.join(os.tmpdir(), 'mixr-wiring-'));
 
 // ---------------------------------------------------------------- 1) 静态接线判据
-test('W1 只在 require.main 块里用 lifecycle;排空口径合规;导出面与接线前逐字相同', async t => {
+test('W1 only the executable entry starts the application; drain and exports remain intact', async t => {
   guard(t);
-  const src = entrySrc();
+  const entry = entrySrc(), src = applicationSrc();
 
   // (a) 落点:createLifecycle 只许出现在 require.main 块里。
   //     被测试 require 时行为必须一字不变(「不自动起服务、不吞异常」),所以这条要钉死。
-  const mainAt = src.indexOf('if (require.main === module) {');
+  const mainAt = entry.indexOf('if (require.main === module) {');
   assert.ok(mainAt > 0, '找不到 require.main 块');
-  assert.equal(src.slice(0, mainAt).includes('createLifecycle'), false,
-    'lib/server/lifecycle 只能在 require.main 块内使用 —— 顶层(被 require 时)引入会改变库行为');
-  assert.ok(src.slice(mainAt).includes('createLifecycle'), 'require.main 块里没接上 lifecycle');
+  assert.equal(entry.slice(0, mainAt).includes('startApplication()'), false);
+  assert.match(entry.slice(mainAt), /application\.startApplication\(\)/);
+  assert.match(src, /function startApplication\(\)[\s\S]*?createLifecycle/);
 
   // (b) 排空上限:必须是接线口径定下的 2000,不是 lifecycle 的默认 15000。
   assert.match(src, /drainTimeoutMs:\s*2000\s*,/,
@@ -122,7 +123,10 @@ test('W1 只在 require.main 块里用 lifecycle;排空口径合规;导出面与
     `排空 ${wiredDrainMs()}ms + 落盘下限 ${MIN_FLUSH_BUDGET_MS}ms = ${budgetCeilingMs()}ms,` +
     `已越过 mixctl 的 ${EXTERNAL_KILL_MS}ms 强杀线`);
 
-  // (c) 导出面不许变:接线是启动路径的事,不该动模块契约。
+  // (c) 生命周期接线不改变模块契约;合并保留 main 的 79 键及本地 Codex 更新入口。
+  //     79 = 瘦身前的 86 减去随 ZCode/Harness 一起删掉的 7 个键
+  //     (switchZcode / switchZcodeRouter / zcodeSpec / zcodeRouterSpec / liveZcodeState /
+  //      harness / harnessModelList,resolveHarness 从未导出过)。
   const home = tmpData();
   const r = spawnSync(process.execPath, ['-e', `console.log('KEYS=' + JSON.stringify(Object.keys(require(${JSON.stringify(ENTRY)})).sort()))`], {
     encoding: 'utf8', timeout: 30000, cwd: home,
@@ -130,22 +134,22 @@ test('W1 只在 require.main 块里用 lifecycle;排空口径合规;导出面与
   });
   assert.equal(r.status, 0, r.stderr);
   const keys = JSON.parse(r.stdout.match(/KEYS=(.*)/)[1]);
-  assert.equal(keys.length, 86, `导出键数目变了(上次是 86,现在 ${keys.length})`);
+  assert.equal(keys.length, 81, 'the existing exports plus start/stopApplication are required');
   for (const k of ['proxyHandler', 'apiHandler', 'listen', 'explainRoute', 'resolveRoute', '_state',
-    'sweepLogsNow', 'startLogRetention'])
+    'sweepLogsNow', 'startLogRetention', 'updateCodexConfig'])
     assert.ok(keys.includes(k), `导出面少了 ${k}`);
 });
 
 // 「4000ms 这条线上限从哪来」也要有出处,否则预算断言只是我拍的数。
-test('W2b 4000ms 强杀线确实来自 mixctl 与 README 的 plist,不是测试自己拍的', async t => {
+test('W2b 4000ms 强杀线确实来自 mixctl 与 CLI 文档的 plist,不是测试自己拍的', async t => {
   guard(t);
   const mixctl = fs.readFileSync(path.join(ROOT, 'mixctl'), 'utf8');
   const stopFn = mixctl.slice(mixctl.indexOf('function stop()'));
   assert.match(stopFn.slice(0, 600), /Date\.now\(\) - t0 > 4000/,
     'mixctl 的 stop() 里找不到 4000ms 强杀线 —— 上游改了,本文件的预算判据要重新核对');
-  const readme = fs.readFileSync(path.join(ROOT, 'README.md'), 'utf8');
-  assert.match(readme, /KeepAlive<\/key><dict><key>SuccessfulExit<\/key><false\/><\/dict>/,
-    'README 里的 KeepAlive.SuccessfulExit=false 找不到 —— 「非 0 退出会被立刻拉起」这条前提要重新核对');
+  const cliDoc = fs.readFileSync(path.join(ROOT, 'docs', 'cli.md'), 'utf8');
+  assert.match(cliDoc, /KeepAlive<\/key><dict><key>SuccessfulExit<\/key><false\/><\/dict>/,
+    'CLI 文档里的 KeepAlive.SuccessfulExit=false 找不到 —— 「非 0 退出会被立刻拉起」这条前提要重新核对');
 });
 
 // ---------------------------------------------------------------- 2) 子进程探针设施

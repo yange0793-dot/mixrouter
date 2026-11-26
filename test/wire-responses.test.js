@@ -43,6 +43,25 @@ test('anthropicToResponses:system/工具/图片/tool_use/tool_result 全映射',
   assert.strictEqual(r.input[3].output, 'file.txt');
 });
 
+test('anthropicToResponses:工具显式 strict:false,可选参数不得被上游当成必填', () => {
+  // Responses 在缺 strict 时会把 schema 规范化成严格模式,而严格模式要求 properties 里每个键
+  // 都出现在 required 里(官方 function calling 文档 strict mode 一节)。丢了这个字段,客户端
+  // schema 里的可选参数到上游就变成必填,模型被迫给每个可选参数编值——实测 2026-10-16:
+  // Agent 调用的 isolation 等可选参数从未被省略。这条回归钉住"必须显式写 false"。
+  const schema = {
+    type: 'object',
+    properties: { description: { type: 'string' }, prompt: { type: 'string' }, isolation: { type: 'string' } },
+    required: ['description', 'prompt'],
+  };
+  const r = wire.anthropicToResponses({ model: 'm', messages: [], tools: [{ name: 'Agent', description: 'x', input_schema: schema }] });
+  assert.strictEqual(r.tools[0].strict, false, '必须显式写 strict:false,不能靠上游默认');
+  assert.deepStrictEqual(r.tools[0].parameters, schema, 'schema 原样上送,不自行增删 required');
+  assert.ok(!r.tools[0].parameters.required.includes('isolation'), '可选参数不得被本地塞进 required');
+  // 工具没有 input_schema 时同样要带 strict:false,不能只在有 schema 的分支上写
+  const bare = wire.anthropicToResponses({ model: 'm', messages: [], tools: [{ name: 'Bare' }] });
+  assert.strictEqual(bare.tools[0].strict, false);
+});
+
 test('anthropicToResponses:tool_result 里的图片也转 input_image,不带图时维持字符串形状', () => {
   const withImg = wire.anthropicToResponses({
     model: 'm', max_tokens: 64,
@@ -73,6 +92,31 @@ test('anthropicToResponses:tool_result 里的图片也转 input_image,不带图�
     messages: [{ role: 'user', content: [{ type: 'tool_result', tool_use_id: 'tu_1', content: [{ type: 'text', text: 'file.txt' }] }] }],
   });
   assert.strictEqual(noImg.input.find(i => i.type === 'function_call_output').output, 'file.txt');
+});
+
+test('anthropicToResponses:无效图片不生成空 input_image,降级为说明文字', () => {
+  // 空 data 以前会拼成 `data:image/png;base64,` 发给上游:上游收到的是坏图,链路却不报错。
+  const empty = wire.anthropicToResponses({
+    model: 'm', max_tokens: 64,
+    messages: [{ role: 'user', content: [
+      { type: 'image', source: { type: 'base64', media_type: 'image/png', data: '' } },
+      { type: 'text', text: '后文' },
+    ] }],
+  });
+  assert.deepStrictEqual(empty.input[0].content, [
+    { type: 'input_text', text: '[图片:该图片格式转不成上游可收的 image_url,此处只保留文字]' },
+    { type: 'input_text', text: '后文' },
+  ]);
+  // tool_result 里只有一张无效图时,不能变成一个空 output(模型会以为工具什么也没返回)
+  const tool = wire.anthropicToResponses({
+    model: 'm', max_tokens: 64,
+    messages: [{ role: 'user', content: [{
+      type: 'tool_result', tool_use_id: 'tu_bad',
+      content: [{ type: 'image', source: { type: 'url', url: '/relative.png' } }],
+    }] }],
+  });
+  const out = tool.input.find(i => i.type === 'function_call_output');
+  assert.strictEqual(out.output, '[图片:该图片格式转不成上游可收的 image_url,此处只保留文字]');
 });
 
 test('anthropicToResponses:只含 tool_reference 的 tool_result 不能变成空结果', () => {
@@ -136,6 +180,19 @@ test('anthropicToResponses:deepseek-flash 不收 reasoning.effort,只丢这一�
   }
 });
 
+test('anthropicToResponses:Peach swe-2-max 拒顶层 reasoning,只丢 effort;include 与历史 item 不动', () => {
+  // 实测 2026-10-01 直连对照:带 {effort} 400 `reasoning is not supported by this provider adapter`,
+  // 同请求去掉 reasoning 即 200;include reasoning.encrypted_content 与历史 reasoning item 独立测均 200。
+  const r = wire.anthropicToResponses({ model: 'swe-2-max', output_config: { effort: 'xhigh' }, messages: [{ role: 'user', content: 'hi' }] });
+  assert.strictEqual(r.reasoning, undefined);
+  assert.deepStrictEqual(r.include, ['reasoning.encrypted_content']);
+  assert.ok(r.input.length > 0);
+  // 未登记模型不受影响,effort 照常上送
+  assert.deepStrictEqual(
+    wire.anthropicToResponses({ model: 'glm-5.3', output_config: { effort: 'xhigh' }, messages: [] }).reasoning,
+    { effort: 'xhigh' });
+});
+
 test('anthropicToResponses:客户端回传的 thinking 翻成 reasoning item(deepseek 系上游要求)', () => {
   // 不转就是整包 400:「The `reasoning_text` in the thinking mode must be passed back to the API.」
   const stats = {};
@@ -170,7 +227,7 @@ test('anthropicToResponses:Astra/Sol 回放 thinking 只用 summary,按出站模
     { role: 'user', content: [{ type: 'tool_result', tool_use_id: 'tu_1', content: 'ok' }] },
   ];
   const summary = { type: 'reasoning', summary: [{ type: 'summary_text', text: '先检查。' }] };
-  for (const model of ['gpt-6-astra', 'gpt-6-astra[1M]', 'gpt-5.6-sol']) {
+  for (const model of ['gpt-6-astra', 'gpt-6-astra[1M]', 'gpt-5.6-sol', 'gpt-6.1-sol']) {
     for (const [requestModel, options] of [[model, {}], ['mixr-main', { model }]]) {
       const r = wire.anthropicToResponses({ model: requestModel, messages }, options);
       assert.deepStrictEqual(r.input.map(i => i.type), ['message', 'reasoning', 'function_call', 'function_call_output']);
@@ -181,6 +238,11 @@ test('anthropicToResponses:Astra/Sol 回放 thinking 只用 summary,按出站模
   // 同一段历史切回 DeepSeek 时仍须 reasoning_text,不能全局改成 summary。
   const deepseek = wire.anthropicToResponses({ model: 'gpt-6-astra', messages }, { model: 'deepseek-v4-flash' });
   assert.deepStrictEqual(deepseek.input[1], { type: 'reasoning', content: [{ type: 'reasoning_text', text: '先检查。' }] });
+  // 家族匹配只认 gpt-<版本>-astra / -sol;其它 GPT 名字照旧走 content 形状。
+  for (const model of ['gpt-5.4', 'gpt-5.3-codex']) {
+    const r = wire.anthropicToResponses({ model, messages });
+    assert.deepStrictEqual(r.input[1], { type: 'reasoning', content: [{ type: 'reasoning_text', text: '先检查。' }] }, model);
+  }
 });
 
 test('thinking 经 JSON/SSE 往返后仍能同模型续聊与跨模型切换', () => {
@@ -359,6 +421,7 @@ test('流式:工具参数物化前剪掉可选空占位,客户端收到的 parti
 function createResponsesUpstream() {
   const requests = [];
   let failTimes = 0, jsonAlways = false, abortMidStream = false, jsonBody = null, errorStreamTimes = 0, toolCalls = null;
+  let failedStream = null;
   const server = http.createServer((req, res) => {
     const chunks = [];
     req.on('data', c => chunks.push(c));
@@ -370,7 +433,7 @@ function createResponsesUpstream() {
       for (const [i, item] of (Array.isArray(body.input) ? body.input : []).entries()) {
         if (item.type !== 'reasoning') continue;
         let message = '';
-        if (['gpt-6-astra', 'gpt-5.6-sol'].includes(body.model)) {
+        if (['gpt-6-astra', 'gpt-5.6-sol', 'gpt-6.1-sol'].includes(body.model)) {
           if (!Array.isArray(item.summary)) message = `Missing required parameter: 'input[${i}].summary'.`;
           else if (item.content && item.content.length) message = `Invalid 'input[${i}].content': array too long. Expected an array with maximum length 0`;
         } else if (body.model === 'deepseek-v4-flash') {
@@ -396,6 +459,12 @@ function createResponsesUpstream() {
           return res.end();
         }
         sse({ type: 'response.created', response: { id: 'resp_1', model: body.model } });
+        if (failedStream && failedStream.times > 0) {
+          failedStream.times--;
+          sse({ type: 'response.failed', response: { status: 'failed', output: [], error: null } });
+          sse({ type: 'error', error: failedStream.error });
+          return res.end();
+        }
         // 流式工具调用(剪空占位的端到端用):按 [name, argsObject] 逐个发 function_call
         if (toolCalls) {
           toolCalls.forEach(([name, a], i) => {
@@ -430,6 +499,7 @@ function createResponsesUpstream() {
     setAbortMidStream: v => { abortMidStream = v; },
     setJsonBody: v => { jsonBody = v; },
     setErrorStream: n => { errorStreamTimes = n; },
+    setFailedStream: (times, error) => { failedStream = { times, error }; },
     setToolCalls: v => { toolCalls = v; },
   };
 }
@@ -439,6 +509,8 @@ process.env.MIXR_DATA_DIR = TMP;
 process.env.MIXR_CLAUDE_SETTINGS = path.join(TMP, 'settings.json');
 process.env.MIXR_CODEX_CONFIG = path.join(TMP, 'config.toml');
 process.env.MIXR_CONV_RETRIES = '2';
+// 换 key 重试的间隔默认 1s:这里数的是"重试了几次、换了哪一代 key",等一秒只会白等
+process.env.MIXR_RETRY_DELAY_MS = '0';
 
 const up = createResponsesUpstream();
 let mod, proxySrv, uiSrv, proxyPort, uiPort, upPort;
@@ -454,7 +526,7 @@ function rawRequest(port, method, reqPath, { headers = {}, body } = {}) {
     const data = body === undefined ? null : (typeof body === 'string' ? body : JSON.stringify(body));
     const creq = http.request({
       hostname: '127.0.0.1', port, method, path: reqPath,
-      headers: { ...(data ? { 'Content-Length': Buffer.byteLength(data) } : {}), ...headers },
+      headers: { ...(data ? { 'Content-Type': 'application/json', 'Content-Length': Buffer.byteLength(data) } : {}), ...headers },
     }, cres => {
       const cs = [];
       cres.on('data', c => cs.push(c));
@@ -479,10 +551,10 @@ test('setup:responses 型 Claude 渠道 + mock 上游', async () => {
     }],
     codex: [],
   }));
-  fs.writeFileSync(path.join(TMP, 'routes.json'), JSON.stringify({
-    rules: [{ id: 'r1', match: 'claude-opus', provider: 'p1', model: 'gpt-6-astra[1M]', enabled: true }],
-    default: { provider: 'p1', model: 'gpt-6-astra' },
-  }));
+  // 通用 match/default 规则已删除:Claude 组固定槽位 main 钉到 p1,落点模型带 [1M] 能力声明。
+  fs.writeFileSync(path.join(TMP, 'routes.json'), JSON.stringify({ rules: [] }));
+  fs.writeFileSync(path.join(TMP, 'slots.json'), JSON.stringify({ version: 1,
+    claude: { main: { provider: 'p1', model: 'gpt-6-astra[1M]' } }, codex: {} }));
   mod = require('../mixrouter.js');
   proxySrv = await mod.listen(0, mod.proxyHandler);
   uiSrv = await mod.listen(0, mod.apiHandler);
@@ -528,7 +600,7 @@ test('长会话续聊:main/subagent 槽位切换模型后,第 38 项按实际出
   assert.match(revision, /^[a-f0-9]{64}$/);
   for (const slot of ['main', 'subagent']) {
     for (const stream of [false, true]) {
-      for (const model of ['deepseek-v4-flash', 'gpt-6-astra[1M]', 'gpt-5.6-sol', 'deepseek-v4-flash']) {
+      for (const model of ['deepseek-v4-flash', 'gpt-6-astra[1M]', 'gpt-5.6-sol', 'gpt-6.1-sol', 'deepseek-v4-flash']) {
         mod._state.slotMap = { claude: { [slot]: { provider: 'p1', model } }, codex: {} };
         const before = up.requests.length;
         const r = await rawRequest(proxyPort, 'POST', '/v1/messages', {
@@ -563,7 +635,7 @@ test('长会话续聊:main/subagent 槽位切换模型后,第 38 项按实际出
 
 test('非流式:messages 翻成 responses 发上游,响应翻回 Anthropic', async () => {
   const r = await rawRequest(proxyPort, 'POST', '/v1/messages', {
-    body: { model: 'claude-opus-5', max_tokens: 64, messages: [{ role: 'user', content: '你好' }] },
+    body: { model: 'mixr-main', max_tokens: 64, messages: [{ role: 'user', content: '你好' }] },
   });
   assert.strictEqual(r.status, 200);
   const seen = up.requests.at(-1);
@@ -586,10 +658,132 @@ test('非流式:messages 翻成 responses 发上游,响应翻回 Anthropic', asy
   assert.strictEqual(r.headers['x-mixrouter-provider'], 'astra');      // 渠道名经 safeHeader 只留 ASCII
 });
 
+test('Claude 速度档:responses 转换后写 service_tier,日志记实际值,关闭后不写', async t => {
+  const prov = mod._state.store.claude.find(p => p.id === 'p1');
+  t.after(() => { delete prov.claude_speed_mode; });
+  const body = { model: 'mixr-main', max_tokens: 64, output_config: { effort: 'high' },
+    messages: [{ role: 'user', content: 'hi' }] };
+  const send = () => rawRequest(proxyPort, 'POST', '/v1/messages', { body });
+  const assertUnchanged = seen => {
+    assert.strictEqual(seen.url, '/v1/responses');
+    assert.strictEqual(seen.body.model, 'gpt-6-astra');
+    assert.deepStrictEqual(seen.body.reasoning, { effort: 'high' }, '速度档不能改写 effort');
+  };
+
+  // 默认没有档位:不能凭空造 service_tier。
+  let r = await send();
+  assert.strictEqual(r.status, 200);
+  let seen = up.requests.at(-1);
+  assertUnchanged(seen);
+  assert.strictEqual(Object.hasOwn(seen.body, 'service_tier'), false);
+  assert.strictEqual(lastRequestLog().service_tier, undefined);
+
+  prov.claude_speed_mode = 'fast';
+  r = await send();
+  assert.strictEqual(r.status, 200);
+  seen = up.requests.at(-1);
+  assertUnchanged(seen);
+  assert.strictEqual(seen.body.service_tier, 'fast');
+  assert.strictEqual(lastRequestLog().service_tier, 'fast');
+
+  prov.claude_speed_mode = 'ultrafast';
+  r = await send();
+  assert.strictEqual(r.status, 200);
+  seen = up.requests.at(-1);
+  assertUnchanged(seen);
+  assert.strictEqual(seen.body.service_tier, 'ultrafast');
+  assert.strictEqual(lastRequestLog().service_tier, 'ultrafast');
+
+  delete prov.claude_speed_mode;
+  r = await send();
+  assert.strictEqual(r.status, 200);
+  seen = up.requests.at(-1);
+  assertUnchanged(seen);
+  assert.strictEqual(Object.hasOwn(seen.body, 'service_tier'), false, '关闭后不得残留旧档位');
+  assert.strictEqual(lastRequestLog().service_tier, undefined);
+});
+
+test('Claude 速度档不串渠道:同组另一个 responses 渠道与原生 anthropic 都不带 service_tier', async t => {
+  const base = mod._state.store.claude.find(p => p.id === 'p1');
+  const other = { ...structuredClone(base), id: 'p2', name: 'other', claude_speed_mode: undefined };
+  delete other.claude_speed_mode;
+  const native = { ...structuredClone(base), id: 'p3', name: 'native', models: ['claude-native'],
+    claude_speed_mode: 'fast' };
+  delete native.wire_api; // 原生 Anthropic 上游:没有 service_tier 这个概念
+  mod._state.store.claude.push(other, native);
+  const prevSlots = structuredClone(mod._state.slotMap);
+  t.after(() => {
+    mod._state.store.claude = mod._state.store.claude.filter(p => p.id !== 'p2' && p.id !== 'p3');
+    mod._state.slotMap = prevSlots;
+  });
+  const body = { model: 'mixr-main', max_tokens: 64, messages: [{ role: 'user', content: 'hi' }] };
+
+  // p1 有档位,p2 没有:落在 p2 的请求不能被 p1 的设置带上 tier。
+  mod._state.store.claude.find(p => p.id === 'p1').claude_speed_mode = 'ultrafast';
+  t.after(() => { delete mod._state.store.claude.find(p => p.id === 'p1').claude_speed_mode; });
+  mod._state.slotMap = { claude: { main: { provider: 'p2', model: 'gpt-6-astra[1M]' } }, codex: {} };
+  let before = up.requests.length;
+  let r = await rawRequest(proxyPort, 'POST', '/v1/messages', { body });
+  assert.strictEqual(r.status, 200);
+  let seen = up.requests[before];
+  assert.strictEqual(seen.url, '/v1/responses');
+  assert.strictEqual(Object.hasOwn(seen.body, 'service_tier'), false, '没有档位的渠道不得被邻居带上 tier');
+
+  // 原生 anthropic 渠道即使存量里有 claude_speed_mode,也不得写进请求体。
+  // 上游用一份真正的 Anthropic 整包回包,证明这条线是原样透传而不是本地转换。
+  up.setJsonBody({ id: 'msg_native', type: 'message', role: 'assistant', model: 'claude-native',
+    content: [{ type: 'text', text: 'native-ok' }], stop_reason: 'end_turn', usage: { input_tokens: 1, output_tokens: 1 } });
+  t.after(() => up.setJsonBody(null));
+  mod._state.slotMap = { claude: { main: { provider: 'p3', model: 'claude-native' } }, codex: {} };
+  before = up.requests.length;
+  r = await rawRequest(proxyPort, 'POST', '/v1/messages', { body });
+  assert.strictEqual(r.status, 200, r.text);
+  up.setJsonBody(null);
+  seen = up.requests[before];
+  assert.strictEqual(seen.url, '/v1/messages');
+  assert.strictEqual(Object.hasOwn(seen.body, 'service_tier'), false, '原生 anthropic 上游没有 service_tier');
+});
+
+test('Claude 速度档 failover:第二渠道没有档位时出站与终态日志都不留旧 tier', async t => {
+  const first = mod._state.store.claude.find(p => p.id === 'p1');
+  const second = { ...structuredClone(first), id: 'p2f', name: 'backup', api_key: 'sk-backup' };
+  delete second.claude_speed_mode;
+  mod._state.store.claude.push(second);
+  const prevSlots = structuredClone(mod._state.slotMap);
+  first.claude_speed_mode = 'fast';
+  mod._state.slotMap = { claude: { main: {
+    provider: 'p1', model: 'gpt-6-astra[1M]', strategy: 'priority',
+    pool: [{ provider: 'p2f', model: 'gpt-6-astra[1M]' }],
+  } }, codex: {} };
+  t.after(() => {
+    up.setFail(0);
+    mod._state.store.claude = mod._state.store.claude.filter(p => p.id !== 'p2f');
+    mod._state.slotMap = prevSlots;
+    delete first.claude_speed_mode;
+  });
+  // 第一渠道连续失败(初始 + 两次转换重试),第四发落到没有档位的备份渠道。
+  up.setFail(3);
+  const start = up.requests.length;
+  const r = await rawRequest(proxyPort, 'POST', '/v1/messages', {
+    body: { model: 'mixr-main', max_tokens: 64, messages: [{ role: 'user', content: 'hi' }] },
+  });
+  assert.strictEqual(r.status, 200, r.text);
+  const attempts = up.requests.slice(start);
+  assert.strictEqual(attempts[0].headers.authorization, 'Bearer sk-conv');
+  assert.strictEqual(attempts[0].body.service_tier, 'fast', '第一发确实带档位');
+  const last = attempts.at(-1);
+  assert.strictEqual(last.headers.authorization, 'Bearer sk-backup', '最后一发必须落到备份渠道');
+  assert.strictEqual(Object.hasOwn(last.body, 'service_tier'), false, '备份渠道出站不能带第一发的 fast');
+  const log = lastRequestLog();
+  assert.strictEqual(log.status, 200);
+  assert.strictEqual(log.provider_id, 'p2f');
+  assert.strictEqual(log.service_tier, undefined, '终态日志不能留着第一发的 service_tier');
+});
+
 test('Responses 出站同时保留图片、工具和 high effort', async () => {
   const r = await rawRequest(proxyPort, 'POST', '/v1/messages', {
     body: {
-      model: 'claude-opus-5', max_tokens: 64, output_config: { effort: 'high' }, thinking: { type: 'adaptive' },
+      model: 'mixr-main', max_tokens: 64, output_config: { effort: 'high' }, thinking: { type: 'adaptive' },
       tools: [{ name: 'check', input_schema: { type: 'object', properties: {} } }],
       messages: [{ role: 'user', content: [{ type: 'image', source: { type: 'base64', media_type: 'image/png', data: 'AAA' } }] }],
     },
@@ -605,7 +799,7 @@ test('Responses 出站同时保留图片、工具和 high effort', async () => {
 
 test('流式:responses SSE → Anthropic SSE 事件序列', async () => {
   const r = await rawRequest(proxyPort, 'POST', '/v1/messages', {
-    body: { model: 'claude-opus-5', max_tokens: 64, stream: true, messages: [{ role: 'user', content: 'hi' }] },
+    body: { model: 'mixr-main', max_tokens: 64, stream: true, messages: [{ role: 'user', content: 'hi' }] },
   });
   assert.strictEqual(r.status, 200);
   assert.ok(r.headers['content-type'].includes('text/event-stream'));
@@ -619,7 +813,7 @@ test('流式:responses SSE → Anthropic SSE 事件序列', async () => {
 test('客户端要流、上游整包回 JSON:摊成 Anthropic SSE', async () => {
   up.setJsonAlways(true);
   const r = await rawRequest(proxyPort, 'POST', '/v1/messages', {
-    body: { model: 'claude-opus-5', max_tokens: 64, stream: true, messages: [{ role: 'user', content: 'hi' }] },
+    body: { model: 'mixr-main', max_tokens: 64, stream: true, messages: [{ role: 'user', content: 'hi' }] },
   });
   up.setJsonAlways(false);
   assert.strictEqual(r.status, 200);
@@ -633,7 +827,7 @@ test('客户端要流、上游整包回 JSON:摊成 Anthropic SSE', async () => 
 // 比 promise 微任务还早,mixrouter 的 close 回调据此误判成取消)
 test('流式成功:日志不得记成 client closed,usage 要落地', async () => {
   const r = await rawRequest(proxyPort, 'POST', '/v1/messages', {
-    body: { model: 'claude-opus-5', max_tokens: 64, stream: true, messages: [{ role: 'user', content: '记日志' }] },
+    body: { model: 'mixr-main', max_tokens: 64, stream: true, messages: [{ role: 'user', content: '记日志' }] },
   });
   assert.strictEqual(r.status, 200);
   const log = lastRequestLog();
@@ -648,7 +842,7 @@ test('流式成功:日志不得记成 client closed,usage 要落地', async () =
 test('上游流中途夭折:客户端收到 error,不出现 message_stop', async () => {
   up.setAbortMidStream(true);
   const r = await rawRequest(proxyPort, 'POST', '/v1/messages', {
-    body: { model: 'claude-opus-5', max_tokens: 64, stream: true, messages: [{ role: 'user', content: '断流' }] },
+    body: { model: 'mixr-main', max_tokens: 64, stream: true, messages: [{ role: 'user', content: '断流' }] },
   });
   up.setAbortMidStream(false);
   assert.strictEqual(r.status, 200);
@@ -668,7 +862,7 @@ test('端到端:可选参数的空占位在三条回程路径上都被剪掉,req
     EDIT_ARGS,
   ];
   const req = stream => rawRequest(proxyPort, 'POST', '/v1/messages', {
-    body: { model: 'claude-opus-5', max_tokens: 64, stream, tools: PRUNE_TOOLS, messages: [{ role: 'user', content: '读文件' }] },
+    body: { model: 'mixr-main', max_tokens: 64, stream, tools: PRUNE_TOOLS, messages: [{ role: 'user', content: '读文件' }] },
   });
   up.setJsonBody({ id: 'resp_t', status: 'completed', model: 'gpt-6-astra', usage: { input_tokens: 5, output_tokens: 5 },
     output: calls.map(([name, a], i) => ({ type: 'function_call', call_id: `call_${i}`, name, arguments: JSON.stringify(a) })) });
@@ -688,7 +882,7 @@ test('端到端:可选参数的空占位在三条回程路径上都被剪掉,req
 test('上游 200 但 status=failed:翻成 Anthropic error,不回空消息', async () => {
   up.setJsonBody({ status: 'failed', error: { message: 'mock failure' } });
   const r = await rawRequest(proxyPort, 'POST', '/v1/messages', {
-    body: { model: 'claude-opus-5', max_tokens: 64, messages: [{ role: 'user', content: 'hi' }] },
+    body: { model: 'mixr-main', max_tokens: 64, messages: [{ role: 'user', content: 'hi' }] },
   });
   up.setJsonBody(null);
   assert.strictEqual(r.status, 502);
@@ -701,7 +895,7 @@ test('上游 200 + SSE 皮里包错误:换一代 key 重试,同一条响应继�
   up.setErrorStream(1);
   const before = up.requests.length;
   const r = await rawRequest(proxyPort, 'POST', '/v1/messages', {
-    body: { model: 'claude-opus-5', max_tokens: 64, stream: true, messages: [{ role: 'user', content: '重试' }] },
+    body: { model: 'mixr-main', max_tokens: 64, stream: true, messages: [{ role: 'user', content: '重试' }] },
   });
   assert.strictEqual(r.status, 200);
   const pair = up.requests.slice(before);
@@ -714,10 +908,71 @@ test('上游 200 + SSE 皮里包错误:换一代 key 重试,同一条响应继�
   assert.ok(!r.text.includes('上游渠道池打满'), '被重试掉的错误不该漏给客户端');
 });
 
+for (const stream of [true, false]) test(`failed followed by a transient error recovers the Claude request (stream=${stream})`, async t => {
+  up.setFailedStream(1, { type: 'too_many_requests', code: 'rate_limit_exceeded',
+    headers: { 'x-ms-fe-error': 'true' }, message: 'Too many requests' });
+  t.after(() => up.setFailedStream(0, null));
+  const before = up.requests.length;
+  const result = await rawRequest(proxyPort, 'POST', '/v1/messages', {
+    body: { model: 'mixr-main', max_tokens: 64, stream, output_config: { effort: 'xhigh' },
+      messages: [{ role: 'user', content: `terminal recovery ${stream}` }] },
+  });
+  assert.strictEqual(result.status, 200);
+  const message = stream ? wire.collectAnthropicMessage(result.text) : JSON.parse(result.text);
+  assert.strictEqual(message.content[0].text, 'conv-echo:gpt-6-astra');
+  assert.doesNotMatch(result.text, /Too many requests|upstream failure|rate_limit_exceeded/);
+  const pair = up.requests.slice(before);
+  assert.strictEqual(pair.length, 2);
+  assert.strictEqual(pair[0].headers.authorization, pair[1].headers.authorization);
+  const { prompt_cache_key: firstKey, ...first } = pair[0].body;
+  const { prompt_cache_key: nextKey, ...next } = pair[1].body;
+  assert.notStrictEqual(firstKey, nextKey);
+  assert.deepStrictEqual(first, next, 'only the existing affinity key changes on retry');
+  assert.deepStrictEqual(next.reasoning, { effort: 'xhigh' });
+  const log = lastRequestLog();
+  assert.strictEqual(log.status, 200);
+  assert.strictEqual(log.attempts, 2);
+  assert.strictEqual(log.retry_reason, 'translated_preoutput_retry');
+  assert.strictEqual(log.err || '', '');
+  assert.strictEqual(log.err_class || '', '');
+});
+
+test('translated terminal failures retain the existing retry budget and final error detail', async t => {
+  up.setFailedStream(10, { code: 'rate_limit_exceeded', message: 'Too many requests' });
+  t.after(() => up.setFailedStream(0, null));
+  const before = up.requests.length;
+  const result = await rawRequest(proxyPort, 'POST', '/v1/messages', {
+    body: { model: 'mixr-main', max_tokens: 64, stream: false,
+      messages: [{ role: 'user', content: 'exhaust terminal retries' }] },
+  });
+  assert.strictEqual(result.status, 502);
+  assert.strictEqual(up.requests.length - before, 3, 'one initial call plus the existing two conversion retries');
+  assert.match(JSON.parse(result.text).error.message, /rate_limit_exceeded.*Too many requests/);
+  const log = lastRequestLog();
+  assert.strictEqual(log.status, 502);
+  assert.strictEqual(log.attempts, 3);
+  assert.match(log.err, /Too many requests/);
+});
+
+test('a different provider preserves deployment errors without retrying', async t => {
+  up.setFailedStream(1, { type: 'user_error', code: 'DeploymentNotFound',
+    headers: { 'x-ms-fe-error': 'true' }, message: 'Could not find an existing deployment.' });
+  t.after(() => up.setFailedStream(0, null));
+  const before = up.requests.length;
+  const result = await rawRequest(proxyPort, 'POST', '/v1/messages', {
+    body: { model: 'mixr-main', max_tokens: 64, stream: false,
+      messages: [{ role: 'user', content: 'unrelated provider deployment' }] },
+  });
+  assert.strictEqual(result.status, 502);
+  assert.strictEqual(up.requests.length - before, 1);
+  assert.match(JSON.parse(result.text).error.message, /DeploymentNotFound/);
+  assert.match(lastRequestLog().err, /Could not find an existing deployment/);
+});
+
 test('count_tokens:responses 上游没有该端点,本地估一个', async () => {
   const before = up.requests.length;
   const r = await rawRequest(proxyPort, 'POST', '/v1/messages/count_tokens', {
-    body: { model: 'claude-opus-5', messages: [{ role: 'user', content: 'x'.repeat(400) }] },
+    body: { model: 'mixr-main', messages: [{ role: 'user', content: 'x'.repeat(400) }] },
   });
   assert.strictEqual(r.status, 200);
   const j = JSON.parse(r.text);
@@ -729,7 +984,7 @@ test('上游 5xx:同一渠道内轮换 prompt_cache_key 重试,不改模型', as
   up.setFail(1);
   const before = up.requests.length;
   const r = await rawRequest(proxyPort, 'POST', '/v1/messages', {
-    body: { model: 'claude-opus-5', max_tokens: 32, messages: [{ role: 'user', content: '重试看看' }] },
+    body: { model: 'mixr-main', max_tokens: 32, messages: [{ role: 'user', content: '重试看看' }] },
   });
   assert.strictEqual(r.status, 200);
   const pair = up.requests.slice(before);
@@ -739,12 +994,18 @@ test('上游 5xx:同一渠道内轮换 prompt_cache_key 重试,不改模型', as
   assert.strictEqual(pair[1].body.prompt_cache_key, pair[0].body.prompt_cache_key + '-g1');
 });
 
-test('上游错误体翻成 Anthropic 形状(Claude Code 才认)', async () => {
+test('未登记模型回 Anthropic 形状错误(Claude Code 才认),不打上游', async () => {
+  const before = up.requests.length;
   const r = await rawRequest(proxyPort, 'POST', '/v1/messages', {
     body: { model: 'nope-404-model', max_tokens: 8, messages: [{ role: 'user', content: 'hi' }] },
   });
-  // 这条走 default 规则,仍是同一个渠道;上游 200 时不该出错
-  assert.ok([200, 404].includes(r.status));
+  // 通用 default 兜底已删除:没有任何渠道登记这个模型名,必须明确 503,不偷偷换模型也不打上游
+  assert.strictEqual(r.status, 503);
+  assert.strictEqual(up.requests.length, before);
+  const j = JSON.parse(r.text);
+  assert.strictEqual(j.type, 'error');
+  assert.strictEqual(j.error.type, 'no_route_error');
+  assert.match(j.error.message, /nope-404-model/);
 });
 
 test('渠道 API:claude 组可以设 wire_api=responses,非法值被拒', async () => {

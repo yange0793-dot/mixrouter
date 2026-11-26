@@ -7,9 +7,10 @@ const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
 const {
-  createRequestLog, LOG_FIELDS, LOG_FIELD_SET, normalizeLimit, scrubText, parseSince,
+  createRequestLog, LOG_FIELDS, LOG_FIELD_SET, USAGE_PERFORMANCE_FIELDS, normalizeLimit, scrubText, parseSince,
   MAX_DEPTH, MAX_KEYS,
 } = require('../lib/observability/request-log');
+const { proxySource } = require('./proxy-sources.js');
 
 const tmpDir = () => fs.mkdtempSync(path.join(os.tmpdir(), 'mixr-obs-'));
 const readAll = file => fs.readFileSync(file, 'utf8');
@@ -84,6 +85,26 @@ test('白名单逐字段证明:prompt/messages/headers/api_key/token/body/system
   assert.equal(raw.trim().split('\n').length, 1);
 });
 
+test('上下文只保留固定数值，不能借嵌套统计字段保存正文', t => {
+  const root = tmpDir();
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const file = path.join(root, 'requests.jsonl');
+  const log = createRequestLog({ file });
+  const { summarizeContext } = require('../lib/observability/context-breakdown');
+  const context = summarizeContext({ messages: [{ role: 'user', content: 'PRIVATE-PROMPT' }] });
+  log.append(entry({ context: { ...context, messages: ['PRIVATE-PROMPT'], path: '/private/file' }, upstream_model: 'vendor-name' }));
+  assert.deepEqual(log.list().logs[0].context, context);
+  assert.equal(log.list().logs[0].upstream_model, 'vendor-name');
+  for (const bad of [{ ...context, system_bytes: 'PRIVATE-PROMPT' }, 'PRIVATE-PROMPT', { version: 1 },
+    { ...context, media_bytes: Infinity }, { ...context, tools_bytes: -1 }]) {
+    log.append(entry({ context: bad, upstream_model: { messages: ['PRIVATE-PROMPT'] } }));
+    assert.equal(Object.hasOwn(log.list({ limit: 1 }).logs[0], 'context'), false);
+    assert.equal(Object.hasOwn(log.list({ limit: 1 }).logs[0], 'upstream_model'), false);
+  }
+  assert.ok(!fs.readFileSync(file, 'utf8').includes('PRIVATE-PROMPT'));
+  assert.ok(!fs.readFileSync(file, 'utf8').includes('/private/file'));
+});
+
 // 白名单必须与源码里 entry 字段的实际使用面**双向相等**。
 // 扫法(两处都不能省,也不能多扫):
 //   A. **赋值形式**:`entry.<name>` 后跟 = / ||= / += —— 只看赋值,不看读取、不看注释。
@@ -92,6 +113,12 @@ test('白名单逐字段证明:prompt/messages/headers/api_key/token/body/system
 //      entry(key,...) 是同名无关形参。
 //   B. entry 对象字面量的键 —— 它支撑了那些建好之后不再被赋值的字段
 //      (app/ts/rule/session/model_in/kind/pool/strategy/stream/session_kind)。
+//
+// ⚠ 第二期把代理编排拆成了 lib/http/proxy.js + lib/proxy/*.js:字面量构造点搬到了
+// lib/http/proxy.js,而 entry.<f> 的写入点分散在六个新文件与主入口的终态注入里。
+// 只扫 mixrouter.js 会立刻以"找不到 entry 对象字面量"报红,而且**扫不全会静默放过**
+// 从新文件里新挂上去的字段(白名单漏字段 = 字段被 pick() 静默丢弃)。
+// 文件清单已抽到 test/proxy-sources.js,与 test/log-wiring.test.js 共用同一份。
 function literalKeys(source) {
   const at = source.indexOf('const entry = {');
   assert.ok(at > 0, '找不到 entry 对象字面量');
@@ -105,19 +132,23 @@ function literalKeys(source) {
   return [...body.matchAll(/([A-Za-z_][A-Za-z0-9_]*)\s*:/g)].map(m => m[1]);
 }
 
-test('白名单与 mixrouter.js 的 entry 字段实际集合双向相等', () => {
-  const source = fs.readFileSync(path.resolve(__dirname, '../mixrouter.js'), 'utf8');
+test('白名单与代理源码的 entry 字段实际集合双向相等', () => {
+  const source = proxySource();
   const assigned = new Set();
   // = / ||= / += 三种赋值;=(?!=) 排除 ==
   for (const m of source.matchAll(/\bentry\.([A-Za-z_][A-Za-z0-9_]*)\s*(?:\|\|=|\+=|=(?!=))/g)) assigned.add(m[1]);
   const used = new Set([...assigned, ...literalKeys(source)]);
   const missing = [...used].filter(f => !LOG_FIELD_SET.has(f)).sort();
-  const extra = LOG_FIELDS.filter(f => !used.has(f)).sort();
+  const extra = LOG_FIELDS.filter(f => !used.has(f) && !USAGE_PERFORMANCE_FIELDS.includes(f)).sort();
   assert.deepEqual(missing, [], `白名单漏了源码里实际使用的字段: ${missing.join(', ')}`);
   assert.deepEqual(extra, [], `白名单里有源码根本没用的字段: ${extra.join(', ')}`);
-  assert.equal(LOG_FIELDS.length, 30);
+  // resource_recovery_skipped 只记录历史投影拒绝的固定分类,不含请求内容;
+  // retry_reason 同理,只记固定枚举(例如 unprojected_resource_retry)。
+  // provider_id / provider_app 是渠道身份(id 与所在渠道库),供用量页按渠道分组。
+  assert.equal(LOG_FIELDS.length, 45 + USAGE_PERFORMANCE_FIELDS.length);
+  assert.equal(new Set(LOG_FIELDS).size, LOG_FIELDS.length);
   // 先建后挂的三个字段只能靠赋值扫出来(不在字面量里),这里单独钉住扫描有效性
-  for (const f of ['think', 'reasoning', 'tools_dropped', 'effort']) {
+  for (const f of ['think', 'reasoning', 'tools_dropped', 'effort', 'images_removed', 'image_bytes_saved']) {
     assert.ok(assigned.has(f), `${f} 应由赋值扫描命中(它是先建后挂的)`);
   }
 });
@@ -133,6 +164,15 @@ test('think / reasoning / tools_dropped 确实会出现在落盘原文里', t =>
   assert.equal(written.reasoning, 3, 'reasoning 必须落盘');
   assert.equal(written.tools_dropped, 2, 'tools_dropped 必须落盘');
   assert.equal(readAll(file).includes('"think":7'), true);
+});
+
+test('bytes_in(请求体字节数)确实会落在日志里', t => {
+  const root = tmpDir();
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const file = path.join(root, 'logs', 'requests.jsonl');
+  createRequestLog({ file }).append(entry({ bytes_in: 14680064 }));
+  const written = JSON.parse(readAll(file).trim());
+  assert.equal(written.bytes_in, 14680064, '请求体大小必须落盘:首字延迟主要由它决定,上游面板看不见这一段');
 });
 
 test('容量:超过 capacity 从头部淘汰,list 只见窗口内的条目', t => {
@@ -620,7 +660,7 @@ test('today 与既有实现等价:按本地日历日', t => {
   const stamp = at => `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(at).padStart(2, '0')}T12:00:00.000Z`;
   log.append(entry({ ts: stamp(19), in: 5, out: 6 }));
   log.append(entry({ ts: stamp(18), in: 100, out: 100 })); // 昨天,不计
-  assert.deepEqual(log.today(), { reqs: 1, inTok: 5, outTok: 6 });
+  assert.deepEqual(log.today(), { reqs: 1, inTok: 5, outTok: 6, exact: false, since: new Date(fixed).toISOString() });
 });
 
 test('零第三方依赖:模块只 require node: 内置', () => {
