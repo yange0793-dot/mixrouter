@@ -21,6 +21,16 @@ function piCanSave() {
     && piSnapshot.models.some(m => m.id === piDraft.model)
     && (piDraft.dirty || !piSnapshot.connected);
 }
+function piModelGroup(model) {
+  const slash = model.id.indexOf('/'), separator = model.name.indexOf(' · ');
+  if (slash < 0) return { provider: model.id.startsWith('mixr-') ? '@slots' : '@router',
+    name: model.id.startsWith('mixr-') ? '模型槽位' : 'MixRouter',
+    label: model.id.startsWith('mixr-') ? model.id.slice(5) : model.name };
+  return { provider: model.id.slice(0, slash),
+    name: separator > 0 ? model.name.slice(0, separator) : model.id.slice(0, slash),
+    label: separator > 0 ? model.name.slice(separator + 3)
+      : model.name === model.id ? model.id.slice(slash + 1) : model.name };
+}
 function renderPiConfig() {
   if (!$('view-pi')) return;
   const snapshot = piSnapshot, models = snapshot?.models || [];
@@ -43,17 +53,30 @@ function renderPiConfig() {
   const current = models.find(m => m.id === snapshot?.selected);
   $('pi-current-model').textContent = snapshot?.selected ? (current?.name || snapshot.selected) : '未选择 MixRouter 模型';
   $('pi-current-model').title = snapshot?.selected || '';
-  $('pi-model-count').textContent = snapshot ? `（${models.length} 个）` : '';
   const select = $('pi-model'), chosen = piDraft?.model || '';
+  const providerSelect = $('pi-provider');
+  const groups = new Map(models.map(model => { const group = piModelGroup(model); return [group.provider, group.name]; }));
+  const chosenGroup = chosen ? piModelGroup(models.find(model => model.id === chosen) || { id: chosen, name: chosen }) : null;
+  if (chosenGroup && !groups.has(chosenGroup.provider)) groups.set(chosenGroup.provider, chosenGroup.name);
+  if (document.activeElement !== providerSelect) {
+    const html = '<option value="">选择 Provider</option>' + [...groups].map(([id, name]) =>
+      `<option value="${esc(id)}">${esc(name)}</option>`).join('');
+    if (providerSelect.innerHTML !== html) providerSelect.innerHTML = html;
+    providerSelect.value = chosenGroup?.provider || '';
+  }
+  const filtered = models.filter(model => piModelGroup(model).provider === chosenGroup?.provider);
+  $('pi-model-count').textContent = snapshot ? `（${filtered.length} 个）` : '';
   // 焦点仍在原生下拉框时不重建选项；草稿始终沿用编辑开始时的 revision。
   if (document.activeElement !== select) {
-    const choices = [{ id: '', name: models.length ? '选择默认模型' : '暂无已导入模型' }, ...models];
+    const choices = [{ id: '', name: chosenGroup ? '选择模型' : '先选择 Provider' },
+      ...filtered.map(model => ({ id: model.id, name: piModelGroup(model).label }))];
     if (chosen && !models.some(m => m.id === chosen)) choices.push({ id: chosen, name: `${chosen}（不在已导入列表中）` });
     const html = choices.map(m => `<option value="${esc(m.id)}">${esc(m.name)}</option>`).join('');
     if (select.innerHTML !== html) select.innerHTML = html;
     select.value = chosen;
   }
-  select.disabled = !online || piSaving || snapshot?.status !== 'ready' || !models.length;
+  providerSelect.disabled = !online || piSaving || snapshot?.status !== 'ready' || !models.length;
+  select.disabled = providerSelect.disabled || !chosenGroup;
   $('pi-reload').disabled = !online || piLoading || piSaving;
   $('pi-save').disabled = !piCanSave();
   $('pi-save').textContent = piSaving ? '正在保存…' : '保存';
@@ -80,7 +103,8 @@ async function loadPiConfig(manual = true) {
   renderPiConfig();
   try {
     const next = piConfigPayload(await api('/api/pi/config'));
-    const preserve = piDraft && (piDraft.dirty || edit !== piEditRevision || document.activeElement === $('pi-model'));
+    const preserve = piDraft && (piDraft.dirty || edit !== piEditRevision
+      || document.activeElement === $('pi-model') || document.activeElement === $('pi-provider'));
     if (piSnapshot?.revision !== next.revision && piMessageKind === 'ok') { piMessage = ''; piMessageKind = ''; }
     piSnapshot = next; piReadError = '';
     if (!preserve) piDraft = { model: next.selected, revision: next.revision, dirty: false };
@@ -92,6 +116,12 @@ async function loadPiConfig(manual = true) {
     }
   } catch (e) { piReadError = e.message; }
   finally { piLoading = false; renderPiConfig(); }
+}
+function setPiProvider(provider) {
+  if (!online || piSaving || piSnapshot?.status !== 'ready' || !piDraft) return;
+  const models = piSnapshot.models.filter(model => piModelGroup(model).provider === provider);
+  const selected = models.find(model => model.id === piDraft.model) || models[0];
+  setPiModel(selected?.id || '');
 }
 function setPiModel(model) {
   if (!online || piSaving || piSnapshot?.status !== 'ready' || !piDraft) return;

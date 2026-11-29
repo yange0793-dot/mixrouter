@@ -18,7 +18,9 @@
 .pi-facts dd { margin: 0; min-width: 0; overflow-wrap: anywhere; }
 .pi-facts code { font-size: 12.5px; }
 #pi-form { max-width: 680px; }
-#pi-model { width: 100%; min-width: 0; text-overflow: ellipsis; }
+.pi-model-fields { display: grid; grid-template-columns: minmax(140px, 1fr) minmax(0, 2fr); gap: 12px; }
+.pi-model-fields > .field { min-width: 0; margin: 0; }
+#pi-provider, #pi-model { width: 100%; min-width: 0; text-overflow: ellipsis; }
 #pi-model-count { display: inline; }
 .pi-actions { display: flex; flex-wrap: wrap; align-items: center; gap: 12px; margin-top: 16px; }
 #pi-save { min-width: 92px; flex-shrink: 0; }
@@ -27,6 +29,7 @@
 #view-pi [data-kind="warn"] { color: var(--warn-text); }
 #view-pi [data-kind="error"] { color: var(--err-text); }
 @media (max-width: 540px) {
+  .pi-model-fields { grid-template-columns: minmax(0, 1fr); }
   .pi-facts > div { grid-template-columns: minmax(0, 1fr); gap: 5px; }
   #pi-status { flex-basis: 100%; }
 }

@@ -94,6 +94,32 @@ test('initial read uses only the imported catalog; saving writes model and origi
   assert.match(h.get('pi-status').textContent, /已写入 Pi 配置/);
 });
 
+test('provider and model columns filter duplicate model names while saving the full route ID', async () => {
+  const data = fixture({ selected: 'mixr-main', models: [
+    { id: 'mixr-main', name: 'Claude Code · main' },
+    { id: 'alpha/shared', name: 'Alpha · shared' },
+    { id: 'beta/shared', name: 'Beta · shared' },
+    { id: 'beta/nested/model', name: 'Beta · nested/model' },
+  ] });
+  const h = await loaded({ data });
+  assert.equal(h.get('pi-provider').value, '@slots');
+  assert.match(h.get('pi-provider').innerHTML, /模型槽位/);
+  assert.doesNotMatch(h.get('pi-model').innerHTML, /shared/);
+  h.run("setPiProvider('beta')");
+  assert.equal(h.get('pi-provider').value, 'beta');
+  assert.equal(h.get('pi-model').value, 'beta/shared');
+  assert.equal(h.get('pi-model-count').textContent, '（2 个）');
+  assert.doesNotMatch(h.get('pi-model').innerHTML, /alpha\/shared|mixr-main|Beta ·/);
+  assert.match(h.get('pi-model').innerHTML, /nested\/model/);
+  h.select('beta/nested/model');
+  await h.run('loadPiConfig(false)');
+  assert.equal(h.get('pi-provider').value, 'beta');
+  assert.equal(h.get('pi-model').value, 'beta/nested/model');
+  h.respond(async () => ({ ...data, selected: 'beta/nested/model', connected: true, revision: 'rev-2' }));
+  await h.run('savePiConfig()');
+  assert.deepEqual(JSON.parse(h.calls.at(-1).body), { model: 'beta/nested/model', revision: 'rev-1' });
+});
+
 test('polling preserves edits and draft revision; explicit reload rebases without losing selection', async () => {
   const h = await loaded();
   h.select('model-2');

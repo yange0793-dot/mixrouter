@@ -419,9 +419,14 @@
         <section class="pi-model-section" aria-labelledby="pi-model-title">
           <h2 id="pi-model-title">默认模型</h2>
           <form id="pi-form" onsubmit="event.preventDefault();savePiConfig()">
-            <label class="field" for="pi-model">已导入模型 <span class="hint" id="pi-model-count"></span>
-              <select id="pi-model" onchange="setPiModel(this.value)" aria-describedby="pi-status" disabled><option value="">尚未读取模型</option></select>
-            </label>
+            <div class="pi-model-fields">
+              <label class="field" for="pi-provider">Provider
+                <select id="pi-provider" onchange="setPiProvider(this.value)" disabled><option value="">尚未读取渠道</option></select>
+              </label>
+              <label class="field" for="pi-model"><span>模型 <span class="hint" id="pi-model-count"></span></span>
+                <select id="pi-model" onchange="setPiModel(this.value)" aria-describedby="pi-status" disabled><option value="">尚未读取模型</option></select>
+              </label>
+            </div>
             <div class="pi-actions">
               <button class="primary" type="submit" id="pi-save" disabled>保存</button>
               <p class="hint" id="pi-status" role="status" aria-live="polite">尚未读取 Pi 配置。</p>
