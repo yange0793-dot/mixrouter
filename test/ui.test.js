@@ -2651,11 +2651,11 @@ test('「应用槽位到客户端」带回备份轮换:并进同一条提示,且
 //   · 最近实际落点只认会话的 actual,没有就写「暂无」,绝不拿路由预览冒充
 //   · 设置页只读那四个端点,且不请求任何配置正文
 
-test('概览:九个视图里最靠前的一页,只读,且不放任何可写控件', async () => {
+test('概览:十个视图里最靠前的一页,只读,且不放任何可写控件', async () => {
   const h = await harness();
   assert.equal(h.run('view'), 'overview', '默认视图是概览');
-  assert.equal(h.run('VIEWS.length'), 9);
-  assert.deepEqual(Array.from(h.run('VIEWS')), ['overview', 'usage', 'providers', 'compact', 'sessions', 'diagnostics', 'settings', 'insights', 'profiles']);
+  assert.equal(h.run('VIEWS.length'), 10);
+  assert.deepEqual(Array.from(h.run('VIEWS')), ['overview', 'usage', 'providers', 'pi', 'compact', 'sessions', 'diagnostics', 'settings', 'insights', 'profiles']);
   assert.equal(h.run("VIEW_LABELS.compact"), '压缩设置');
   assert.equal(h.run("VIEW_LABELS.diagnostics"), '诊断');
   assert.equal(h.run("VIEW_LABELS.settings"), '设置与备份');

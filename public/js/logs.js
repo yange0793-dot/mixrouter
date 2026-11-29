@@ -163,7 +163,7 @@ function renderLogRows() {
       : '<span class="dim">—</span>';
     const fo = l.failover ? ' <span class="cool" title="首选渠道失败,已转移到当前渠道">已转移</span>' : '';
     const tr = l.wire === 'chat' && (l.kind === 'responses') ? ' <span class="cool" title="responses→chat 协议翻译">协议翻译</span>' : '';
-    const appTag = l.app === 'codex' ? '<span class="badge info">OpenAI</span>' : '<span class="badge info">Anthropic</span>';
+    const appTag = `<span class="badge info">${l.app === 'pi' ? 'Pi' : l.app === 'codex' ? 'OpenAI' : 'Anthropic'}</span>`;
     // 模型名常是长串:换行会把一列撑成三行,这里只做「入 → 出」两段,超宽由列宽截断。
     // 两段都带 title —— 被省略掉的那半截才是排查时要读的原文。
     const swap = l.model_out && l.model_out !== l.model_in

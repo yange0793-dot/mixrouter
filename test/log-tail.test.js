@@ -232,6 +232,9 @@ test('formatLogLine 与旧内联模板逐字节一致', () => {
   const bare = { ts: '2026-09-19T10:30:00.000Z', app: 'claude', provider: 'p', model_in: 'a', model_out: 'b', in: 1, out: 2, ms: 0, status: 0 };
   const expBare = `${bare.ts.slice(5, 19)}  ${'CC'.padEnd(3)}${'-'.padEnd(10)}${'p'.padEnd(16)} a → b  in 1 out 2  0ms  0`;
   assert.equal(formatLogLine(bare), expBare);
+  const pi = { ...bare, app: 'pi', session: 'pi:12345678' };
+  assert.equal(formatLogLine(pi),
+    `${bare.ts.slice(5, 19)}  Pi pi:12345678 ${'p'.padEnd(16)} a → b  in 1 out 2  0ms  0`);
 });
 
 test('resolveCount:只有缺省参数用 20,其余保留旧 Number() 语义', () => {

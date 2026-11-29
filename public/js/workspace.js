@@ -10,12 +10,13 @@
  *   workspaceAppChanged(app)。没有这个文件时那两个 typeof 检查直接跳过,页面照常工作。
  */
 (function () {
-  const VIEWS = ['overview', 'usage', 'providers', 'compact', 'sessions', 'diagnostics', 'settings', 'insights', 'profiles'];
+  const VIEWS = ['overview', 'usage', 'providers', 'pi', 'compact', 'sessions', 'diagnostics', 'settings', 'insights', 'profiles'];
   const APPS = ['claude', 'codex'];
   const LABELS = {
     overview: '概览',
     usage: '用量统计',
     providers: '渠道与 Key',
+    pi: 'Pi',
     compact: '压缩设置',
     sessions: '会话',
     diagnostics: '诊断',
@@ -324,7 +325,7 @@
   // 排在本页动作的最后,两种情况下主刷新都落在同一个位置(见 index.html 顶栏注释)。
   function syncRefresh(viewName) {
     const button = el('refresh-btn');
-    if (button) button.hidden = viewName === 'usage' || viewName === 'insights' || viewName === 'profiles';
+    if (button) button.hidden = viewName === 'usage' || viewName === 'insights' || viewName === 'profiles' || viewName === 'pi';
   }
   function eachH1(node, fn) {
     for (const child of childNodes(node)) {
@@ -546,6 +547,7 @@
     { view: 'settings', label: '设置与备份', hint: '备份清点、健康与导出', keywords: 'settings backup' },
     { view: 'providers', app: 'claude', label: 'Claude Code 渠道', hint: '渠道与 Key', keywords: 'claude anthropic' },
     { view: 'providers', app: 'codex', label: 'Codex 渠道', hint: '渠道与 Key', keywords: 'codex openai' },
+    { view: 'pi', label: 'Pi', hint: '接入状态与默认模型', keywords: 'pi 客户端' },
   ];
 
   function paletteMatches(query) {

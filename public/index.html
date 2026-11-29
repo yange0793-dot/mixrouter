@@ -13,6 +13,7 @@
 <link rel="stylesheet" href="/styles/attempt-flow.css">
 <link rel="stylesheet" href="/styles/key-fallback.css">
 <link rel="stylesheet" href="/styles/bots.css">
+<link rel="stylesheet" href="/styles/pi.css">
 <link rel="stylesheet" href="/styles/providers.css">
 <link rel="stylesheet" href="/styles/usage.css">
 <link rel="stylesheet" href="/styles/config.css">
@@ -46,6 +47,7 @@
     <nav class="nav-group nav-clients" aria-label="客户端">
       <a href="#providers" data-view="providers" data-app="claude" aria-label="Claude Code 渠道"><span class="appdot" aria-hidden="true"></span><span>Claude Code</span></a>
       <a href="#providers?app=codex" data-view="providers" data-app="codex" aria-label="Codex 渠道"><span class="appdot" aria-hidden="true"></span><span>Codex</span></a>
+      <a href="#pi" data-view="pi" id="nav-pi" aria-label="Pi 客户端"><span class="appdot" aria-hidden="true"></span><span>Pi</span></a>
     </nav>
     <div class="nav-label">路由配置</div>
     <nav class="nav-group" aria-label="路由配置">
@@ -184,10 +186,11 @@
               <svg class="ic" viewBox="0 0 18 18" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.5"><rect x="2.5" y="4" width="13" height="11.5" rx="2"/><path d="M6 2v4m6-4v4M3 8h12"/></svg><span class="sr-only">区间</span>
               <select id="usage-range-select" onchange="setUsageRange(this.value)"><option value="today" selected>今天</option><option value="24h">近 24 小时</option><option value="7d">近 7 天</option><option value="30d">近 30 天</option><option value="all">全部日志</option><option value="custom">自定义日期</option></select>
             </label>
-            <div class="usage-apps" role="group" aria-label="协议组">
-              <button class="seg" type="button" data-usage-app="" onclick="setUsageFilter('app', '')" aria-pressed="true" aria-label="全部协议组">全部协议</button>
+            <div class="usage-apps" role="group" aria-label="协议或客户端">
+              <button class="seg" type="button" data-usage-app="" onclick="setUsageFilter('app', '')" aria-pressed="true" aria-label="全部协议和客户端">全部</button>
               <button class="seg" type="button" data-usage-app="claude" onclick="setUsageFilter('app', 'claude')" aria-pressed="false" aria-label="Anthropic Messages 协议">Anthropic</button>
               <button class="seg" type="button" data-usage-app="codex" onclick="setUsageFilter('app', 'codex')" aria-pressed="false" aria-label="OpenAI Responses 与 Chat Completions 协议">OpenAI</button>
+              <button class="seg" type="button" data-usage-app="pi" onclick="setUsageFilter('app', 'pi')" aria-pressed="false" aria-label="Pi 客户端">Pi</button>
             </div>
             <div class="usage-filters">
               <label class="usage-filter" for="usage-provider"><span>供应商</span>
@@ -196,7 +199,7 @@
                 <select id="usage-model" onchange="setUsageFilter('model', this.value)"><option value="">全部模型</option></select></label>
               <button class="small" type="button" id="usage-clear-filters" onclick="clearUsageFilters()">清除筛选</button>
             </div>
-            <select id="usage-app" aria-label="协议组" hidden onchange="setUsageFilter('app', this.value)"><option value="">全部协议组</option><option value="claude">Claude / Anthropic</option><option value="codex">Codex / OpenAI</option></select>
+            <select id="usage-app" aria-label="协议或客户端" hidden onchange="setUsageFilter('app', this.value)"><option value="">全部</option><option value="claude">Claude / Anthropic</option><option value="codex">Codex / OpenAI</option><option value="pi">Pi 客户端</option></select>
           </div>
           <form id="usage-custom-range" class="usage-custom-range" hidden onsubmit="applyUsageDates(event)">
             <label for="usage-from">开始日期<input type="date" id="usage-from" required></label>
@@ -398,6 +401,35 @@
         </div>
       </section>
 
+      <section id="view-pi" style="display:none" aria-labelledby="pi-title">
+        <div class="head">
+          <div><h1 id="pi-title">Pi</h1></div>
+          <div class="actions"><button class="small" id="pi-reload" type="button" onclick="loadPiConfig(true)" disabled>重新读取</button></div>
+        </div>
+        <section class="pi-connection" aria-labelledby="pi-connection-title">
+          <h2 id="pi-connection-title">接入状态</h2>
+          <p id="pi-connection-status" role="status" aria-live="polite">尚未读取</p>
+          <dl class="pi-facts">
+            <div><dt>独立接入地址</dt><dd><code id="pi-base-url">—</code></dd></div>
+            <div><dt>模型配置</dt><dd><code id="pi-config-path">—</code></dd></div>
+            <div id="pi-settings-row" hidden><dt>默认设置</dt><dd><code id="pi-settings-path">—</code></dd></div>
+            <div><dt>当前默认模型</dt><dd id="pi-current-model">—</dd></div>
+          </dl>
+        </section>
+        <section class="pi-model-section" aria-labelledby="pi-model-title">
+          <h2 id="pi-model-title">默认模型</h2>
+          <form id="pi-form" onsubmit="event.preventDefault();savePiConfig()">
+            <label class="field" for="pi-model">已导入模型 <span class="hint" id="pi-model-count"></span>
+              <select id="pi-model" onchange="setPiModel(this.value)" aria-describedby="pi-status" disabled><option value="">尚未读取模型</option></select>
+            </label>
+            <div class="pi-actions">
+              <button class="primary" type="submit" id="pi-save" disabled>保存</button>
+              <p class="hint" id="pi-status" role="status" aria-live="polite">尚未读取 Pi 配置。</p>
+            </div>
+          </form>
+        </section>
+      </section>
+
       <!-- 压缩设置是独立视图:两组压缩模型、压缩 Key 与 Claude 三层窗口只在服务端路由/客户端磁盘上生效,
            与渠道、槽位分开管。控件默认全展开,不再藏在折叠组里。
            compact-* / window-* 的 DOM id 与保存动作保持不变。 -->
@@ -474,7 +506,7 @@
           </div>
         </div>
         <div class="logbar">
-          <label>协议组<select id="f-app"><option value="">全部</option><option value="claude">Claude / Anthropic</option><option value="codex">Codex / OpenAI</option></select></label>
+          <label>协议或客户端<select id="f-app"><option value="">全部</option><option value="claude">Claude / Anthropic</option><option value="codex">Codex / OpenAI</option><option value="pi">Pi 客户端</option></select></label>
           <label>渠道<input type="text" id="f-provider" placeholder="渠道名子串"></label><label>模型<input type="text" id="f-model" placeholder="模型名子串"></label><label>会话<input type="text" id="f-session" placeholder="会话短 id"></label>
           <label>状态<select id="f-status"><option value="">全部</option><option value="ok">仅成功（2xx/3xx）</option><option value="err">仅失败（4xx/5xx/断连）</option></select></label><label>失败分类<select id="f-errclass"><option value="">全部</option><option value="stream_aborted">断流（status 记 200）</option><option value="cancelled">客户端取消</option><option value="econnreset">连接被重置</option><option value="upstream_server">上游故障</option><option value="upstream_request">上游拒绝</option><option value="budget_exhausted">额度耗尽</option><option value="rate_limit">限流</option><option value="authentication">认证失败</option><option value="network_error">网络错误</option></select></label><button class="small" onclick="loadLogs()">应用</button><button class="small" onclick="clearFilters()">清空</button>
         </div>
@@ -745,6 +777,7 @@
 <script src="/js/settings.js" data-console-core></script>
 <script src="/js/logs.js" data-console-core></script>
 <script src="/js/bots.js"></script>
+<script src="/js/pi.js"></script>
 <script src="/js/usage.js"></script>
 <script src="/js/readiness.js"></script>
 <script src="/js/attempt-flow.js"></script>

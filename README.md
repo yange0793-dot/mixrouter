@@ -32,6 +32,11 @@
 
 - **两套协议,一个端口**:Claude Code 的 `/v1/messages` 与 Codex 的 `/v1/responses`、
   `/v1/chat/completions` 都走 `127.0.0.1:8787`,按模型名精确匹配分发。
+- **Pi 独立客户端**:左侧「Pi」管理已导入 `~/.pi/agent/models.json` 的 MixRouter 模型和默认选择。
+  保存后使用专属基址 `http://127.0.0.1:8787/pi`，沿用 `anthropic-messages` 协议与 Claude 侧渠道；
+  新请求在日志、用量和指标中单列为 `pi`，会话与 Claude Code 隔离。
+  保留 Pi 的模型能力、推理档位和其它配置，写前备份；重新打开 Pi 读取新默认值。
+  自定义目录遵循 `PI_CODING_AGENT_DIR`。这不重新生成模型目录，也不修改 Claude Code 或 Codex 的默认模型。
 - **固定的选择顺序**:已知压缩请求 → 槽位别名(`mixr-<槽名>`)→ 恰好一个启用且有效的渠道
   登记过这个模型名 → `provider/model` 前缀命名空间(回退)。没有子串匹配、没有可配置的默认路由,
   也不在多个候选里替你挑一个:没有精确登记、前缀解析不到唯一渠道,或多个渠道都登记同一模型时

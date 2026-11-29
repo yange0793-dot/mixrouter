@@ -20,7 +20,7 @@ const USAGE_PREF_KEY = 'mixr.usage.prefs';
 const USAGE_RANGE_LABELS = { today: '今天', '24h': '近 24 小时', '7d': '近 7 天', '30d': '近 30 天', all: '全部', custom: '自定义日期' };
 const USAGE_METRIC_LABELS = { tokens: 'Tokens', reqs: '请求' };
 const USAGE_TABS = ['requests', 'providers', 'models'];
-const USAGE_APP_LABELS = { claude: 'Anthropic', codex: 'OpenAI' };
+const USAGE_APP_LABELS = { claude: 'Anthropic', codex: 'OpenAI', pi: 'Pi' };
 const USAGE_TIMING_SCOPES = { 'codex-local': '客户端', 'claude-local': '客户端', 'dsh-local': '阶段' };
 const USAGE_WEEKDAY_CHARS = ['日', '一', '二', '三', '四', '五', '六'];
 const USAGE_DETAIL_HEAD = {
@@ -113,7 +113,7 @@ function usageLoadPrefs() {
     if (USAGE_RANGE_LABELS[raw.range]) usageState.range = raw.range;
     if (Object.hasOwn(USAGE_METRIC_LABELS, raw.metric)) usageState.metric = raw.metric;
     if ([0, 30, 60, 300].includes(Number(raw.interval))) usageState.interval = Number(raw.interval);
-    if (['', 'claude', 'codex'].includes(raw.app)) usageState.app = raw.app;
+    if (['', 'claude', 'codex', 'pi'].includes(raw.app)) usageState.app = raw.app;
     if (typeof raw.source === 'boolean') usageState.sourceOpen = raw.source;
     if ([25, 50, 100, 200].includes(raw.limit)) usageState.limit = raw.limit;
     if (['compact', 'comfortable'].includes(raw.density)) usageState.density = raw.density;
@@ -475,7 +475,7 @@ function setUsageRange(range) {
 }
 function setUsageFilter(key, value) {
   if (!['app', 'provider', 'model', 'statusCode', 'search'].includes(key)) return;
-  if (key === 'app' && !['', 'claude', 'codex'].includes(value)) return;
+  if (key === 'app' && !['', 'claude', 'codex', 'pi'].includes(value)) return;
   const next = value == null ? '' : String(value);
   if (usageState[key] === next) return;
   usageState[key] = next;
