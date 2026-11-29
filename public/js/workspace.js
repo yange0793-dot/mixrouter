@@ -217,6 +217,7 @@
     return node && node.children ? Array.prototype.slice.call(node.children) : [];
   }
   function viewTitle(viewName, appName) {
+    if (viewName === 'pi') return 'Pi 渠道';
     if (viewName === 'providers') {
       const app = APPS.includes(appName) ? appName : DEFAULT_APP;
       return `${CLIENTS[app]} 渠道`;
@@ -547,7 +548,7 @@
     { view: 'settings', label: '设置与备份', hint: '备份清点、健康与导出', keywords: 'settings backup' },
     { view: 'providers', app: 'claude', label: 'Claude Code 渠道', hint: '渠道与 Key', keywords: 'claude anthropic' },
     { view: 'providers', app: 'codex', label: 'Codex 渠道', hint: '渠道与 Key', keywords: 'codex openai' },
-    { view: 'pi', label: 'Pi', hint: '接入状态与默认模型', keywords: 'pi 客户端' },
+    { view: 'pi', label: 'Pi', hint: '渠道库、Key 与模型设置', keywords: 'pi 客户端 provider key' },
   ];
 
   function paletteMatches(query) {

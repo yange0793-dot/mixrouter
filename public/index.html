@@ -342,8 +342,8 @@
         <div id="agent-panel" role="tabpanel" aria-labelledby="tab-claude">
           <div class="liveinfo" id="liveinfo"><div class="empty"><b>正在加载渠道…</b></div></div>
           <div class="banner" id="drift-banner" role="status"><span id="drift-text"></span></div>
-          <p class="hint" id="prov-health" hidden></p>
           <div id="provider-library-pane" role="region" aria-labelledby="provider-show-library">
+            <p class="hint" id="prov-health" hidden></p>
             <div class="channel-toolbar">
               <div><h2 id="channel-heading">渠道库</h2><p id="channel-count" aria-live="polite">等待状态数据</p></div>
               <div class="library-controls">
@@ -404,19 +404,41 @@
       <section id="view-pi" style="display:none" aria-labelledby="pi-title">
         <div class="head">
           <div><h1 id="pi-title">Pi</h1></div>
-          <div class="actions"><button class="small" id="pi-reload" type="button" onclick="loadPiConfig(true)" disabled>重新读取</button></div>
+          <div class="actions">
+            <button class="small" id="pi-reload" type="button" onclick="loadPiConfig(true)" disabled>重新读取</button>
+            <button class="primary" id="pi-new-provider" type="button" onclick="openProvider()" disabled>＋ 新建渠道</button>
+          </div>
+        </div>
+        <div class="provider-navigation">
+          <div class="provider-sections" role="group" aria-label="Pi 渠道页面内容">
+            <button type="button" id="pi-show-library" aria-controls="pi-library-host" aria-pressed="true" onclick="showPiPane('library')">渠道库</button>
+            <button type="button" id="pi-show-models" aria-controls="pi-models-pane" aria-pressed="false" onclick="showPiPane('models')">模型设置</button>
+          </div>
         </div>
         <section class="pi-connection" aria-labelledby="pi-connection-title">
-          <h2 id="pi-connection-title">接入状态</h2>
-          <p id="pi-connection-status" role="status" aria-live="polite">尚未读取</p>
-          <dl class="pi-facts">
-            <div><dt>独立接入地址</dt><dd><code id="pi-base-url">—</code></dd></div>
-            <div><dt>模型配置</dt><dd><code id="pi-config-path">—</code></dd></div>
-            <div id="pi-settings-row" hidden><dt>默认设置</dt><dd><code id="pi-settings-path">—</code></dd></div>
-            <div><dt>当前默认模型</dt><dd id="pi-current-model">—</dd></div>
+          <h2 id="pi-connection-title" class="sr-only">Pi 当前配置</h2>
+          <dl class="pi-current-config">
+            <div><dt>接入方式</dt><dd>Pi 独立路由</dd><small id="pi-connection-status" role="status" aria-live="polite">尚未读取</small></div>
+            <div><dt>当前渠道</dt><dd id="pi-current-provider">—</dd></div>
+            <div><dt>默认模型</dt><dd class="mono" id="pi-current-model">—</dd></div>
+            <div><dt>推理强度</dt><dd id="pi-current-thinking">—</dd></div>
           </dl>
+          <details class="connection-details">
+            <summary>连接配置</summary>
+            <dl class="pi-facts">
+              <div><dt>独立接入地址</dt><dd><code id="pi-base-url">—</code></dd></div>
+              <div><dt>模型配置</dt><dd><code id="pi-config-path">—</code></dd></div>
+              <div id="pi-settings-row" hidden><dt>默认设置</dt><dd><code id="pi-settings-path">—</code></dd></div>
+            </dl>
+          </details>
         </section>
-        <section class="pi-model-section" aria-labelledby="pi-model-title">
+        <div class="pi-catalog-bar">
+          <span id="pi-catalog-status" class="hint" role="status"></span>
+          <button class="small" id="pi-sync" type="button" onclick="syncPiCatalog()" disabled>同步模型目录</button>
+        </div>
+        <p class="hint" id="pi-status" role="status" aria-live="polite">尚未读取 Pi 配置。</p>
+        <div id="pi-library-host" role="region" aria-labelledby="pi-show-library"></div>
+        <section id="pi-models-pane" class="pi-model-section" aria-labelledby="pi-show-models" hidden>
           <h2 id="pi-model-title">默认模型</h2>
           <form id="pi-form" onsubmit="event.preventDefault();savePiConfig()">
             <div class="pi-model-fields">
@@ -428,8 +450,10 @@
               </label>
             </div>
             <div class="pi-actions">
+              <label class="field" for="pi-thinking">推理强度
+                <select id="pi-thinking" onchange="setPiThinking(this.value)" disabled><option value="">客户端默认</option></select>
+              </label>
               <button class="primary" type="submit" id="pi-save" disabled>保存</button>
-              <p class="hint" id="pi-status" role="status" aria-live="polite">尚未读取 Pi 配置。</p>
             </div>
           </form>
         </section>

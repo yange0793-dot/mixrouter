@@ -122,6 +122,15 @@ async function harness(data = fixture(), opts = {}) {
       if (el.parentElement) el.parentElement.children = el.parentElement.children.filter(child => child !== el);
       this.children.push(el); el.parentElement = this; return el;
     }
+    insertBefore(el, reference) {
+      if (reference == null) return this.appendChild(el);
+      assert.equal(reference.parentElement, this, 'insertBefore 的参考节点必须属于当前父节点');
+      if (el === reference) return el;
+      if (el.parentElement) el.parentElement.children = el.parentElement.children.filter(child => child !== el);
+      this.children.splice(this.children.indexOf(reference), 0, el);
+      el.parentElement = this;
+      return el;
+    }
     after(el) {
       const parent = this.parentElement;
       if (!parent) return;
@@ -180,6 +189,12 @@ async function harness(data = fixture(), opts = {}) {
   }
   get('codex-compact-panel').appendChild(get('codex-compact-input'));
   get('codex-models').appendChild(get('codex-compact-panel'));
+  get('view-providers').appendChild(get('agent-panel'));
+  for (const id of ['provider-library-pane', 'provider-models-pane']) get('agent-panel').appendChild(get(id));
+  for (const id of ['prov-grid', 'prov-empty']) get('provider-library-pane').appendChild(get(id));
+  get('provider-models-pane').appendChild(get('codex-models'));
+  get('view-pi').appendChild(get('pi-library-host'));
+  get('provider-show-library').setAttribute('aria-pressed', 'true');
   for (const [maskId, controls] of [['mask', ['m-name', 'm-base', 'm-key', 'save-provider']], ['confirm-mask', ['confirm-cancel', 'confirm-ok']]]) {
     const mask = get(maskId); mask.modal = new Element(maskId + '-dialog'); mask.modal.parentElement = mask;
     mask.children = controls.map(id => { const el = get(id); el.parentElement = mask; return el; });

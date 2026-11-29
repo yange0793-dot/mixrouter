@@ -32,7 +32,7 @@ let codexCompactError = '', codexCompactMessage = '', codexCompactStateRevision 
 // /api/health 的最近一次只读快照(渠道页的可用性徽标与设置页共用)。它是**独立**的一次
 // fetch:读失败只让徽标与设置页那一块显示"未读取",绝不阻断 /api/state 的整页刷新。
 let liveHealth = null, healthError = '', healthTask = null;
-const providerGroup = () => curApp;
+const providerGroup = () => view === 'pi' ? 'claude' : curApp;
 const providers = (group = providerGroup()) => state?.providers?.[group] || [];
 const allProviders = () => [...providers('claude'), ...providers('codex')];
 const handlerArg = value => esc(JSON.stringify(String(value))); // Escape both the JS string and its HTML attribute.
@@ -214,7 +214,7 @@ document.addEventListener('focusin', e => {
   if (activeDialog && !activeDialog.contains(e.target)) activeDialog.querySelector('.modal').focus();
 });
 // 模型发现的请求入口(地址/Key/协议/直连)一变:在途响应作废,已取到的候选也清掉,需重新获取。
-for (const id of ['m-base', 'm-key', 'm-wire', 'm-wire-claude', 'm-direct']) {
+for (const id of ['m-base', 'm-key', 'm-wire', 'm-wire-claude', 'm-direct', 'm-proxy-url']) {
   for (const event of ['input', 'change']) $(id)?.addEventListener(event, () => invalidateDiscovery());
 }
 // 「直连上游」与「出站代理」互斥:前者是退出隧道,后者是强制走隧道,同时给服务端只能回 400。
@@ -311,7 +311,7 @@ function refresh() {
       // 早一步渲染就会把一次成功的刷新说成"待确认"。
       renderOverviewPage();
       loadOverviewUsage();
-      if (view === 'providers') renderProviders();
+      if (view === 'providers' || view === 'pi') renderProviders();
       // 保留会话搜索框和行内按钮的键盘焦点。
       const editingSession = $('sess-body').contains(document.activeElement) || document.activeElement === $('sess-search');
       if (view === 'sessions' && !activeDialog && !editingSession) renderSessions();
@@ -321,7 +321,7 @@ function refresh() {
       // 离线时概览与渠道页都要重画:它们显示的"客户端接入状态"按 online 判断,
       // 不重画就会留着上一份快照说"已写入配置",而连接横幅同时在说离线。
       renderOverviewPage(); renderSlots();
-      if (view === 'providers') renderProviders();
+      if (view === 'providers' || view === 'pi') renderProviders();
       // 会话表的「配置 Key / 槽位」「解绑」和绑定下拉按 online 禁用,离线时同样要重画一次;编辑守卫与上面相同。
       const editingSession = $('sess-body').contains(document.activeElement) || document.activeElement === $('sess-search');
       if (view === 'sessions' && !activeDialog && !editingSession) renderSessions();
@@ -349,6 +349,7 @@ function syncViewNav() {
 function showView(name) {
   if (!VIEWS.includes(name)) return;
   view = name;
+  if (typeof mountProviderLibrary === 'function') mountProviderLibrary();
   syncViewNav();
   // 少一个视图节不该把整个切换炸掉(拿不到就跳过),但它必须是"看得见的少",不是静默错位。
   for (const v of VIEWS) { const el = $('view-' + v); if (el) el.style.display = v === view ? '' : 'none'; }
@@ -362,9 +363,9 @@ function showView(name) {
   if (typeof insightsSetVisible === 'function') insightsSetVisible(view === 'insights');
   if (typeof profilesSetVisible === 'function') profilesSetVisible(view === 'profiles');
   if (view === 'pi' && typeof renderPiConfig === 'function') renderPiConfig();
-  if (view === 'providers') {
+  if (view === 'providers' || view === 'pi') {
     renderProviders(); ensureHealth();
-    if (typeof loadBotsModels === 'function') loadBotsModels(false);
+    if (view === 'providers' && typeof loadBotsModels === 'function') loadBotsModels(false);
   }
   if (view === 'sessions') renderSessions();
   // 压缩页进入时才去读磁盘窗口(默认「用户全局」层);已读过且有草稿时不重读,免得覆盖草稿。

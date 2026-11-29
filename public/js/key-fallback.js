@@ -115,8 +115,15 @@
 
   // ---------------------------------------------------------------- 面板骨架
   function providersVisible() {
-    const view = document.getElementById('view-providers');
-    return !!view && view.style.display !== 'none' && !view.hidden;
+    const library = document.getElementById('provider-library-pane');
+    if (library?.hidden) return false;
+    const pi = document.getElementById('view-pi');
+    if (pi && pi.style.display !== 'none' && !pi.hidden) {
+      const host = document.getElementById('pi-library-host');
+      return !!host && !host.hidden && host.style.display !== 'none';
+    }
+    const providers = document.getElementById('view-providers');
+    return !!providers && providers.style.display !== 'none' && !providers.hidden;
   }
 
   function ensurePanel() {
@@ -405,8 +412,11 @@
     sync();
     // 渠道网格由 app.js 每 5 秒重建;这里只跟着同步自己的下拉/健康视图,不修改卡片。
     new MutationObserver(() => { if (providersVisible()) scheduleSync(); }).observe(grid, { childList: true });
-    const view = document.getElementById('view-providers');
-    if (view) new MutationObserver(() => { if (providersVisible()) scheduleSync(); }).observe(view, { attributes: true, attributeFilter: ['style', 'hidden'] });
+    for (const id of ['view-providers', 'view-pi', 'pi-library-host', 'provider-library-pane']) {
+      const view = document.getElementById(id);
+      if (view) new MutationObserver(() => { if (providersVisible()) scheduleSync(); })
+        .observe(view, { attributes: true, attributeFilter: ['style', 'hidden'] });
+    }
     window.addEventListener('hashchange', () => { if (providersVisible()) { healthAt = 0; scheduleSync(); } });
     document.addEventListener('visibilitychange', () => { if (!document.hidden && providersVisible()) scheduleHealth(true); });
     // 失败诊断记录不随时间过期,但新失败/成功会在后台改变它:三秒的有界轮询,

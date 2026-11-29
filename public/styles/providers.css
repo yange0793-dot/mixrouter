@@ -2,7 +2,7 @@
 
 /* ---- 1. Navigation and first screen ---------------------------------------- */
 /* Client tabs and page subsections form one quiet, aligned navigation row. */
-#view-providers .provider-navigation {
+:is(#view-providers, #view-pi) .provider-navigation {
   display: flex; align-items: center; gap: 10px 22px; min-width: 0;
   margin: 0 0 14px; border-bottom: 1px solid var(--border);
 }
@@ -11,20 +11,20 @@
   background: var(--surface-2); border-color: var(--border-soft); border-radius: var(--radius-pill);
 }
 #view-providers .provider-navigation > .apptabs button { min-height: 32px; padding: 4px 12px; }
-#view-providers .provider-sections {
+:is(#view-providers, #view-pi) .provider-sections {
   display: flex; align-items: center; gap: 18px; min-width: 0; margin: 0;
   border: 0; background: transparent;
 }
-#view-providers .provider-sections button {
+:is(#view-providers, #view-pi) .provider-sections button {
   position: relative; margin: 0; min-height: 40px; padding: 0 2px; border: 0; border-radius: 0;
   background: transparent; box-shadow: none; color: var(--dim); font: 550 13.5px/1.35 var(--sans);
 }
-#view-providers .provider-sections button[aria-pressed="true"] { color: var(--accent-text); }
-#view-providers .provider-sections button[aria-pressed="true"]::after {
+:is(#view-providers, #view-pi) .provider-sections button[aria-pressed="true"] { color: var(--accent-text); }
+:is(#view-providers, #view-pi) .provider-sections button[aria-pressed="true"]::after {
   content: ""; position: absolute; inset: auto 0 -1px; border-bottom: 2px solid var(--accent);
 }
-#view-providers .provider-sections button:hover { color: var(--text); background: transparent; }
-#view-providers #provider-library-pane { container: provider-library / inline-size; min-width: 0; }
+:is(#view-providers, #view-pi) .provider-sections button:hover { color: var(--text); background: transparent; }
+#provider-library-pane { container: provider-library / inline-size; min-width: 0; }
 #provider-models-pane { min-width: 0; }
 
 /* The wizard header and live facts form one status card. Facts have their own columns,
@@ -67,32 +67,32 @@
 #liveinfo .config-line, #liveinfo .integration-note { font-size: 12.5px; line-height: 1.65; }
 
 /* ---- 2. Channel library controls and feedback ------------------------------- */
-#view-providers .channel-toolbar {
+:is(#view-providers, #view-pi) .channel-toolbar {
   display: flex; flex-wrap: wrap; align-items: flex-end; justify-content: space-between;
   gap: 10px 18px; margin: 14px 0 12px;
 }
-#view-providers .channel-toolbar > :first-child { min-width: 0; }
-#view-providers .channel-toolbar h2 { font-size: 15px; letter-spacing: 0; }
-#view-providers .channel-toolbar p { margin-top: 2px; color: var(--dim); font-size: 12.5px; }
-#view-providers .library-controls { display: flex; flex: 1 1 460px; flex-wrap: wrap; align-items: flex-end; gap: 8px; min-width: 0; }
-#view-providers .filters { display: flex; flex: 1 1 auto; flex-wrap: wrap; align-items: flex-end; gap: 8px; min-width: 0; }
-#view-providers .filters label { display: flex; flex: 1 1 190px; flex-direction: column; gap: 4px; min-width: 0; color: var(--dim); font-size: 12px; }
-#view-providers .filters label[for="provider-filter"] { flex: 0 1 170px; }
-#view-providers .filters input, #view-providers .filters select { width: 100%; min-height: 34px; }
-#view-providers .filters input { max-width: none; }
-#view-providers .layout-switch {
+:is(#view-providers, #view-pi) .channel-toolbar > :first-child { min-width: 0; }
+:is(#view-providers, #view-pi) .channel-toolbar h2 { font-size: 15px; letter-spacing: 0; }
+:is(#view-providers, #view-pi) .channel-toolbar p { margin-top: 2px; color: var(--dim); font-size: 12.5px; }
+:is(#view-providers, #view-pi) .library-controls { display: flex; flex: 1 1 460px; flex-wrap: wrap; align-items: flex-end; gap: 8px; min-width: 0; }
+:is(#view-providers, #view-pi) .filters { display: flex; flex: 1 1 auto; flex-wrap: wrap; align-items: flex-end; gap: 8px; min-width: 0; }
+:is(#view-providers, #view-pi) .filters label { display: flex; flex: 1 1 190px; flex-direction: column; gap: 4px; min-width: 0; color: var(--dim); font-size: 12px; }
+:is(#view-providers, #view-pi) .filters label[for="provider-filter"] { flex: 0 1 170px; }
+:is(#view-providers, #view-pi) .filters input, :is(#view-providers, #view-pi) .filters select { width: 100%; min-height: 34px; }
+:is(#view-providers, #view-pi) .filters input { max-width: none; }
+:is(#view-providers, #view-pi) .layout-switch {
   display: inline-flex; flex: 0 0 auto; align-items: center; gap: 2px;
   margin: 0; padding: 3px; border: 1px solid var(--border-soft);
   border-radius: var(--radius); background: var(--surface-2);
 }
-#view-providers .layout-switch button {
+:is(#view-providers, #view-pi) .layout-switch button {
   display: inline-grid; place-items: center; min-width: 36px; min-height: 34px; padding: 4px 9px;
   border-color: transparent; border-radius: var(--radius-sm); background: transparent; color: var(--dim);
 }
-#view-providers .layout-switch button[aria-pressed="true"] {
+:is(#view-providers, #view-pi) .layout-switch button[aria-pressed="true"] {
   border-color: var(--border); background: var(--surface); color: var(--text); box-shadow: none;
 }
-#view-providers .layout-switch button .icon { width: 15px; height: 15px; }
+:is(#view-providers, #view-pi) .layout-switch button .icon { width: 15px; height: 15px; }
 #prov-grid { display: grid; min-width: 0; }
 #prov-grid:empty { border: 0; background: transparent; }
 #prov-empty { margin-top: 10px; }
@@ -261,21 +261,21 @@ body[data-connection="offline"] #prov-grid .card.sel { border-color: var(--borde
   #prov-grid:not([data-layout="grid"]) .provider-actions { justify-content: flex-end; }
 }
 @container provider-library (max-width: 540px) {
-  #view-providers .channel-toolbar { align-items: flex-start; }
-  #view-providers .library-controls { display: grid; grid-template-columns: minmax(0, 1fr) auto; align-items: end; gap: 8px; width: 100%; }
-  #view-providers .filters { display: contents; }
-  #view-providers .filters label[for="provider-search"] { grid-column: 1 / -1; }
-  #view-providers .filters label[for="provider-filter"] { grid-column: 1; min-width: 0; }
-  #view-providers .layout-switch { grid-column: 2; grid-row: 2; }
+  :is(#view-providers, #view-pi) .channel-toolbar { align-items: flex-start; }
+  :is(#view-providers, #view-pi) .library-controls { display: grid; grid-template-columns: minmax(0, 1fr) auto; align-items: end; gap: 8px; width: 100%; }
+  :is(#view-providers, #view-pi) .filters { display: contents; }
+  :is(#view-providers, #view-pi) .filters label[for="provider-search"] { grid-column: 1 / -1; }
+  :is(#view-providers, #view-pi) .filters label[for="provider-filter"] { grid-column: 1; min-width: 0; }
+  :is(#view-providers, #view-pi) .layout-switch { grid-column: 2; grid-row: 2; }
   #prov-grid:not([data-layout="grid"]) > .card { padding: 12px; }
   #prov-grid[data-layout="grid"] { grid-template-columns: minmax(0, 1fr); }
   #prov-grid .provider-meta .keypick { max-width: none; }
 }
 @media (max-width: 640px) {
-  #view-providers .provider-navigation { align-items: stretch; flex-wrap: wrap; gap: 8px 12px; }
+  :is(#view-providers, #view-pi) .provider-navigation { align-items: stretch; flex-wrap: wrap; gap: 8px 12px; }
   #view-providers .provider-navigation > .apptabs { max-width: 100%; width: auto; }
-  #view-providers .provider-sections { flex: 1 0 auto; }
-  #view-providers .provider-sections button { min-height: 38px; }
+  :is(#view-providers, #view-pi) .provider-sections { flex: 1 0 auto; }
+  :is(#view-providers, #view-pi) .provider-sections button { min-height: 38px; }
   #prov-grid[data-layout="grid"] { grid-template-columns: minmax(0, 1fr); }
   #prov-grid .provider-actions button.provider-icon-action { min-height: 38px; }
   #prov-grid .provider-meta .keypick { min-width: 0; max-width: 100%; }

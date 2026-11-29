@@ -100,19 +100,27 @@ const tick = () => new Promise(resolve => setImmediate(resolve));
 // 面板的同步挂在 setTimeout(0) / 250ms 上:setImmediate 会先于 timers 跑完,必须等定时器真正轮转。
 const wait = ms => new Promise(resolve => setTimeout(resolve, ms));
 
-function harness(initial) {
+function harness(initial, { pi = false } = {}) {
   registry.clear();
   const listeners = { window: {}, document: {} };
   const observers = [];
   const intervals = [];
 
   const view = new El('section', 'view-providers');
+  const piView = new El('section', 'view-pi');
+  const piHost = new El('div', 'pi-library-host');
+  const library = new El('div', 'provider-library-pane');
+  view.style.display = pi ? 'none' : '';
+  piView.style.display = pi ? '' : 'none';
   const host = new El('div', 'agent-panel');
   const grid = new El('div', 'prov-grid');
   const empty = new El('div', 'prov-empty');
-  host.appendChild(grid);
-  host.appendChild(empty);
+  library.appendChild(grid);
+  library.appendChild(empty);
+  (pi ? piHost : host).appendChild(library);
+  piView.appendChild(piHost);
   view.appendChild(host);
+  registry.set('view-pi', piView);
   registry.set('view-providers', view);
   registry.set('prov-grid', grid);
   registry.set('prov-empty', empty);
@@ -168,6 +176,33 @@ const baseState = () => ({
     ],
     codex: [],
   },
+});
+
+test('Pi 共享库显示时自动备用可选可写，切到模型设置后停止健康轮询', async () => {
+  const h = harness(baseState(), { pi: true });
+  await wait(300);
+  const select = h.get('kf-provider');
+  assert.equal(select.options.length, 2);
+  assert.equal(h.get('kf-toggle').disabled, false);
+  select.value = 'p2';
+  select.fire('change');
+  h.get('kf-toggle').fire('click');
+  await tick();
+  const write = h.calls.find(call => call.path === '/api/providers/p2');
+  assert.equal(write.opt.method, 'PUT');
+  assert.deepEqual(JSON.parse(write.opt.body), { key_fallback: true });
+  h.get('pi-library-host').hidden = true;
+  await wait(20);
+  const before = h.calls.length;
+  h.interval().fn();
+  await tick();
+  assert.equal(h.calls.length, before);
+  h.context.state.providers.claude.push({ id: 'p3', name: 'Pi new', keys: [] });
+  h.get('pi-library-host').hidden = false;
+  h.fireGridMutation();
+  await wait(20);
+  assert.equal(select.options.length, 3);
+  h.context.window.KeyFallbackUI.stop();
 });
 
 test('面板:选渠道开关、PUT 形状与脱敏健康视图', async () => {
